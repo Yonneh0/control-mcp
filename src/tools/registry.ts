@@ -131,7 +131,7 @@ function keyRotateResult(hostName: string, o: RotateOutcome): CallToolResult {
   );
 }
 
-function keyPurgeResult(hostName: string, o: PurgeOutcome): CallToolResult {
+export function keyPurgeResult(hostName: string, o: PurgeOutcome): CallToolResult {
   if (o.status === 'purged') {
     return toolText(
       `key_rotate purge ${hostName}: ` + o.entries.map((e) => `${e.file} (${e.result})`).join(', '),
@@ -143,7 +143,9 @@ function keyPurgeResult(hostName: string, o: PurgeOutcome): CallToolResult {
     const good = o.entries.filter((e) => e.result !== 'failed');
     return toolText(
       `key_rotate purge ${hostName}: PARTIAL — failed: ${bad.map((e) => `${e.file}: ${e.phase}: ${e.detail}`).join('; ') || 'none'}; done: ${good.map((e) => `${e.file} (${e.result})`).join(', ') || 'none'}`,
-      { host: hostName, action: 'purge', performed: true, outcome: o },
+      // performed must match reality: zero completed purges means nothing was
+      // performed - "done: none" must never ship as performed: true.
+      { host: hostName, action: 'purge', performed: good.length > 0, outcome: o },
     );
   }
   if (o.status === 'nothing-due') {

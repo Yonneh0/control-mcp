@@ -292,6 +292,14 @@ export class SshTransport {
     const inflight = this.connections.get(key);
     if (inflight) return await inflight;
 
+    // SSH-2: register the inflight promise BEFORE the first await. The old
+    // shape awaited key rotation before creating/opening the client, so two
+    // concurrent first-connects for the same key could both miss the cache,
+    // both rotate, and both open - the loser's client was orphaned (socket
+    // open, never closed, unreachable for reuse). One async function plus a
+    // synchronous map-set closes that window: a concurrent caller can only
+    // interleave at a suspension point, and by then the entry exists.
+    //
     // Key-rotation seam (Task 3, ruling (a)): cache-MISS path only, managed
     // keys only, rotate-before-first-open — openConnectionInner re-reads the
     // key file on every open, so a successful rotation is picked up by the
@@ -299,28 +307,29 @@ export class SshTransport {
     // (never this pool), so there is no recursion. Every failure here is a
     // warning: connectivity first — the caller's command proceeds on the
     // current key regardless.
-    const privKeyPath = host.ssh.privateKeyPath;
-    if (privKeyPath && isRotationManaged(host)) {
-      try {
-        const outcome = await rotateIfNeeded(
-          { hostName: host.name, privateKeyPath: privKeyPath, remoteAuthKeysPath: psSshdAuthKeysPath() },
-          createSshAdapters({ address, port: host.ssh.port ?? 22, username: host.ssh.user, privateKeyPath: privKeyPath }),
-        );
-        if (outcome.status === 'failed' || outcome.status === 'skipped-locked') {
-          const detail =
-            outcome.status === 'failed'
-              ? `${outcome.phase}: ${outcome.error}${outcome.orphanLineLeft ? ' (orphan remote line possible)' : ''}`
-              : `lock held (${outcome.lockPath})`;
-          console.error(`control-mcp: key rotation for ${host.name} did not complete (${detail}) — proceeding with the current key`);
+    const opening = (async (): Promise<Client> => {
+      const privKeyPath = host.ssh.privateKeyPath;
+      if (privKeyPath && isRotationManaged(host)) {
+        try {
+          const outcome = await rotateIfNeeded(
+            { hostName: host.name, privateKeyPath: privKeyPath, remoteAuthKeysPath: psSshdAuthKeysPath() },
+            createSshAdapters({ address, port: host.ssh.port ?? 22, username: host.ssh.user, privateKeyPath: privKeyPath }),
+          );
+          if (outcome.status === 'failed' || outcome.status === 'skipped-locked') {
+            const detail =
+              outcome.status === 'failed'
+                ? `${outcome.phase}: ${outcome.error}${outcome.orphanLineLeft ? ' (orphan remote line possible)' : ''}`
+                : `lock held (${outcome.lockPath})`;
+            console.error(`control-mcp: key rotation for ${host.name} did not complete (${detail}) — proceeding with the current key`);
+          }
+        } catch (err) {
+          console.error(
+            `control-mcp: key rotation for ${host.name} threw unexpectedly (${err instanceof Error ? err.message : String(err)}) — proceeding with the current key`,
+          );
         }
-      } catch (err) {
-        console.error(
-          `control-mcp: key rotation for ${host.name} threw unexpectedly (${err instanceof Error ? err.message : String(err)}) — proceeding with the current key`,
-        );
       }
-    }
-
-    const opening = this.openConnection(host, address, key);
+      return this.openConnection(host, address, key);
+    })();
     this.connections.set(key, opening);
     // Once resolved, swap the map entry to a promise that also lets the error/
     // close handlers below compare identity against the live Client.
@@ -1007,6 +1016,10 @@ export class SshTransport {
       );
     }
     this.connections.clear();
+    // Honesty: liveClients tracks the same Client objects by connect key;
+    // leaving it populated after dispose would keep dead-client references
+    // alive and make the bookkeeping lie about what is live.
+    this.liveClients.clear();
   }
 }
 

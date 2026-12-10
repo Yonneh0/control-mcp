@@ -117,6 +117,16 @@ export function loadRegistry(hostName: string, root: string = defaultKeysRoot())
     if (Number.isNaN(Date.parse(en.createdAt))) {
       throw new Error(`key registry at ${p}: lineage entry "${en.file}" has a non-ISO createdAt`);
     }
+    // KEYS-2: the optional lifecycle timestamps are epoch-ms numbers (see
+    // KeyLineageEntry) and drive purgeDue's `purgeAt < now` comparison. A
+    // hand-edited non-number ("soon") would load, never compare, and let a
+    // due key linger silently. Present must mean a finite number.
+    for (const field of ['purgeAt', 'retiredAt', 'purgedAt'] as const) {
+      const v = en[field];
+      if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v))) {
+        throw new Error(`key registry at ${p}: lineage entry "${en.file}" has a non-numeric ${field} (expected epoch-ms number)`);
+      }
+    }
     if (seen.has(en.file)) {
       throw new Error(`key registry at ${p}: duplicate lineage file "${en.file}"`);
     }

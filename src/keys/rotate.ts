@@ -7,7 +7,9 @@
 //   2. age gate       — rotateIfNeeded only: skip while the active key is
 //                       younger than ROTATE_AFTER_DAYS. rotateForce skips this.
 //   3. lock           — <keysDir>\rotate.lock, exclusive create ('wx'), content
-//                       = "<pid>@<ISO>" for postmortem. Stale steal after
+//                       = "<pid>@<ISO>@<random6>" for postmortem (the random
+//                       tail distinguishes two locks acquired in the same
+//                       second; see acquireLock). Stale steal after
 //                       LOCK_STALE_MS (10 min) by mtime. Never held across a
 //                       yield that isn't part of the rotation itself.
 //   4. double-check   — under the lock, re-read the registry and re-apply the

@@ -112,6 +112,34 @@ describe('key registry persistence', () => {
     ).toThrow(/duplicate lineage file/);
   });
 
+  it('rejects a hand-edited non-numeric lifecycle timestamp instead of letting a key linger (KEYS-2)', () => {
+    const write = (entry: Record<string, unknown>): void => {
+      saveRegistry('testbox', makeRegistry(), root);
+      writeFileSync(
+        registryPath('testbox', root),
+        JSON.stringify({
+          version: 1,
+          host: 'testbox',
+          active: 'k001',
+          lineage: [{ file: 'k001.ed25519', pubBlob: 'x', comment: 'c', createdAt: '2026-12-10T03:31:16-05:00', status: 'retired', ...entry }],
+        }),
+        'utf8',
+      );
+    };
+    // The lifecycle timestamps are epoch-ms numbers; an unparseable one used
+    // to load and never compare, so a due key lingered silently. Present
+    // must mean a finite number.
+    expect(() => { write({ purgeAt: 'soon' }); loadRegistry('testbox', root); }).toThrow(/non-numeric purgeAt/);
+    expect(() => { write({ retiredAt: 'someday' }); loadRegistry('testbox', root); }).toThrow(/non-numeric retiredAt/);
+    expect(() => { write({ purgedAt: 'not-a-date' }); loadRegistry('testbox', root); }).toThrow(/non-numeric purgedAt/);
+    // Null is present-but-invalid: fail toward refusal, not toward silence.
+    expect(() => { write({ purgeAt: null }); loadRegistry('testbox', root); }).toThrow(/non-numeric purgeAt/);
+    // A finite epoch-ms number still loads (no over-refusal).
+    write({ purgeAt: 1750000000000, retiredAt: 1746000000000 });
+    const loaded = loadRegistry('testbox', root);
+    expect(loaded?.lineage[0].purgeAt).toBe(1750000000000);
+  });
+
   it('activeEntry resolves the active lineage entry (and null when it is gone)', () => {
     const reg = makeRegistry();
     expect(activeEntry(reg)?.file).toBe('k001.ed25519');

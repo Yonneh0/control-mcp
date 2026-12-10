@@ -56,17 +56,33 @@ async function main(): Promise<void> {
     console.error('control-mcp: shutting down, closing transports...');
     // Watchdog: if teardown hangs, end with a non-zero code so the failure is visible.
     const watchdog = setTimeout(() => process.exit(1), SHUTDOWN_BUDGET_MS);
+    // Teardown failures are collected, not swallowed: a shutdown that failed
+    // to close things cleanly is not a clean shutdown, so the exit code says
+    // so and names what failed. (Restart-loop note: these failures happen at
+    // TEARDOWN, not startup - a supervisor that restarts on non-zero exit
+    // gets a healthy process each time, so this cannot self-sustain.)
+    const failures: string[] = [];
     try {
       disposeTools();
     } catch (err: unknown) {
-      console.error('control-mcp: tool disposal failed during shutdown:', err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('control-mcp: tool disposal failed during shutdown:', msg);
+      failures.push(`tool disposal: ${msg}`);
     }
     try {
       ssh.closeAll();
     } catch (err: unknown) {
-      console.error('control-mcp: ssh.closeAll failed during shutdown:', err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('control-mcp: ssh.closeAll failed during shutdown:', msg);
+      failures.push(`ssh.closeAll: ${msg}`);
     }
     clearTimeout(watchdog);
+    if (failures.length > 0) {
+      console.error(
+        `control-mcp: shutdown completed with ${failures.length} teardown failure(s): ${failures.join('; ')}`,
+      );
+      process.exit(1);
+    }
     process.exit(0);
   };
 
