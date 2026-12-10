@@ -276,7 +276,11 @@ export function describeEventSinkPolicy(): string {
   return (
     'Event monitoring is poll-based, never push: each watched host is re-queried on a fixed interval ' +
     '(30000 ms default, 5000 ms floor) and every poll is diffed against the record identifiers this monitor ' +
-    'has already seen, so the same log record can never be emitted twice. Monitors are per host and carry ' +
+    'has already seen. Records with stable identifiers (Windows RecordId, journald __CURSOR__) are deduped by ' +
+    'identifier; records without one fall back to a content hash, which dedupes identical content only while ' +
+    'that hash is still in the seen window (capped, oldest evicted) - so an identical line CAN be emitted ' +
+    'again after eviction, and a genuinely new event whose text matches a still-remembered line is ' +
+    'suppressed. Monitors are per host and carry ' +
     'baseline semantics: the first poll of start() only records identifiers (RecordId for the Windows event ' +
     'log, __CURSOR__ for the journal) and emits nothing, so a fresh monitor reports only events ' +
     'that occur while it is active. A poll only counts as a usable baseline when the query exited cleanly or ' +
@@ -480,12 +484,15 @@ export class EventMonitor {
     this.clearTimer(state);
   }
 
-  listWatched(): string[] {
-    const names: string[] = [];
+  /** Watched hosts and whether each has taken its baseline. `primed: false` means
+   *  the watch is up but a poll was unusable (failed/timed-out/unparseable), so
+   *  the next usable poll re-baselines instead of replaying history. */
+  listWatched(): Array<{ name: string; primed: boolean }> {
+    const out: Array<{ name: string; primed: boolean }> = [];
     for (const state of this.watched.values()) {
-      if (state.watching) names.push(state.name);
+      if (state.watching) out.push({ name: state.name, primed: state.primed });
     }
-    return names;
+    return out;
   }
 
   /**

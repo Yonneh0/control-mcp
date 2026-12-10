@@ -1,18 +1,14 @@
 import { describe, it, expect } from 'vitest';
-import { toolError } from '../src/errors.js';
+import { ERR_CODES, toolError } from '../src/errors.js';
+import { DEFAULT_HINTS } from '../src/hints.js';
 import type { ErrCode } from '../src/errors.js';
 
-const CODES: Array<{ code: ErrCode; message: string }> = [
-  { code: 'AUTH_FAILED', message: 'the presented key was refused by the host' },
-  { code: 'HOST_UNREACHABLE', message: 'no interface answered for 10.0.0.7' },
-  { code: 'CAPABILITY_UNAVAILABLE', message: 'this host has no scripted-RDP path' },
-  { code: 'TRANSPORT_SEVERED_RISK', message: 'this command stops the service carrying our transport' },
-  { code: 'TIMEOUT', message: 'the command did not finish within its budget' },
-  { code: 'SESSION_GONE', message: 'the shell session was closed by the peer' },
-  { code: 'BAD_ARGS', message: 'the host name given is not configured' },
-  { code: 'REMOTE_ERROR', message: 'the remote command exited non-zero' },
-  { code: 'INTERNAL', message: 'an internal invariant failed' },
-];
+// Derived from the runtime code list, not hand-written: every code that exists
+// is pinned by the plumbing tests below, and a new code cannot slip in unpinned.
+const CODES: Array<{ code: ErrCode; message: string }> = ERR_CODES.map((code) => ({
+  code,
+  message: `synthetic failure for ${code}`,
+}));
 
 describe('toolError', () => {
   it.each(CODES)('refuses $code with one text block and matching structuredContent', (row) => {
@@ -36,6 +32,19 @@ describe('toolError', () => {
     expect((result.structuredContent.hint as string).length).toBeGreaterThan(20);
     expect(result.content[0].text.includes(result.structuredContent.hint as string)).toBe(true);
     expect(result.content[0].text.includes('\n→ ')).toBe(true);
+  });
+
+  // Ratchet: the hint plumbing (hint ?? DEFAULT_HINTS[code], riding on both the
+  // text line and structuredContent) is pinned for EVERY code WITH an explicit
+  // override too. Boundary: this pins the in-process contract; SDK-level zod
+  // refusals sit inside it only once the registry pre-parses before the SDK's
+  // own validation (registry.ts define()).
+  it.each(CODES)('$code override replaces the default hint in both surfaces', (row) => {
+    const custom = `site-specific recovery for ${row.code}`;
+    const result = toolError(row.code, row.message, { probe: 'synthetic' }, custom);
+    expect(result.structuredContent.hint).toBe(custom);
+    expect(result.content[0].text.endsWith(`\n→ ${custom}`)).toBe(true);
+    expect(result.content[0].text).not.toContain(DEFAULT_HINTS[row.code]);
   });
 
   it('lets a call site override the default hint', () => {

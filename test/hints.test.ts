@@ -1,25 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import { DEFAULT_HINTS, execOutcomeHint } from '../src/hints.js';
-import { toolError } from '../src/errors.js';
+import { ERR_CODES, toolError } from '../src/errors.js';
 import type { ErrCode } from '../src/errors.js';
 
-// The compile-time half of the self-learning contract. Indexing every member of
-// ErrCode as a key here means a new code cannot join the union without either a
-// hint in the table or a failing typecheck on this literal — the promise is that
-// no error ever ships without a next step, so the union itself is the test input.
-const EVERY_CODE: Record<ErrCode, true> = {
-  AUTH_FAILED: true,
-  HOST_UNREACHABLE: true,
-  CAPABILITY_UNAVAILABLE: true,
-  TRANSPORT_SEVERED_RISK: true,
-  TIMEOUT: true,
-  SESSION_GONE: true,
-  BAD_ARGS: true,
-  REMOTE_ERROR: true,
-  INTERNAL: true,
-};
-
-const CODE_NAMES = Object.keys(EVERY_CODE) as ErrCode[];
+// The runtime half of the self-learning contract: the codes come from the
+// registry's ERR_CODES tuple, not a hand-listed mirror of it, so adding a code
+// to errors.ts automatically demands a hint here and removing one catches a
+// stale hint. The compile-time half still holds: DEFAULT_HINTS is a
+// Record<ErrCode, string>, so a missing entry fails typecheck.
+const CODE_NAMES: ErrCode[] = [...ERR_CODES];
 const CODES: Array<{ code: ErrCode }> = CODE_NAMES.map((code) => ({ code }));
 
 // A hint is only worth sending if it names something the caller can act on: a
@@ -53,6 +42,10 @@ describe('DEFAULT_HINTS', () => {
   // Runtime mirror of the type-level check: the table has exactly the codes the
   // union has, so a hint added for a code that no longer exists is caught too.
   it('covers every ErrCode and nothing else', () => {
+    // Non-empty guard (tool-name-integrity precedent): a silently-emptied list
+    // must fail loudly instead of passing vacuously against another empty list.
+    expect(CODE_NAMES.length).toBeGreaterThan(0);
+    expect(Object.keys(DEFAULT_HINTS).length).toBeGreaterThan(0);
     expect(Object.keys(DEFAULT_HINTS).sort()).toEqual([...CODE_NAMES].sort());
   });
 

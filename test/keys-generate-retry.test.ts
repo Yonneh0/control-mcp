@@ -62,6 +62,24 @@ describe('generateManagedKeyPair bounded retry', () => {
     expect(calls).toBe(3);
   });
 
+  // Anti-hidden-retry pin (e957ab4 family): the retry budget must be spent ONLY
+  // on failed draws. A regression that burns an extra draw on the happy path
+  // (re-drawing "to verify", regenerating after a good result) would still pass
+  // every failure-scenario test above while silently halving the effective
+  // budget. The happy path must cost exactly one draw.
+  it('a first-draw success costs exactly one draw (no hidden retry on the happy path)', () => {
+    const valid = generateManagedKeyPair();
+    let calls = 0;
+    const good: RawKeygen = () => {
+      calls++;
+      return { private: valid.privatePem, public: valid.publicBody };
+    };
+    const r = generateManagedKeyPair(good);
+    expect(calls).toBe(1);
+    expect(r.attempts).toBe(1);
+    expect(r.pubBlob).toBe(valid.pubBlob);
+  });
+
   it('a truncated public blob is refused by the ssh2-independent shape check', () => {
     // A valid private side with a 50-byte public blob: parseKey passes the
     // private check, so only the explicit 51-byte shape check can catch this —

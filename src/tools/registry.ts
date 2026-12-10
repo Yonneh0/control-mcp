@@ -14,6 +14,7 @@ import {
   hostUsageOf,
   sanitizeHostName,
   toResolvedHost,
+  usageOfResolvedHost,
   type HostEntry,
   type ResolvedHost,
 } from '../hosts/store.js';
@@ -840,7 +841,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         `interfaces: ${iface || 'none probed'}\n` +
         sshLine + '\n' +
         `rdp: ${rd.available ? 'prerequisites present (NOT a verified session)' : 'refused'} -- ${rd.reason}`,
-        { status, rdpVerdict: rd, interfacePick: pick, classification: hostUsageOf(h), description: h.description ?? null },
+        { status, rdpVerdict: rd, interfacePick: pick, classification: usageOfResolvedHost(h), description: h.description ?? null },
       );
     },
   );
@@ -1687,7 +1688,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           { host: h.name, duplicate: true, cycle: snapshot, hint: `power_status ${h.name}` },
         );
       }
-      const usage = hostUsageOf(h);
+      const usage = usageOfResolvedHost(h);
       const caution =
         usage.usage === 'production'
           ? `\nCAUTION: ${h.name} is classified production${usage.explicit ? '' : ' by default (never classified)'} — anything served on it stopped for the duration of this cycle.`
@@ -1873,7 +1874,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         // The monitor holds one shared interval; recreating it at a new cadence
         // resets every watched host's baseline and drops queued-but-undrained
         // events. Say so rather than pretending the restart is free.
-        const previous = p.events.listWatched();
+        const previous = p.events.listWatched().map((w) => w.name);
         p.events.dispose();
         p.setEvents(new EventMonitor(ssh, { intervalMs, hosts: hostMapOf(store.all(), cfg) }));
         const ok: string[] = [];
@@ -1902,7 +1903,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         if (failed.length) line += ` RESTART FAILED for: ${failed.join('; ')}.`;
         return toolText(`${line} Drain with monitor_events. ${describeEventSinkPolicy()}`, { host: h.name, intervalMs: eff, restartFailed: failed });
       }
-      if (p.events.listWatched().includes(h.name)) {
+      if (p.events.listWatched().some((w) => w.name === h.name)) {
         return toolText(`monitor ${h.name}: already watching every ${p.events.getIntervalMs()}ms (no-op; no new baseline). Drain with monitor_events.`, { host: h.name, intervalMs: p.events.getIntervalMs(), noop: true });
       }
       await p.events.start(h.name);
@@ -1916,7 +1917,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     { host: z.string().min(1) },
     async ({ host }) => {
       const h = p.requireHost(host);
-      if (!p.events.listWatched().includes(h.name)) {
+      if (!p.events.listWatched().some((w) => w.name === h.name)) {
         throw new ControlError('BAD_ARGS', `host "${h.name}" is not being watched; nothing to stop. monitor_list shows which hosts are watched.`, { host: h.name, watched: p.events.listWatched() }, 'run monitor_list to see watched hosts, or monitor_start to begin watching this one');
       }
       p.events.stop(h.name);
@@ -1926,10 +1927,15 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.noArgs(
     'monitor_list',
-    'List hosts currently watched by the system-event monitor; empty means none.',
+    'List hosts currently watched by the system-event monitor; each line names the host and whether its baseline has been taken (primed) or a poll was unusable and it is re-baselining (unprimed); empty means none.',
     () => {
       const list = p.events.listWatched();
-      return toolText(list.join('\n') || 'no hosts are being watched', { watched: list });
+      return toolText(
+        list.length === 0
+          ? 'no hosts are being watched'
+          : list.map((w) => `${w.name} (${w.primed ? 'primed' : 'unprimed - re-baselining'})`).join('\n'),
+        { watched: list },
+      );
     },
   );
 
@@ -1940,9 +1946,9 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     async ({ host }) => {
       if (host !== undefined) {
         const h = p.requireHost(host);
-        if (!p.events.listWatched().includes(h.name)) {
+        if (!p.events.listWatched().some((w) => w.name === h.name)) {
           const watched = p.events.listWatched();
-          throw new ControlError('BAD_ARGS', `host "${h.name}" is not being watched (watched: ${watched.join(', ') || 'none'}); an empty drain here does not mean "no events", it means this host is not monitored.`, { host: h.name, watched }, 'monitor_start this host first, then drain');
+          throw new ControlError('BAD_ARGS', `host "${h.name}" is not being watched (watched: ${watched.map((w) => w.name).join(', ') || 'none'}); an empty drain here does not mean "no events", it means this host is not monitored.`, { host: h.name, watched }, 'monitor_start this host first, then drain');
         }
         const one = p.events.drainEvents(h.name);
         const dropped = p.events.getDroppedCount(h.name);
@@ -2400,7 +2406,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           : 'the box powers off; reach it again only by rebooting it on site, unless it answers a wake packet (see wol_wake/power_cycle, and note the NIC must be armed).';
       return toolText(
         `host_power ${h.name} (${action}): "${pw.command}" issued; ${exitLabel(pw.result)} -- ${tail} ${pw.note} Classification: ${hostClassification(h)}.`,
-        { host: h.name, action, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note, classification: hostUsageOf(h) },
+        { host: h.name, action, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note, classification: usageOfResolvedHost(h) },
       );
     },
   );

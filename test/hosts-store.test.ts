@@ -279,4 +279,128 @@ describe('HostStore', () => {
     expect(b.get('alpha')?.ssh?.passwordEnv).toBe('MY_CUSTOM_PW_VAR');
     expect(toResolvedHost(b.get('alpha') as HostEntry).ssh.passwordEnv).toBe('MY_CUSTOM_PW_VAR');
   });
+
+  // STORE-2 / STORE-1: the registry invariant is "a name, alias, or address
+  // resolves to exactly one entry" (config.toml enforces it at load via
+  // schema.ts superRefine). The runtime store must not be the soft path. The
+  // lead reproduced it live on MSI: host_remember(name="msi-2222",
+  // address="MSI") resolved "MSI" CASE-INSENSITIVELY to the entry NAMED "msi",
+  // merged the patch into it, silently dropped the requested name, and rewrote
+  // msi's address (10.255.0.11) to the hostname; a temporary alias description
+  // stuck to msi across later updates. These tests mirror that shape exactly.
+  it('refuses a name whose address resolves to a DIFFERENT entry, case-insensitively, naming both (MSI live repro)', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'msi', address: '10.255.0.11', description: 'the workstation' });
+    let err: HostResolveError | undefined;
+    try {
+      store.upsert({ name: 'msi-2222', address: 'MSI', description: 'temporary test alias' });
+    } catch (e) {
+      err = e as HostResolveError;
+    }
+    expect(err).toBeInstanceOf(HostResolveError);
+    expect(err!.message).toContain('msi-2222');
+    expect(err!.message).toContain('msi');
+    expect(err!.detail).toMatchObject({ requested: 'msi-2222', takenBy: 'msi', identifier: 'MSI' });
+    // Nothing mutated: no phantom entry, the owner's address and description
+    // intact, and the refused patch's description landed nowhere.
+    expect(store.get('msi-2222')).toBeUndefined();
+    const msi = store.get('msi') as HostEntry;
+    expect(msi.address).toBe('10.255.0.11');
+    expect(msi.description).toBe('the workstation');
+    expect(store.all().some((e) => e.description === 'temporary test alias')).toBe(false);
+  });
+
+  it('refuses an alias that claims another entry (name-vs-alias shape)', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'web1', address: '192.0.2.10' });
+    let err: HostResolveError | undefined;
+    try {
+      store.upsert({ name: 'x1', address: '192.0.2.11', aliases: ['web1'] });
+    } catch (e) {
+      err = e as HostResolveError;
+    }
+    expect(err).toBeInstanceOf(HostResolveError);
+    expect(err!.detail).toMatchObject({ requested: 'x1', takenBy: 'web1', identifier: 'web1' });
+    expect(store.get('x1')).toBeUndefined();
+  });
+
+  it('refuses to merge a differently-named entry onto an address owned by another entry (DHCP recycle), facts intact', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'server-b', address: '192.0.2.99', mac: 'AA:BB:CC:DD:EE:FF', hostname: 'old-box' });
+    let err: HostResolveError | undefined;
+    try {
+      store.upsert({ name: 'x1', address: '192.0.2.99' });
+    } catch (e) {
+      err = e as HostResolveError;
+    }
+    expect(err).toBeInstanceOf(HostResolveError);
+    // The refusal discloses who owns the address - the "already known as" half
+    // of the fix, so stale mac/hostname facts can never ride onto a new entry.
+    expect(err!.message).toContain('server-b');
+    const b = store.get('server-b') as HostEntry;
+    expect(b.mac).toBe('AA:BB:CC:DD:EE:FF');
+    expect(b.hostname).toBe('old-box');
+    expect(store.get('x1')).toBeUndefined();
+  });
+
+  it('still merges same-entry updates, including an address-only patch that resolves to the entry itself', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'msi', address: '10.0.0.5' });
+    const m = store.upsert({ name: 'msi', address: '10.0.0.5', description: 'updated' });
+    expect(m.description).toBe('updated');
+    // The address-only form (resolve() records credentials this way) must keep
+    // working: it finds the owning entry and patches it, no collision.
+    store.upsert({ address: '10.0.0.5', ssh: { user: 'op' } });
+    expect(store.get('msi')?.ssh?.user).toBe('op');
+    expect(store.get('msi')?.name).toBe('msi');
+  });
+
+  it('seedFromConfig skips (and reports) a config host whose keys a runtime entry already owns', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'runtime-box', address: '192.0.2.77' });
+    const errs: string[] = [];
+    const origErr = console.error;
+    console.error = (msg?: unknown) => {
+      errs.push(String(msg));
+    };
+    try {
+      store.seedFromConfig([cfgHost('config-box', '192.0.2.77')]);
+    } finally {
+      console.error = origErr;
+    }
+    expect(store.get('config-box')).toBeUndefined();
+    expect(store.get('runtime-box')?.address).toBe('192.0.2.77');
+    expect(errs.some((m) => m.includes('config-box'))).toBe(true);
+  });
+
+  it('toResolvedHost carries the DEFAULT usage for an unclassified entry (no fail-open hole)', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'bare', address: '192.0.2.30' });
+    const host = toResolvedHost(store.get('bare') as HostEntry);
+    // A consumer testing `h.usage === 'production'` must see the default the
+    // rest of the code applies, not undefined - an unclassified machine must
+    // never read as non-production. The unset-ness stays visible via the flag.
+    expect(host.usage).toBe('production');
+    expect(host.usageDeclared).toBe(false);
+  });
+
+  it('names the real gap for an IPv6 literal instead of "cannot parse"', () => {
+    const store = new HostStore(path, { now });
+    expect(() => store.resolve('fd00::1')).toThrow(/IPv6 literals .* are not supported/);
+  });
+
+  it('refuses addresses that a future CLI consumer could mistake for flags (defense-in-depth)', () => {
+    // Cycle-8 #2: inert today (only the guarded net_probe ping consumes an
+    // address as a CLI arg) but an address is free-form store data; refusing
+    // flag-shaped values at the door keeps a future shelling-out consumer safe.
+    const store = new HostStore(path, { now });
+    for (const bad of ['-rf', '-h', '.hidden', 'a b', 'a;b', 'a|b']) {
+      expect(() => store.upsert({ name: `x${bad}`, address: bad })).toThrow(HostResolveError);
+    }
+    expect(store.all()).toHaveLength(0);
+    // The auto-create path (resolve of an unknown reference) hits the same door.
+    expect(() => store.resolve('-rf')).toThrow(HostResolveError);
+    store.upsert({ name: 'ok-box', address: 'ok-box.example.com' });
+    expect(store.get('ok-box')?.address).toBe('ok-box.example.com');
+  });
 });

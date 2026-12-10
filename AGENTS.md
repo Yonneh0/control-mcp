@@ -63,9 +63,17 @@ matter how else it looks:
 - **Report measured values only.** `exec` reports a signal only when the server
   confirmed one; a timeout says TERM was requested and the process *may* still be
   running; `admin_exec` says `not measured` when the probe is inconclusive.
-- **Every refusal carries a hint.** New error paths must surface an actionable next
-  step, in both the text line and `structuredContent` (fall back to `src/hints.ts`;
-  override with a specific hint at the call site when you can).
+- **Every tool-level refusal carries a hint.** New error paths must surface an
+  actionable next step, in both the text line and `structuredContent` (fall back to
+  `src/hints.ts`; override with a specific hint at the call site when you can).
+  Scope, measured not assumed: this covers refusals built by `toolError` - 100% of
+  in-process error paths. A schema violation never reaches them: the SDK parses
+  `inputSchema` before the tool callback (`validateToolInput`,
+  @modelcontextprotocol/sdk 1.32.2, `dist/esm/server/mcp.js:216-235`), and a failed
+  parse throws `McpError(InvalidParams)` - surfacing as JSON-RPC error -32602
+  carrying the zod message, outside the hint guarantee by design (exact per-tool
+  listings are kept deliberately; see README "Honesty model"). Tools registered
+  without an `inputSchema` skip SDK validation entirely (`mcp.js:221-223`).
 - **Fail safe toward refusal** in the safety gate and the power/overwrite guards.
 
 ## Code invariants
@@ -79,7 +87,12 @@ matter how else it looks:
 - **Safety gate:** any new command-executing tool must route through
   `safety.checkCommand`. Do not weaken the self-sever patterns; if you change
   parsing, keep the refusal/over-refusal tests honest (both the refused set and the
-  allowed set must still pass).
+  allowed set must still pass). The gate pattern-matches the command string it is
+  handed - it is a guard against *careless commands*, not against deliberate
+  indirection: a launcher (`powershell -File ...`, `bash /tmp/x.sh`) shows the gate
+  only the launcher, and `file_upload`/`file_write`/`file_patch` can put the script
+  body on the host without ever passing through the gate. A clean gate result is
+  never an approval of what a script does inside.
 - **Secrets:** never commit a secret, private key, password, token, real host
   address, username, MAC, SID, or credential path. Tests use the RFC 5737
   documentation range (`192.0.2.0/24`) and clearly-fake fixtures. Secrets are

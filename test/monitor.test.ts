@@ -145,7 +145,7 @@ describe('EventMonitor baseline semantics', () => {
       const monitor = new EventMonitor(makeFake(() => baseline, calls), { intervalMs: 5000, hosts: HOSTS });
       await monitor.start('win');
       expect(calls).toHaveLength(1);
-      expect(monitor.listWatched()).toEqual(['win']);
+      expect(monitor.listWatched()).toEqual([{ name: 'win', primed: true }]);
       expect(monitor.drainEvents()).toEqual([]);
       expect(monitor.drainEvents('win')).toEqual([]);
     } finally {
@@ -421,7 +421,10 @@ describe('EventMonitor resilience and halting', () => {
       );
       await monitor.start('win');
       await monitor.start('lin');
-      expect(monitor.listWatched()).toEqual(['win', 'lin']);
+      expect(monitor.listWatched()).toEqual([
+        { name: 'win', primed: true },
+        { name: 'lin', primed: true },
+      ]);
       await vi.advanceTimersByTimeAsync(5001);
       expect(winCalls).toHaveLength(2);
       expect(linCalls).toHaveLength(2);
@@ -542,6 +545,27 @@ describe('EventMonitor capability reporting', () => {
     expect(err.code).toBe('CAPABILITY_UNAVAILABLE');
     expect(err.message).toContain('journalctl: command not found');
   });
+
+  it('reports a watch whose baseline poll was unusable as watching-but-unprimed', async () => {
+    // A timed-out baseline (code null, nothing parseable) keeps the watch alive
+    // but must NOT count as baselined: listWatched() has to say so, because a
+    // caller reading "watching" alone would believe history is excluded.
+    const fake: SshTransportLike = {
+      exec: async () => ({
+        stdout: '',
+        stderr: '',
+        code: null,
+        signal: null,
+        truncated: false,
+        timedOut: true,
+        durationMs: 10_000,
+      }),
+    };
+    const monitor = new EventMonitor(fake, { intervalMs: 5000, hosts: HOSTS });
+    await monitor.start('win');
+    expect(monitor.listWatched()).toEqual([{ name: 'win', primed: false }]);
+    monitor.dispose();
+  });
 });
 
 describe('describeEventSinkPolicy', () => {
@@ -553,5 +577,11 @@ describe('describeEventSinkPolicy', () => {
     expect(text).toContain('poll');
     expect(text).toContain('baseline');
     expect(text).toContain('__CURSOR__');
+    // MON-2: the old "can never be emitted twice" claim was false for the
+    // content-hash fallback (evicted hashes re-emit identical lines), so the
+    // policy text must carry the limitation instead.
+    expect(text).toContain('content hash');
+    expect(text).toContain('evicted');
+    expect(text).not.toContain('can never be emitted twice');
   });
 });

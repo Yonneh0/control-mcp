@@ -1,15 +1,22 @@
 import { DEFAULT_HINTS } from './hints.js';
 
-export type ErrCode =
-  | 'AUTH_FAILED'
-  | 'HOST_UNREACHABLE'
-  | 'CAPABILITY_UNAVAILABLE'
-  | 'TRANSPORT_SEVERED_RISK'
-  | 'TIMEOUT'
-  | 'SESSION_GONE'
-  | 'BAD_ARGS'
-  | 'REMOTE_ERROR'
-  | 'INTERNAL';
+/** Runtime source of truth for the error codes. `as const satisfies` keeps the
+ *  literal tuple inspectable at runtime while the type below derives from it, so
+ *  the hint/error tests enumerate the codes instead of hand-listing them (a
+ *  hand-listed mirror drifts silently; this one cannot). */
+export const ERR_CODES = [
+  'AUTH_FAILED',
+  'HOST_UNREACHABLE',
+  'CAPABILITY_UNAVAILABLE',
+  'TRANSPORT_SEVERED_RISK',
+  'TIMEOUT',
+  'SESSION_GONE',
+  'BAD_ARGS',
+  'REMOTE_ERROR',
+  'INTERNAL',
+] as const satisfies readonly string[];
+
+export type ErrCode = (typeof ERR_CODES)[number];
 
 export function toolError(
   code: ErrCode,

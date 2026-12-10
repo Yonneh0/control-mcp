@@ -54,10 +54,18 @@ export function hostUsageOf(e: { usage?: HostUsage }): { usage: HostUsage; expli
   return e.usage !== undefined ? { usage: e.usage, explicit: true } : { usage: DEFAULT_HOST_USAGE, explicit: false };
 }
 
+/** hostUsageOf for a RESOLVED host: toResolvedHost always carries the resolved
+ *  usage, so unset-ness comes from the usageDeclared flag, not from absence. */
+export function usageOfResolvedHost(h: { usage?: HostUsage; usageDeclared?: boolean }): { usage: HostUsage; explicit: boolean } {
+  return { usage: h.usage ?? DEFAULT_HOST_USAGE, explicit: h.usageDeclared === true };
+}
+
 /** One classification line for tool text: description first, then the usage with
- *  its defaulted-ness visible. */
-export function hostClassification(e: { usage?: HostUsage; description?: string }): string {
-  const { usage, explicit } = hostUsageOf(e);
+ *  its defaulted-ness visible. Accepts a HostEntry (unset = usage absent) or a
+ *  ResolvedHost (which always carries the resolved usage plus usageDeclared). */
+export function hostClassification(e: { usage?: HostUsage; usageDeclared?: boolean; description?: string }): string {
+  const explicit = e.usageDeclared !== undefined ? e.usageDeclared : e.usage !== undefined;
+  const usage = e.usage ?? DEFAULT_HOST_USAGE;
   const desc = e.description !== undefined && e.description !== '' ? e.description : 'no description recorded';
   return `${desc} — usage=${usage}${explicit ? '' : ` (UNSET: assumed ${DEFAULT_HOST_USAGE}; classify with host_remember)`}`;
 }
@@ -211,7 +219,7 @@ export class HostStore {
     const hosts = [...this.entries.values()].sort((a, b) => a.name.localeCompare(b.name));
     const dir = dirname(this.path);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    const tmp = `${this.path}.tmp`;
+    const tmp = `${this.path}.tmp-${process.pid}-${Date.now()}`;
     writeFileSync(tmp, JSON.stringify({ version: 1, hosts }, null, 2) + '\n', 'utf8');
     renameSync(tmp, this.path);
   }
@@ -234,6 +242,46 @@ export class HostStore {
 
   /** Create or update; returns the stored entry. `patch` merges (ssh sub-objects too). */
   upsert(patch: Partial<HostEntry> & { name?: string; address?: string }): HostEntry {
+    // Cross-entry uniqueness (STORE-2): every identifier this patch claims -
+    // name, address, aliases, alternate addresses - must not already resolve to
+    // a DIFFERENT entry. get() is a case-insensitive linear scan over
+    // name/aliases/address/alternates, so a patch addressing "MSI" finds the
+    // entry NAMED "msi" (the lead's live repro: it merged there, dropped the
+    // requested name, and rewrote the owner's address to the hostname). The
+    // config path refuses this at load (schema.ts superRefine); the runtime
+    // path mirrors it and names both entries instead of silently picking one.
+    const targetName = patch.name?.trim() ?? '';
+    if (targetName !== '') {
+      const claimed = [targetName];
+      if (patch.address !== undefined) claimed.push(patch.address.trim());
+      for (const a of patch.aliases ?? []) claimed.push(a.trim());
+      for (const a of patch.alternateAddresses ?? []) claimed.push(a.trim());
+      for (const id of claimed) {
+        if (id === '') continue;
+        const found = this.get(id);
+        if (found !== undefined && this.key(found.name) !== this.key(targetName)) {
+          throw new HostResolveError(
+            'BAD_ARGS',
+            `cannot register "${targetName}": the identifier "${id}" is already claimed by entry "${found.name}" (address ${found.address}). A name, alias, or address must resolve to exactly one entry - update "${found.name}" by name, or remove it first, before claiming "${id}" for "${targetName}".`,
+            { requested: targetName, takenBy: found.name, identifier: id },
+          );
+        }
+      }
+    }
+    // DEFENSE-IN-DEPTH (cycle-8 #2): an address is a hostname or dotted quad
+    // and nothing else. Today the only consumer that passes one to a CLI is the
+    // guarded net_probe ping, so a leading-dash value is inert - but an address
+    // is free-form store data, and a future consumer that shells out with it
+    // would inherit argument injection. Refuse at the door: first character
+    // alphanumeric, remainder letters/digits/dot/underscore/hyphen.
+    const incomingAddress = patch.address?.trim();
+    if (incomingAddress !== undefined && incomingAddress !== '' && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(incomingAddress)) {
+      throw new HostResolveError(
+        'BAD_ARGS',
+        `address "${incomingAddress}" is not a valid hostname or dotted address: the first character must be alphanumeric and the rest must be letters, digits, dots, underscores, or hyphens. Addresses starting with "-" or "." are refused so no consumer can mistake them for a flag or option.`,
+        { address: incomingAddress },
+      );
+    }
     const existing =
       (patch.name ? this.get(patch.name) : undefined) ?? (patch.address ? this.get(patch.address) : undefined);
     const name = existing?.name ?? patch.name?.trim() ?? '';
@@ -335,7 +383,14 @@ export class HostStore {
     }
     const parsed = parseHostRef(spec);
     if (!parsed) {
-      throw new HostResolveError('BAD_ARGS', `cannot parse host reference "${spec}"; expected name, address, or user@address[:port]`, { spec });
+      const v6ish = spec.includes(':') && /^\[?[0-9A-Fa-f:]+\]?$/.test(spec.trim());
+      throw new HostResolveError(
+        'BAD_ARGS',
+        v6ish
+          ? `cannot parse host reference "${spec}": IPv6 literals (bracketed or bare) are not supported yet - bracketed-v6 is a backlog feature; use a hostname, an IPv4/dotted address, or user@address[:port]`
+          : `cannot parse host reference "${spec}"; expected name, address, or user@address[:port]`,
+        { spec },
+      );
     }
     let entry = this.get(spec) ?? this.get(parsed.address);
     if (!entry) {
@@ -379,7 +434,16 @@ export class HostStore {
           ...(h.rdp.passwordEnv ? { passwordEnv: h.rdp.passwordEnv } : {}),
         };
       }
-      const entry = this.upsert(patch);
+      let entry: HostEntry;
+      try {
+        entry = this.upsert(patch);
+      } catch (err) {
+        // A config host that collides with a runtime entry (same name, address,
+        // or alternate) must not brick startup: report it and skip; the runtime
+        // entry keeps the key and the operator decides which side is stale.
+        console.error(`control-mcp: config host "${h.name}" skipped at seed: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
       entry.source = existing && existing.source !== 'config' ? existing.source : 'config';
       if (!existing) entry.firstSeen = this.now();
     }
@@ -411,6 +475,8 @@ export type ResolvedHost = Omit<HostConfig, 'os'> & {
   mac?: string;
   description?: string;
   usage?: HostUsage;
+  /** True only when the STORED entry declared usage; false/absent = the default was applied. */
+  usageDeclared?: boolean;
 };
 
 export function toResolvedHost(e: HostEntry): ResolvedHost {
@@ -445,6 +511,12 @@ export function toResolvedHost(e: HostEntry): ResolvedHost {
     // Classification rides through for the same reason: a tool that is about to
     // cut power must be able to see what the operator called this machine.
     ...(e.description ? { description: e.description } : {}),
-    ...(e.usage ? { usage: e.usage } : {}),
+    // ALWAYS carry the resolved usage: an unset entry means DEFAULT_HOST_USAGE
+    // (production), and a consumer testing `h.usage === 'production'` must see
+    // that default, not undefined - failing open for an unclassified machine is
+    // how a production box loses its protection. Unset-ness stays visible via
+    // usageDeclared where it is phrased (hostClassification, host_remember).
+    usage: hostUsageOf(e).usage,
+    usageDeclared: e.usage !== undefined,
   };
 }

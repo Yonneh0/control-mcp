@@ -10,7 +10,8 @@ it measured, never a fabricated success.
 
 Honest, machine-checkable reporting is the whole product. If a capability is not
 configured, not possible, or was not observed, the result says so — and every
-refusal carries an actionable recovery hint so the calling agent can self-correct.
+tool-level refusal carries an actionable recovery hint so the calling agent can
+self-correct.
 
 ## Honesty model
 
@@ -23,7 +24,19 @@ Every tool result has a human summary and a machine-readable half:
 
 The recovery hint rides on the text line, so even single-block clients see it. A
 call site supplies a specific hint when it can; otherwise the per-code table in
-`src/hints.ts` fills one in, so **no error ships without a next step**.
+`src/hints.ts` fills one in, so **no tool-level error ships without a next step**.
+
+Scope of that guarantee, measured against the SDK rather than assumed: it covers
+every refusal built by `toolError` - 100% of in-process error paths. A schema
+violation never reaches `toolError`: the MCP SDK parses `inputSchema` before the
+tool callback (`validateToolInput`, @modelcontextprotocol/sdk 1.32.2,
+`dist/esm/server/mcp.js:216-235`), and a failed parse throws
+`McpError(InvalidParams)`, surfacing as JSON-RPC error -32602 carrying the zod
+message. That is outside the hint guarantee by design: exact per-tool schemas are
+kept so agents learn how to call each tool, rather than degrading every listing
+to a permissive object to hint at arguments that were already invalid. Tools
+registered without an `inputSchema` skip SDK validation entirely
+(`mcp.js:221-223`).
 
 | code | when it is raised |
 |------|-------------------|
@@ -581,6 +594,17 @@ was used, and a redacted audit trail defeats its own purpose — the redaction c
 itself becomes the thing that leaks in a future refactor. The gate is configurable:
 `safety.refuseSelfSevering = false` turns it off (and the guard stays on when there
 is no config at all).
+
+Scope limit, stated plainly: the gate pattern-matches the command string it is
+handed. It is a guard against **careless** commands, not against deliberate
+indirection - a launcher (`powershell -ExecutionPolicy Bypass -File C:\...\x.ps1`,
+`bash /tmp/x.sh`) shows the gate only the launcher, never the body, and
+`file_upload`/`file_write`/`file_patch` can place that body on the host without
+passing through the gate at all. A clean gate result therefore means "this command
+string does not match a known transport-severing pattern" - it is never an approval
+of what the command does inside. Deciding what a script does is still the
+operator's job; the gate cannot be that job, and pretending otherwise (by parsing
+script bodies, say) would trade a real boundary for a false sense of security.
 
 Power operations are loud by design: `confirm: "yes"` is required, and any host
 resolving to localhost/loopback or to an address of the machine running control-mcp
