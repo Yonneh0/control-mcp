@@ -1913,7 +1913,16 @@ int cmd_serve(const Config& cfg) {
     const socket_t listen_fd = ssh_bind_get_fd(bind);
     for (;;) {
         ssh_session session = ssh_new();
-        if (!session) break;
+        if (!session) {
+            // F8-4: a bare break fell through to `return 0`, reporting a loop
+            // that could not allocate a single session as a clean exit. Say so
+            // and exit non-zero so the task manager sees the failure.
+            std::fprintf(stderr, "[ps-sshd] ssh_new() failed (out of memory?); exiting\n");
+            std::fflush(stderr);
+            ssh_bind_free(bind);
+            ssh_finalize();
+            return 1;
+        }
         auto conn = std::make_shared<Conn>();
         conn->audit_path = audit_path;
         conn->authz_path = authz_path;

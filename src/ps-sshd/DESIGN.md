@@ -189,12 +189,16 @@ until a client integration actually hits it (see README "Known limits").
    client key's public half here and in the user's `~/.ssh/authorized_keys`),
    `audit.log` (created on first write).
 4. ACL: state dir and key files restricted to SYSTEM + Administrators.
-5. Task: `schtasks /Create /TN <task-name> /SC ONSTART /RU SYSTEM /RL HIGHEST
-   /TR "<exe> serve --port N --state-dir <state>" /F` (`--task-name` overrides
-   the default `ps-sshd`), a firewall rule named after the task, then `/Run`
-   so it is live immediately. The state dir is passed explicitly on the
-   command line so an isolated install can never silently fall back onto the
-   production state.
+5. Task: created from a task XML file (written to %TEMP%, UTF-16LE+BOM, the
+   shape `schtasks /Create /XML` expects) via `schtasks /Create /F /TN
+   <task-name> /XML <file>` (`--task-name` overrides the default `ps-sshd`).
+   The XML carries the principal (SYSTEM `S-1-5-18`, HighestAvailable) and the
+   settings the bare-flag form would silently inherit wrong: BootTrigger,
+   ExecutionTimeLimit PT0S (no 72 h kill), battery start/stop allowed,
+   StartWhenAvailable, RestartOnFailure (1 min x 999). A firewall rule named
+   after the task follows, then `/Run` so it is live immediately. The state
+   dir is passed explicitly as a task argument so an isolated install can
+   never silently fall back onto the production state.
 6. Verify: TCP-probe the port up to 5 s; report fingerprint + pairing one-liner
    (`ps-sshd keygen`, or paste any ed25519/rsa pubkey) in a MessageBox and on the
    console. Failures say exactly which step failed and what to clean up.

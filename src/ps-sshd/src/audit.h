@@ -1,5 +1,6 @@
 // One JSON object per line: {ts, event, ...fields}. Append-only, best effort -
-// audit failures are reported by the caller but never crash the session.
+// an append failure is reported once per process on stderr (and returned in
+// the bool) but never crashes the session.
 #pragma once
 
 #include <string>

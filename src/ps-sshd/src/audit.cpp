@@ -107,10 +107,28 @@ bool audit_append(const std::string& path, const std::string& event, const Audit
         }
     }
     FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "ab") != 0 || !f) return false;
-    std::size_t wrote = fwrite(line.data(), 1, line.size(), f);
-    fclose(f);
-    return wrote == line.size();
+    bool ok = false;
+    if (fopen_s(&f, path.c_str(), "ab") == 0 && f) {
+        std::size_t wrote = fwrite(line.data(), 1, line.size(), f);
+        fclose(f);
+        ok = wrote == line.size();
+    }
+    if (!ok) {
+        // F8-3: one loud line per process (mirrors rotation_warned above) so a
+        // disk-full or ACL denial cannot silently stop the audit trail. The
+        // session is never failed on an audit write (audit.h contract);
+        // callers that care still get the bool.
+        static bool append_warned = false;
+        if (!append_warned) {
+            append_warned = true;
+            std::fprintf(stderr,
+                         "[ps-sshd] audit append failed for %s; the audit trail "
+                         "may be incomplete\n",
+                         path.c_str());
+            OutputDebugStringA("[ps-sshd] audit append failed; trail may be incomplete\n");
+        }
+    }
+    return ok;
 }
 
 } // namespace psshd
