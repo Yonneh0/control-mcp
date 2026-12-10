@@ -167,6 +167,10 @@ describe('rotateForce happy path', () => {
     expect(outcome.status).toBe('rotated');
     if (outcome.status !== 'rotated') return;
     expect(outcome.keyId).toBe('k002');
+    // The draw count rides along on the outcome: a count of generate+verify
+    // draws for this pair, not a defect-rate claim (bounded by the retry cap).
+    expect(outcome.draws).toBeGreaterThanOrEqual(1);
+    expect(outcome.draws).toBeLessThanOrEqual(3);
     expect(outcome.inject.status).toBe('ok');
 
     // Ordering proof: at verify time, `current` still held the OLD key.

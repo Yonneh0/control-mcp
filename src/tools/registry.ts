@@ -106,7 +106,7 @@ export function outputPreview(res: { stdout: string; stderr: string; code: numbe
 function keyRotateResult(hostName: string, o: RotateOutcome): CallToolResult {
   if (o.status === 'rotated') {
     return toolText(
-      `key_rotate: rotated ${hostName} to ${o.keyId}; the previous active key is retired with a 30-day purge window`,
+      `key_rotate: rotated ${hostName} to ${o.keyId} (keygen draws: ${o.draws}); the previous active key is retired with a 30-day purge window`,
       { host: hostName, action: 'rotate', performed: true, outcome: o },
     );
   }
