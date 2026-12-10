@@ -199,7 +199,7 @@ until a client integration actually hits it (see README "Known limits").
    after the task follows, then `/Run` so it is live immediately. The state
    dir is passed explicitly as a task argument so an isolated install can
    never silently fall back onto the production state.
-6. Verify: TCP-probe the port up to 5 s; report fingerprint + pairing one-liner
+6. Verify: TCP-probe the port up to ~8 s (40 probes x 200 ms backoff, the `install.cpp` wait loop); report fingerprint + pairing one-liner
    (`ps-sshd keygen`, or paste any ed25519/rsa pubkey) in a MessageBox and on the
    console. Failures say exactly which step failed and what to clean up.
 
