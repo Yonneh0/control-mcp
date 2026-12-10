@@ -42,7 +42,17 @@
 // other post-retry figure is quoted for the same reason. This MITIGATES the
 // defect; the FIX belongs upstream in ssh2's key writer — a one-liner,
 // `pubBin = pubBin.slice(1)`, dropping the unused-bits octet unconditionally
-// instead of scanning for zeros. Do not patch node_modules.
+// instead of scanning for zeros. UPSTREAM: known and open as of 2026-12-10
+// (master checked that day — lib/keygen.js still carries the strip loop on
+// both the ed25519 and ec branches, so an upgrade will not fix this until the
+// fix PR ships): mscdex/ssh2#1390 (original report, opened 2024-05-22),
+// #1513 (names the over-strip in keygen.js), #1514 (links the unmerged fix
+// PR #1515, "keygen: fix over-stripping of ED25519 public key bytes", and
+// documents why the EC branch is unaffected — the byte after a leading 0x00
+// is always the 0x04 uncompressed-point marker), and #1537 (fullest write-up:
+// 74/20000 = 0.37%, damaged blobs 50 bytes not 51). Check whether a release
+// has merged #1515 before assuming the retry is still needed. Do not patch
+// node_modules.
 import ssh2 from 'ssh2';
 
 const { utils } = ssh2;

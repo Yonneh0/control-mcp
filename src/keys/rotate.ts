@@ -124,6 +124,8 @@ export type RotateOutcome =
   // draws = how many generate+verify draws generateManagedKeyPair needed for
   // this pair (1 = clean first draw; bounded by MAX_KEYGEN_ATTEMPTS). A count
   // of draws — not a defect-rate claim; do not compute a probability from it.
+  // Second use: if upstream ssh2#1515 ever lands, draws collapsing to 1 across
+  // rotations is the measured signal that the defect is gone.
   | { status: 'rotated'; keyId: string; inject: KeyOpRecord; draws: number }
   | { status: 'skipped-young'; keyId: string; ageDays: number }
   | { status: 'skipped-locked'; lockPath: string }
