@@ -1498,7 +1498,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'file_write',
-    'Write (or append) text to a remote file over SFTP as UTF-8 and report the byte count. Without append, an existing destination is refused unless overwrite:true and a directory target is refused — the same guard as file_upload. For targeted edits use file_patch.',
+    'Write (or append) text to a remote file over SFTP as UTF-8 and report the byte count. Without append, an existing destination is refused unless overwrite:true and a directory target is refused — the same guard as file_upload. For targeted edits use file_patch. This is a blind overwrite (no match check): text copied back from sanitized tool output can write escape sequences literally, so for byte-exact round-trips use file_download/file_upload instead.',
     {
       host: z.string().optional(),
       remotePath: z.string().min(1),
