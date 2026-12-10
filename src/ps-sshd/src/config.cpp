@@ -73,10 +73,29 @@ Config parse_config(int argc, char** argv) {
             ++i;
         } else if (a == "--ssh-dir") {
             if (!need_value(argc, argv, i, a.c_str(), v)) { cfg.error = v; return cfg; }
+            // Same rule as --state-dir (S8/F9): a relative override resolves
+            // against whatever cwd the process happens to have (an elevated
+            // install runs from system32), silently placing the key pair /
+            // authorized_keys somewhere unintended. Refused, not coerced.
+            if (!is_absolute_path(v)) {
+                cfg.error = "--ssh-dir must be an absolute path; relative paths are "
+                            "refused (same rule as --state-dir)";
+                return cfg;
+            }
             cfg.ssh_dir_override = v;
             ++i;
         } else if (a == "--program-dir") {
             if (!need_value(argc, argv, i, a.c_str(), v)) { cfg.error = v; return cfg; }
+            // Same rule as --state-dir, with a sharper edge: the task XML's
+            // <Exec><Command> receives this path and Task Scheduler resolves a
+            // relative path against ITS OWN working directory, so a relative
+            // override would point the scheduled task at a different exe than
+            // the one just installed — silent version skew.
+            if (!is_absolute_path(v)) {
+                cfg.error = "--program-dir must be an absolute path; relative paths are "
+                            "refused (same rule as --state-dir)";
+                return cfg;
+            }
             cfg.program_dir_override = v;
             ++i;
         } else if (a == "--timeout-ms") {

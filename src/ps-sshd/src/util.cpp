@@ -257,15 +257,25 @@ bool is_admin() {
     return ok && elevation.TokenIsElevated;
 }
 
+// CreateDirectoryW reports ERROR_ALREADY_EXISTS both when a DIRECTORY exists
+// at the path and when a FILE does. Conflating them would hand callers a
+// "ready" directory that is really a file, so accept the error only when the
+// path genuinely is a directory.
+static bool path_is_dir(const std::wstring& w) {
+    const DWORD attr = GetFileAttributesW(w.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
 bool ensure_dir(const std::string& path) {
     std::wstring w = utf8_to_wide(path);
     if (CreateDirectoryW(w.c_str(), nullptr)) return true;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return true;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return path_is_dir(w);
     // create parents then retry
     size_t pos = w.find_last_of(L"\\/");
     if (pos == std::wstring::npos || pos == 0) return false;
     if (!ensure_dir(wide_to_utf8(w.substr(0, pos)))) return false;
-    return CreateDirectoryW(w.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+    return CreateDirectoryW(w.c_str(), nullptr) ||
+           (GetLastError() == ERROR_ALREADY_EXISTS && path_is_dir(w));
 }
 
 bool file_exists(const std::string& path) {
@@ -286,7 +296,15 @@ bool write_file(const std::string& path, const std::string& content) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return false;
     f.write(content.data(), static_cast<std::streamsize>(content.size()));
-    return static_cast<bool>(f);
+    // Return only after the bytes have actually reached the file. Small
+    // payloads (private keys!) sit entirely in the stream buffer, so write()
+    // itself rarely fails — the failure (disk full, quota, ACL) surfaces at
+    // flush/close. Checking f before the ofstream destructor ran would report
+    // success for a truncated file (carryover claim, verified by reading).
+    f.flush();
+    if (f.fail()) return false;
+    f.close();
+    return !f.fail();
 }
 
 bool copy_file_atomic(const std::string& src, const std::string& dst) {

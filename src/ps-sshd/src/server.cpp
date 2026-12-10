@@ -971,7 +971,10 @@ static void sftp_dispatch(Chan& c, sftp_client_message msg) {
         auto sh = SftpHandle::make_file(file, rp.path, plan.append);
         ssh_string handle_s = sftp_handle_alloc(c.sftp, sh.get());
         if (handle_s == nullptr) {
-            CloseHandle(file);
+            // No CloseHandle here: sh owns the handle and its destructor
+            // (SftpHandle::~SftpHandle) closes it exactly once when sh leaves
+            // scope via this break. A manual CloseHandle on this path would
+            // double-close the same value — the OPENDIR path above never does.
             audit_sftp_op(*c.owner, "open", rp.path, SSH_FX_FAILURE);
             sftp_reply_status(msg, SSH_FX_FAILURE, "failed to allocate handle");
             break;
@@ -1581,6 +1584,17 @@ static void pump_sftp(Chan& c, ssh_session session) {
         // we are about to decrement (see sftp_inflight docs on Chan).
         c.sftp_inflight = 1;
         sftp_client_message msg = sftp_get_client_message(c.sftp);
+        // Defensive re-check (carryover triage item 1; TRIGGER UNCONFIRMED —
+        // see docs/AUDIT-STATE.md): the blocking read inside
+        // sftp_get_client_message runs packet callbacks (documented for
+        // cb_sftp_data at the Chan::sftp_inflight comment, "observed live");
+        // IF a CHANNEL_CLOSE/EOF callback can re-enter here, cb_channel_close
+        // runs reap_chan, which frees c.sftp and zeroes the counters. Without
+        // this check the loop would then decrement a zeroed sftp_pending
+        // (size_t underflow) and call sftp_get_client_message(nullptr).
+        // Stopping when the channel is closed or the sftp session is gone is
+        // unconditionally correct, confirmed trigger or not.
+        if (c.closed.load() || !c.sftp) break;
         if (!msg) {
             const char* err = ssh_get_error(session);
             audit(*c.owner, "sftp_read_error",
@@ -1817,11 +1831,28 @@ int cmd_serve(const Config& cfg) {
         if (job) {
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info)) &&
-                !AssignProcessToJobObject(job, GetCurrentProcess())) {
-                std::fprintf(stderr, "ps-sshd serve: warning: job assignment failed\n");
+            if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info,
+                                         sizeof(info))) {
+                // Carryover triage: previously SILENT on this branch (the old
+                // && chain skipped the warning), which degraded to "children
+                // may survive us" with no signal at all.
+                std::fprintf(stderr,
+                             "ps-sshd serve: warning: SetInformationJobObject failed "
+                             "(%lu); child powershell processes may outlive us\n",
+                             GetLastError());
+            } else if (!AssignProcessToJobObject(job, GetCurrentProcess())) {
+                std::fprintf(stderr,
+                             "ps-sshd serve: warning: job assignment failed (%lu); "
+                             "child powershell processes may outlive us\n",
+                             GetLastError());
             }
             // job handle intentionally never closed: it dies with us
+        } else {
+            // Also previously silent.
+            std::fprintf(stderr,
+                         "ps-sshd serve: warning: CreateJobObjectW failed (%lu); "
+                         "child powershell processes may outlive us\n",
+                         GetLastError());
         }
     }
     std::string host_key = join_path(resolved.state_dir, "host_ed25519.pem");
