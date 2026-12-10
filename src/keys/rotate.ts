@@ -147,6 +147,9 @@ export function psSshdAuthKeysPath(): string {
 }
 
 // ---------------------------------------------------------------- lock ----
+// Exported so purge.ts shares the SAME per-host lock: rotation and purge are
+// mutually exclusive by construction (both take <keysDir>\rotate.lock), which
+// is what stops a purge from deleting files a rotation is mid-swap on.
 
 interface LockResult {
   acquired: boolean;
@@ -155,7 +158,7 @@ interface LockResult {
   staleOwner?: string;
 }
 
-function acquireLock(keysDir: string): LockResult {
+export function acquireLock(keysDir: string): LockResult {
   const path = join(keysDir, 'rotate.lock');
   const tryCreate = (): boolean => {
     try {
@@ -192,7 +195,7 @@ function acquireLock(keysDir: string): LockResult {
   return { acquired: false, path };
 }
 
-function releaseLock(keysDir: string): void {
+export function releaseLock(keysDir: string): void {
   try {
     unlinkSync(join(keysDir, 'rotate.lock'));
   } catch {
