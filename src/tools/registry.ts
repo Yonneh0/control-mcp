@@ -60,6 +60,9 @@ function requireAbsolute(value: string, argName: string): void {
 }
 
 function exitLabel(res: ExecResult): string {
+  // A lost connection mid-command is its own outcome: the remote process state
+  // is UNKNOWN (it may still be running) — never a bare null exit code.
+  if (res.connectionLost) return 'connection lost mid-command (outcome unknown; the remote process may still be running)';
   // A tool-call timeout is its own outcome: say so explicitly (with the "may
   // still be running" caveat) rather than as a bare null exit code.
   if (res.timedOut) return 'timed out (TERM requested; the remote process may still be running)';
@@ -718,7 +721,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const res = await p.runChecked(h, 'exec', command, timeoutMs, override);
       return toolText(
         `exec ${h.name}: ${exitLabel(res)}${res.truncated ? ' [output truncated at the 2 MiB transport cap — the remaining bytes were dropped and are NOT available elsewhere in this result; re-run piping to e.g. "tail -c 2097152" or redirect to a file]' : ''}${outputPreview(res)}`,
-        { host: h.name, address: h.address, command, stdout: res.stdout, stderr: res.stderr, exitCode: res.code, signal: res.signal, truncated: res.truncated, timedOut: res.timedOut, durationMs: res.durationMs },
+        { host: h.name, address: h.address, command, stdout: res.stdout, stderr: res.stderr, exitCode: res.code, signal: res.signal, truncated: res.truncated, timedOut: res.timedOut, connectionLost: res.connectionLost ?? false, durationMs: res.durationMs },
       );
     },
   );
@@ -740,7 +743,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const res = await p.runChecked(h, 'admin_exec', command, timeoutMs, override);
       return toolText(
         `admin_exec ${h.name}: ${exitLabel(res)} [effective privilege: ${privilege}]${res.truncated ? ' [output truncated at the 2 MiB transport cap — the remaining bytes were dropped and are NOT available elsewhere in this result; re-run piping to e.g. "tail -c 2097152" or redirect to a file]' : ''}${outputPreview(res)}`,
-        { host: h.name, address: h.address, command, privilege, stdout: res.stdout, stderr: res.stderr, exitCode: res.code, signal: res.signal, truncated: res.truncated, timedOut: res.timedOut, durationMs: res.durationMs },
+        { host: h.name, address: h.address, command, privilege, stdout: res.stdout, stderr: res.stderr, exitCode: res.code, signal: res.signal, truncated: res.truncated, timedOut: res.timedOut, connectionLost: res.connectionLost ?? false, durationMs: res.durationMs },
       );
     },
   );

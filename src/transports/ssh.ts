@@ -14,6 +14,11 @@ export interface ExecResult {
   signal: string | null;
   truncated: boolean;
   timedOut: boolean;
+  /** True when the connection/channel died BEFORE an exit status was observed:
+   *  stdout/stderr hold whatever arrived, code/signal are null, and the remote
+   *  process state is UNKNOWN (it may still be running). Distinct from
+   *  timedOut — no deadline was reached; the transport itself failed. */
+  connectionLost?: boolean;
   durationMs: number;
 }
 
@@ -337,6 +342,14 @@ export class SshTransport {
     const client = await this.getConnection(host, address);
     const started = Date.now();
     return new Promise<ExecResult>((resolve, reject) => {
+      let settled = false;
+      let cleanup = (): void => {};
+      const settle = (r: ExecResult): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(r);
+      };
       client.exec(command, { env: { AI_AGENT: 'control-mcp' } }, (err, channel: ClientChannel) => {
         if (err) return reject(mapAuthError(err));
         const outChunks: Buffer[] = [];
@@ -345,14 +358,45 @@ export class SshTransport {
         let errLen = 0;
         let truncated = false;
         let timedOut = false;
+        let sawExit = false;
         let exitCode: number | null | undefined;
         let exitSignal: string | null | undefined;
         let timer: ReturnType<typeof setTimeout> | undefined;
+
+        // Decode to a UTF-8 boundary so the byte cap never leaves a lone
+        // replacement char from a split multibyte sequence.
+        const decodeCap = (chunks: Buffer[]): string => {
+          const buf = Buffer.concat(chunks);
+          if (buf.length <= MAX_OUTPUT_BYTES) return buf.toString('utf8');
+          let end = MAX_OUTPUT_BYTES;
+          while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+          return buf.subarray(0, end).toString('utf8');
+        };
+
+        // S2 (audit cycle 1, F2): a channel/client death BEFORE an exit status
+        // means the command's outcome is UNKNOWN. Report exactly that — never
+        // a normal-looking completion (close-without-exit used to resolve as
+        // code:null), never a silent hang to the timeout. Partial output is
+        // preserved; the remote process may still be running.
+        const lostResult = (cause: string): ExecResult => ({
+          stdout: decodeCap(outChunks),
+          stderr:
+            decodeCap(errChunks) +
+            `\n[connection lost mid-command (${cause}): no exit status was received; the remote process state is UNKNOWN — it may still be running]`,
+          code: null,
+          signal: null,
+          truncated,
+          timedOut: false,
+          connectionLost: true,
+          durationMs: Date.now() - started,
+        });
+
         channel.on('exit', (c?: number | null, s?: string | null) => {
           // Process finished: cancel the deadline so a command that exits right
           // around the timeout keeps its real exit code instead of being
           // reported as timed out with the code discarded.
           if (timer) clearTimeout(timer);
+          sawExit = true;
           exitCode = c ?? null;
           exitSignal = s ?? null;
         });
@@ -381,27 +425,25 @@ export class SshTransport {
           errLen += d.length;
           if (errLen > MAX_OUTPUT_BYTES) truncated = true;
         });
-        // Decode to a UTF-8 boundary so the byte cap never leaves a lone
-        // replacement char from a split multibyte sequence.
-        const decodeCap = (chunks: Buffer[]): string => {
-          const buf = Buffer.concat(chunks);
-          if (buf.length <= MAX_OUTPUT_BYTES) return buf.toString('utf8');
-          let end = MAX_OUTPUT_BYTES;
-          while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
-          return buf.subarray(0, end).toString('utf8');
-        };
+
         channel.on('close', (code?: number | null, signal?: string | null) => {
           clearTimeout(timer);
-          const out = decodeCap(outChunks);
-          const errText = decodeCap(errChunks);
-          // ssh2 emits 'close' on a clean exit WITHOUT an exit-status payload in
-          // some server paths; 'exit' always fires before the final 'close'. The
-          // last observed code wins so a real nonzero exit is never reported 0.
-          resolve({
-            stdout: out,
+          if (settled) return;
+          if (!sawExit && !timedOut) {
+            // Closed without an exit status: the connection (or the channel)
+            // died mid-command. Outcome unknown — say so, keep partial output.
+            settle(
+              lostResult(
+                signal ? `channel closed with signal ${signal}` : 'channel closed without exit status',
+              ),
+            );
+            return;
+          }
+          settle({
+            stdout: decodeCap(outChunks),
             stderr: timedOut
-              ? (errText + '\n[timeout: TERM was requested and the channel closed; if the server does not honor the signal extension, or the process ignores it, the remote process may still be running]').slice(-MAX_OUTPUT_BYTES)
-              : errText,
+              ? (decodeCap(errChunks) + '\n[timeout: TERM was requested and the channel closed; if the server does not honor the signal extension, or the process ignores it, the remote process may still be running]').slice(-MAX_OUTPUT_BYTES)
+              : decodeCap(errChunks),
             code: timedOut ? null : exitCode ?? code ?? null,
             // Report only the signal the server actually delivered via exit/close.
             // ssh2 sends undefined (not null) on a clean exit; normalize so callers
@@ -415,8 +457,30 @@ export class SshTransport {
         });
         channel.on('error', (e: Error) => {
           clearTimeout(timer);
-          reject(new ControlError(/ECONN|EPipe|reset/i.test(e.message) ? 'HOST_UNREACHABLE' : 'REMOTE_ERROR', `SSH channel error: ${e.message}`));
+          if (settled) return;
+          // Channel-level transport death: same honesty rule as close-
+          // without-exit — partial output + connectionLost, not a bare
+          // rejection that discards what the command already produced.
+          settle(lostResult(`channel error: ${e.message}`));
         });
+
+        // Client-level guards (S2): a pooled client that dies (socket reset,
+        // host gone) must not leave a pending exec hanging even if ssh2 never
+        // propagates the death to the channel. Listeners are removed on settle
+        // so they never fire on later commands of the same client.
+        const onClientLost = (what: string) => (e?: Error): void => {
+          if (settled || sawExit) return;
+          settle(lostResult(`client ${what}${e ? `: ${e.message}` : ''}`));
+        };
+        const clientErr = onClientLost('error');
+        const clientClose = onClientLost('close');
+        client.on('error', clientErr);
+        client.on('close', clientClose);
+        cleanup = () => {
+          client.removeListener('error', clientErr);
+          client.removeListener('close', clientClose);
+        };
+
         if (opts.stdinData !== undefined) {
           channel.end(opts.stdinData);
         } else {

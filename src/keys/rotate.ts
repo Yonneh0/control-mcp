@@ -55,6 +55,7 @@
 // machines share one keys directory with skewed clocks — not the topology
 // here (keys live under %APPDATA% on the control plane box); documented, not
 // denied.
+import { randomBytes } from 'node:crypto';
 import {
   closeSync,
   mkdirSync,
@@ -138,7 +139,8 @@ const baseName = (file: string): string => file.replace(/\.[^.]+$/, '');
 
 /** Default remote authorized_keys path for ps-sshd hosts.
  *  Server-side truth: every connection authenticates against <state_dir>\authorized_keys
- *  (ps-sshd src/server.cpp:742 -> conn->authz_path, hash-set lookup at :115-126), and the
+ *  (ps-sshd src/server.cpp: conn->authz_path is built from the state dir at ~:1847-1864;
+ *  the per-attempt hash lookup is ~:369 over load_authorized_hashes at ~:300), and the
  *  default state dir is %ProgramData%\ps-sshd (src/config.cpp:93). Override with
  *  PS_SSHD_STATE_DIR when ps-sshd runs a non-default --state-dir. */
 export function psSshdAuthKeysPath(): string {
@@ -150,21 +152,35 @@ export function psSshdAuthKeysPath(): string {
 // Exported so purge.ts shares the SAME per-host lock: rotation and purge are
 // mutually exclusive by construction (both take <keysDir>\rotate.lock), which
 // is what stops a purge from deleting files a rotation is mid-swap on.
+//
+// OWNERSHIP (audit cycle 1, F1/S1): the lock file carries an unforgeable
+// token (pid@ISO@random); acquireLock() hands it back and releaseLock()
+// verifies it before unlinking. A late release by the ORIGINAL holder after a
+// stale-steal therefore can never delete the stealer's lock — the old blind
+// unlink could, collapsing the mutual exclusion the lock exists to provide.
+// Read-compare-unlink is not atomic: a steal landing exactly between our
+// compare and our unlink would still be removed — a one-syscall window that
+// requires the stale path to fire inside it; the ownership check collapses the
+// far more likely failure (late release after a steal) to zero. On mismatch:
+// LOUD log + skip, never delete.
 
 interface LockResult {
   acquired: boolean;
   path: string;
+  /** Ownership token written into the lock file; pass it back to releaseLock(). */
+  token?: string;
   stoleStale?: boolean;
   staleOwner?: string;
 }
 
 export function acquireLock(keysDir: string): LockResult {
   const path = join(keysDir, 'rotate.lock');
+  const token = `${process.pid}@${new Date().toISOString()}@${randomBytes(6).toString('hex')}`;
   const tryCreate = (): boolean => {
     try {
       const fd = openSync(path, 'wx');
       try {
-        writeFileSync(fd, `${process.pid}@${new Date().toISOString()}\n`, 'utf8');
+        writeFileSync(fd, `${token}\n`, 'utf8');
       } finally {
         closeSync(fd);
       }
@@ -174,7 +190,7 @@ export function acquireLock(keysDir: string): LockResult {
       return false;
     }
   };
-  if (tryCreate()) return { acquired: true, path };
+  if (tryCreate()) return { acquired: true, path, token };
   // Stale steal: mtime older than LOCK_STALE_MS (same-local-clock comparison,
   // see module header). One steal attempt; if we lose the race, report locked.
   try {
@@ -187,7 +203,7 @@ export function acquireLock(keysDir: string): LockResult {
         /* unreadable: still stealable */
       }
       unlinkSync(path);
-      if (tryCreate()) return { acquired: true, path, stoleStale: true, staleOwner: owner };
+      if (tryCreate()) return { acquired: true, path, token, stoleStale: true, staleOwner: owner };
     }
   } catch {
     /* stat/unlink raced with another rotator: fall through to "locked" */
@@ -195,11 +211,28 @@ export function acquireLock(keysDir: string): LockResult {
   return { acquired: false, path };
 }
 
-export function releaseLock(keysDir: string): void {
+export function releaseLock(keysDir: string, token: string): void {
+  const path = join(keysDir, 'rotate.lock');
+  let current: string;
   try {
-    unlinkSync(join(keysDir, 'rotate.lock'));
+    current = readFileSync(path, 'utf8').trim();
   } catch {
-    /* already gone, or never ours: nothing to do */
+    return; // already gone (or never created): nothing to do
+  }
+  if (current !== token) {
+    // The lock changed underneath us (stolen while we were stalled, or never
+    // ours). Deleting it now would kill the CURRENT holder's mutual exclusion
+    // — exactly the F1 failure mode. Log loudly, keep the file.
+    console.error(
+      `control-mcp: releaseLock REFUSED for ${path}: token mismatch (current holder: ${current}); ` +
+        `the lock was re-acquired by someone else — not deleting it`,
+    );
+    return;
+  }
+  try {
+    unlinkSync(path);
+  } catch {
+    /* gone between read and unlink: another actor already released it */
   }
 }
 
@@ -502,7 +535,7 @@ async function rotate(
     }
     return { status: 'rotated', keyId, inject };
   } finally {
-    releaseLock(keysDir);
+    releaseLock(keysDir, lock.token ?? '');
   }
 }
 

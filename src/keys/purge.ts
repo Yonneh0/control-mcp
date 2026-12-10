@@ -257,6 +257,6 @@ async function purge(
       ? { status: 'partial', entries: results }
       : { status: 'purged', entries: results };
   } finally {
-    releaseLock(keysDir);
+    releaseLock(keysDir, lock.token ?? '');
   }
 }
