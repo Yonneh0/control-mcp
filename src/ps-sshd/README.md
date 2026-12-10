@@ -144,6 +144,29 @@ overwritten). Rotation is best-effort: if the rename fails (e.g. `.old` held
 open by another process) it retries once and then keeps appending past the
 bound, with one loud line per process so the condition stays visible.
 
+**When an audit write fails headless (PS-SSHD-Loud).** The deployed process
+runs as a Task Scheduler SYSTEM task with no console and no debugger, so
+`fprintf(stderr, …)` and `OutputDebugStringA` — the "loud line" above — are
+invisible in that configuration (the crash filter in `server.cpp` gives up on
+an invalid stderr handle for exactly this reason). Audit-append and
+rotation-failure paths therefore also write, one-shot per process:
+
+1. the **Windows Application event log**, source `ps-sshd`, event ID **100**,
+   ERROR level (created via `RegisterEventSourceW`, which works as SYSTEM;
+   if source registration fails — e.g. an unprivileged dev run — this is
+   skipped silently); and
+2. a **sentinel file** next to the audit log:
+   `<state>\audit-failure.flag`, overwritten each run, carrying what failed,
+   the audit-log path, `GetLastError`, and whether the event-log write
+   succeeded. Its presence means the trail may be incomplete; delete it only
+   after diagnosing.
+
+If the disk is so full that even the sentinel cannot be written, only the
+(stderr) attempt remains — and that is invisible headless. Stated, not
+hidden. Source-only caveat: this code is UNCOMPILED (no toolchain in the
+audit environment); the `RegisterEventSourceW`/`ReportEventW`/`CloseEventLog`
+usage must be verified at the first real build.
+
 ## control-mcp pairing
 
 Point control-mcp's SSH transport at `host:2222` (or whatever `--port` you chose)

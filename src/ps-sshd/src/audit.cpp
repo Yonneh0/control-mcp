@@ -15,6 +15,66 @@ namespace {
 // rename + append below cannot interleave between sessions/channels.
 std::mutex g_audit_mutex;
 constexpr long long kAuditRotateBytes = 10LL * 1024 * 1024;
+
+// PS-SSHD-Loud: headless visibility for audit-write failures.
+//
+// stderr + OutputDebugStringA reach NOBODY under the deployed configuration:
+// the process runs as a Task Scheduler SYSTEM task with no console and no
+// debugger attached, so fprintf(stderr,...) goes nowhere and the crash filter
+// at server.cpp:52-54 already gives up on an invalid stderr handle for exactly
+// this reason. A failure nobody can see is not a failure that was handled.
+// Two additional channels, both best-effort and both one-shot per process:
+//
+//   1. Windows Application event log, source "ps-sshd" (event ID 100,
+//      ERROR level). This is what a Windows service would do, and it works
+//      as SYSTEM: RegisterEventSourceW creates the source key on first use
+//      when the caller has the rights (SYSTEM does). If registration fails
+//      (e.g. an unprivileged dev run), fall through silently to the sentinel.
+//   2. A sentinel file next to the audit log ("audit-failure.flag"). It needs
+//      no registration and survives a broken event-log path. If the disk is
+//      so full that even the sentinel cannot be written, only the stderr
+//      attempt remains — and that is invisible headless. Stated, not hidden.
+//
+// Called only from inside audit_append's lock (never re-enters the audit
+// path). UNCOMPILED here — no toolchain in this environment; the API usage
+// is the orthodox RegisterEventSourceW/ReportEventW/CloseEventLog trio and
+// must be verified at the first real build.
+void report_audit_failure(const std::string& audit_path, const char* what, DWORD err) {
+    bool event_ok = false;
+    HANDLE src = RegisterEventSourceW(nullptr, L"ps-sshd");
+    if (src != nullptr) {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        char ts[40];
+        std::snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
+                      st.wHour, st.wMinute, st.wSecond);
+        std::wstring msg = utf8_to_wide(std::string("[ps-sshd] audit ") + what + " at " + ts +
+                                        " (GetLastError " + std::to_string(err) +
+                                        "); the audit trail may be incomplete");
+        const wchar_t* strings[1] = {msg.c_str()};
+        event_ok = ReportEventW(src, EVENTLOG_ERROR_TYPE, 0, 100, nullptr, 1, strings, 0, nullptr) != 0;
+        CloseEventLog(src);
+    }
+    // Sentinel next to the audit log (same directory derivation as the log
+    // itself, whatever that resolves to at runtime).
+    std::string dir = audit_path;
+    const size_t slash = dir.find_last_of("\\/");
+    if (slash != std::string::npos) dir.erase(slash);
+    const std::string sentinel = (dir.empty() ? std::string() : dir + "\\") + "audit-failure.flag";
+    FILE* f = nullptr;
+    if (fopen_s(&f, sentinel.c_str(), "w") == 0 && f) {
+        std::fprintf(f,
+                     "ps-sshd audit failure sentinel\n"
+                     "what: %s\n"
+                     "audit log: %s\n"
+                     "GetLastError: %lu\n"
+                     "event log write: %s\n"
+                     "The audit trail may be incomplete. This file is the\n"
+                     "headless-visible signal; delete it only after diagnosing.\n",
+                     what, audit_path.c_str(), static_cast<unsigned long>(err), event_ok ? "ok" : "failed");
+        std::fclose(f);
+    }
+}
 } // namespace
 
 static std::string json_escape(const std::string& s) {
@@ -102,6 +162,10 @@ bool audit_append(const std::string& path, const std::string& event, const Audit
                                  err);
                     OutputDebugStringA(
                         "[ps-sshd] audit rotation failed; appending past bound\n");
+                    // Headless channels (event log + sentinel) — the two lines
+                    // above are invisible in the deployed Task Scheduler
+                    // configuration (PS-SSHD-Loud).
+                    report_audit_failure(path, "rotation failed", err);
                 }
             }
         }
@@ -114,18 +178,25 @@ bool audit_append(const std::string& path, const std::string& event, const Audit
         ok = wrote == line.size();
     }
     if (!ok) {
-        // F8-3: one loud line per process (mirrors rotation_warned above) so a
-        // disk-full or ACL denial cannot silently stop the audit trail. The
-        // session is never failed on an audit write (audit.h contract);
-        // callers that care still get the bool.
+        // F8-3 + PS-SSHD-Loud: one warning per process. The stderr /
+        // OutputDebugStringA lines are interactively visible ONLY — under the
+        // deployed Task Scheduler SYSTEM configuration there is no console and
+        // no debugger, so they go nowhere (server.cpp:52-54's crash filter
+        // gives up on an invalid stderr handle for exactly this reason).
+        // Headless observability therefore comes from report_audit_failure():
+        // Application event log (source "ps-sshd") + a sentinel file next to
+        // the audit log. The session is still never failed on an audit write
+        // (audit.h contract); callers that care still get the bool.
         static bool append_warned = false;
         if (!append_warned) {
             append_warned = true;
+            const DWORD err = GetLastError();
             std::fprintf(stderr,
                          "[ps-sshd] audit append failed for %s; the audit trail "
                          "may be incomplete\n",
                          path.c_str());
             OutputDebugStringA("[ps-sshd] audit append failed; trail may be incomplete\n");
+            report_audit_failure(path, "append failed", err);
         }
     }
     return ok;
