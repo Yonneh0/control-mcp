@@ -1475,30 +1475,36 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   );
 
   // ------------------------------------------------------- local networking --
+  // Cycle-4 UNIT B: the two former local-probe tools (ICMP ping and TCP port
+  // probe) merged into this single tool. Each mode keeps its former payload
+  // verbatim — ping: {address, reachable, timeoutMs}; tcp: {address, port,
+  // open, error} — plus `mode` so callers can tell the actions apart; `port`
+  // is required for tcp and refused as BAD_ARGS named after the tcp action.
+  // Contract pinned by test/net-probe-shape.test.ts.
   p.define(
-    'net_ping',
-    'Ping an address from this machine and report whether it answers; a pure local network probe that needs no host config.',
+    'net_probe',
+    'Probe local network reachability, no host config needed: mode "ping" (default) pings an address and reports whether it answers; mode "tcp" opens a TCP socket to address:port and reports whether something listens there (22 = ssh, 3389 = rdp). Timeout/error strings explain refusals; port is required for mode "tcp".',
     {
+      mode: z.enum(['ping', 'tcp']).default('ping'),
       address: z.string().min(1),
+      port: z.number().int().min(1).max(65535).optional(),
       timeoutMs: z.number().int().min(100).max(15000).default(2000),
     },
-    async ({ address, timeoutMs }) => {
+    async ({ mode, address, port, timeoutMs }) => {
+      if (mode === 'tcp') {
+        if (port === undefined) {
+          throw new ControlError(
+            'BAD_ARGS',
+            'net_probe mode "tcp" requires port (the TCP probe target port)',
+            { mode: 'tcp' },
+            'pass port=<1-65535> together with mode="tcp", or use mode="ping", which needs no port',
+          );
+        }
+        const r = await probeTcp(address, port, timeoutMs);
+        return toolText(`tcp ${address}:${port}: ${r.open ? 'open' : 'closed'}${r.error ? ' (' + r.error + ')' : ''}`, { mode, address, port, open: r.open, error: r.error });
+      }
       const reachable = await ping(address, timeoutMs);
-      return toolText(`ping ${address}: ${reachable ? 'reachable' : `no reply within ${timeoutMs}ms`}`, { address, reachable, timeoutMs });
-    },
-  );
-
-  p.define(
-    'net_probe_tcp',
-    'Open a TCP socket to address:port and report whether something listens there (22 = ssh, 3389 = rdp); timeout/error strings explain refusals.',
-    {
-      address: z.string().min(1),
-      port: z.number().int().min(1).max(65535),
-      timeoutMs: z.number().int().min(100).max(15000).default(2000),
-    },
-    async ({ address, port, timeoutMs }) => {
-      const r = await probeTcp(address, port, timeoutMs);
-      return toolText(`tcp ${address}:${port}: ${r.open ? 'open' : 'closed'}${r.error ? ' (' + r.error + ')' : ''}`, { address, port, open: r.open, error: r.error });
+      return toolText(`ping ${address}: ${reachable ? 'reachable' : `no reply within ${timeoutMs}ms`}`, { mode, address, reachable, timeoutMs });
     },
   );
 

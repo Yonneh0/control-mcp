@@ -60,10 +60,10 @@ Nothing is asserted that was not observed:
   (`hosts.json`) keeps every host already referenced or remembered working. Only
   hosts that exist *nowhere else* are unknown, and referencing
   `user@address` on any host tool registers one on the spot. The local tools
-  (`net_ping`, `net_probe_tcp`, `wol_wake`, `arp_table`, `cdp_discover`) and the
+  (`net_probe`, `wol_wake`, `arp_table`, `cdp_discover`) and the
   adb tools keep working with no config at all.
 
-## Tools (69)
+## Tools (68)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -144,9 +144,10 @@ clumsily)
   editor's work can be lost.
 
 **Local networking** (no host config needed)
-- `net_ping` — reachability; requires an actual reply line, because `ping.exe`
-  exits 0 for unresolvable targets too.
-- `net_probe_tcp` — is something listening on `address:port`.
+- `net_probe` — reachability in both dialects: `mode: "ping"` (default) requires
+  an actual reply line, because `ping.exe` exits 0 for unresolvable targets too;
+  `mode: "tcp"` reports whether something listens on `address:port` (port is
+  required there; its absence is a BAD_ARGS refusal named after the tcp action).
 - `wol_wake` — magic packet, fanned out to every IPv4 interface's directed broadcast
   plus `255.255.255.255`, with a per-target sent/failed result.
 - `arp_table` — this machine's ARP cache, for cross-checking MACs before waking.
@@ -266,7 +267,7 @@ pixels.
 
 ```
 src/index.ts            stdio MCP server (stdout is JSON-RPC only; stderr is the log)
-src/tools/registry.ts   the 69 tools + the audited pipeline: zod -> safety gate -> transport
+src/tools/registry.ts   the 68 tools + the audited pipeline: zod -> safety gate -> transport
 src/config/             TOML config: schema (zod, .strict()), loader, secret resolution
 src/transports/ssh.ts       ssh2 exec, persistent shell sessions (in-band sentinel), SFTP streaming
 src/transports/fileops.ts   pure file-management builders/parsers (find+grep, PowerShell, patch) — no transport
