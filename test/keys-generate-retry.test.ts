@@ -1,9 +1,10 @@
 // Deterministic tests for the bounded retry around ssh2's ed25519 keygen
 // defect (cycle-4 UNIT C1).
 //
-// The defect draws malformed keys ~0.5% of the time (measured: 14/3000 and
-// 15/3000 in two independent runs), so the retry path CANNOT be tested by
-// sampling — a test that "usually passes" proves nothing. Instead a stub
+// The defect draws malformed keys in ~0.39% of draws (measured: 297 damaged
+// in 76,000 pooled across three runs; 1/256 = 0.390625% by construction —
+// see the docblock in src/keys/generate.ts), so the retry path CANNOT be
+// tested by sampling — a test that "usually passes" proves nothing. Instead a stub
 // generator is injected that fails a fixed number of times, exercising the
 // exact failure mode the real defect produces: ssh2's parseKey rejecting the
 // malformed private key ("generated key did not round-trip through ssh2
@@ -59,5 +60,17 @@ describe('generateManagedKeyPair bounded retry', () => {
     expect(() => generateManagedKeyPair(alwaysBad)).toThrow(/round-trip through ssh2 parseKey/);
     // Bounded: exactly MAX_KEYGEN_ATTEMPTS draws, no infinite loop, no fourth attempt.
     expect(calls).toBe(3);
+  });
+
+  it('a truncated public blob is refused by the ssh2-independent shape check', () => {
+    // A valid private side with a 50-byte public blob: parseKey passes the
+    // private check, so only the explicit 51-byte shape check can catch this —
+    // the self-consistently truncated draws the upstream defect produces.
+    const valid = generateManagedKeyPair();
+    const full = Buffer.from(valid.pubBlob, 'base64');
+    expect(full.length).toBe(51); // pins the layout fact the check encodes
+    const truncated = full.subarray(0, 50).toString('base64');
+    const badPublic: RawKeygen = () => ({ private: valid.privatePem, public: `ssh-ed25519 ${truncated}` });
+    expect(() => generateManagedKeyPair(badPublic)).toThrow(/51-byte ssh-ed25519 shape/);
   });
 });

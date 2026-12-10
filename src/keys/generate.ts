@@ -104,6 +104,19 @@ function buildPair(kp: RawKeyPair): { privatePem: string; publicBody: string; pu
   if (tokens.length < 2 || tokens[0] !== 'ssh-ed25519' || !B64_RE.test(tokens[1])) {
     throw new Error('generated public key is not a well-formed ssh-ed25519 line');
   }
+  // Shape check that does not depend on ssh2's strictness: the damaged draws
+  // measured (297 in 76,000) are self-consistently truncated — declared length
+  // equals actual — so parseKey's refusal is not a trustworthy guard alone.
+  // OpenSSH wire layout: 4 (type-string length) + 11 ("ssh-ed25519") + 4 (key
+  // length, declared at offset 15) + 32 (key) = 51 bytes. Length is checked
+  // first so the offset read can never run out of bounds.
+  const blob = Buffer.from(tokens[1], 'base64');
+  const declaredKeyLen = blob.length >= 19 ? blob.readUInt32BE(15) : -1;
+  if (blob.length !== 51 || declaredKeyLen !== 32) {
+    throw new Error(
+      `generated public key blob is not the expected 51-byte ssh-ed25519 shape (got ${blob.length} bytes, declared key length ${declaredKeyLen === -1 ? 'unreadable' : declaredKeyLen})`,
+    );
+  }
   return { privatePem: kp.private, publicBody: `${tokens[0]} ${tokens[1]}`, pubBlob: tokens[1] };
 }
 
