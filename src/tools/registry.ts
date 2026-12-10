@@ -1246,7 +1246,17 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       // grep exits 1 for "no matches": that is success with zero results. >=2 is a
       // real remote failure, and a missing exit status (timeout, or no exit-status
       // payload) is never reported as success.
-      if (res.code === null || res.code >= 2) {
+      // Windows caveat (cycle-2 F-T12-1 follow-up, measured): ps-sshd wraps every
+      // command in its own powershell -EncodedCommand, and a nested powershell
+      // exiting non-zero makes the OUTER wrapper exit 1 regardless of the inner
+      // code (measured: inner 2 -> outer 1). So a guarded failure from the emitted
+      // script — invalid regex, missing root; both Write-Error + exit 2 — arrives
+      // as exit 1 with the cause on stderr. Detect those by their stderr markers
+      // instead of trusting the exit code; a true "no matches" never writes them.
+      const guardedWindowsFailure =
+        h.os === 'windows' && res.code !== null && res.code !== 0 &&
+        /invalid regex pattern|root is missing or unreadable/.test(res.stderr);
+      if (res.code === null || res.code >= 2 || guardedWindowsFailure) {
         // 127 is measurable evidence of a missing search tool even when the shell
         // says nothing usable; the text forms are the Windows/cmd spellings.
         const missing = /command not found|: not found|is not recognized|not recognized/i.test(`${res.stderr}\n${res.stdout}`);

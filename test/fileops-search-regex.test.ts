@@ -19,6 +19,21 @@ function runEmitted(pattern: string, root: string): { status: number; stdout: st
   return { status: r.status ?? -1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
 
+// Production shape: ps-sshd wraps every command in its own
+// `powershell -NoProfile -NonInteractive -EncodedCommand <b64>` (bridge.cpp
+// run_powershell_exec), so the emitted command runs NESTED inside one more
+// powershell. Measured (T13): a nested powershell exiting non-zero makes the
+// OUTER wrapper exit 1 regardless of the inner code (inner 2 -> outer 1, and
+// `cmd /c exit 3` -> 1), which is why the registry detects guarded failures by
+// their stderr markers. These rows pin that measured shape.
+function runViaServerWrap(pattern: string, root: string): { status: number; stdout: string; stderr: string } {
+  const inner = buildSearchCommand('windows', { root, pattern, maxResults: 10 });
+  const serverScript = `$ProgressPreference='SilentlyContinue'; ${inner}`;
+  const b64 = Buffer.from(serverScript, 'utf16le').toString('base64');
+  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', b64], { encoding: 'utf8', timeout: 30000 });
+  return { status: r.status ?? -1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
 describe('file_search Windows regex validation (F-T12-1)', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 't13-regex-'));
   fs.writeFileSync(path.join(dir, 'a.txt'), 'needle here\n', 'utf8');
@@ -52,5 +67,26 @@ describe('file_search Windows regex validation (F-T12-1)', () => {
     const r = runEmitted('zzz-no-such-text', dir);
     expect(r.status).toBe(0);
     expect(r.stdout).toBe('');
+  });
+
+  // --- production (server-wrapped) shape -------------------------------------
+
+  it('server-wrapped invalid regex: outer exits 1 (crush measured) but stderr carries the marker the registry detects', () => {
+    const r = runViaServerWrap('(', dir);
+    expect(r.status).toBe(1); // nested-wrap crush: inner exit 2 -> outer 1 (measured T13)
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('invalid regex pattern'); // <- the registry's detection carrier
+  });
+
+  it('server-wrapped invalid regex "[" likewise', () => {
+    const r = runViaServerWrap('[', dir);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('invalid regex pattern');
+  });
+
+  it('server-wrapped valid regex still matches, exit 0', () => {
+    const r = runViaServerWrap('needle', dir);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('a.txt:1:needle here');
   });
 });
