@@ -9,7 +9,10 @@ re-checked. Everything below is a **map, not a source of truth**.
 > not "remember" behaviour; grep it. (4) A finding listed CLOSED is closed — re-report only with a
 > *new* reproduction that contradicts its test. (5) Do not re-litigate a DECLINED proposal without new
 > facts; the reason is recorded below. (6) When you close or open something, **update this file** in
-> the same work session — a stale map is worse than none.
+> the same work session — a stale map is worse than none. (7) **Quote `git rev-parse --short HEAD` in
+> every report.** One lane described code from several commits ahead of the id it reported: the id came
+> from memory, the reads came from the tree, and the mismatch would have led the lead to the wrong
+> conclusion about which binary was in production.
 
 Captured at `HEAD = ee1574f` (pushed). Baseline gates at that commit: `tsc -p tsconfig.json` 0;
 `tsc --noEmit -p tsconfig.test.json` 0; vitest **60 files / 1153 passed / 2 skipped** (~41 s; the two
@@ -49,7 +52,11 @@ $env:CONTROL_MCP_DISABLE_MAIN='1'; & $N node_modules\vitest\vitest.mjs --run tes
 |---|---|---|
 | **STORE-1r** | `src/hosts/store.ts` `upsert` merge (~:299-319) | The silent cross-entry merge is gone (STORE-2 guard), but an **address change on an existing entry leaves address-derived facts behind**: `mac`, `hostname`, `lanIp` are kept on omission by design ("do not clobber with undefined"), and nothing can detect that a *different machine* now owns the name. Actionable shape: when `patch.address` differs from `base.address`, drop or visibly flag the address-derived facts instead of carrying them silently. `seedFromConfig` seeds the same way. Design judgement, not a clean bug — argue it either way, but do not leave it implicit. |
 | **MON-3** | `src/tools/registry.ts` `monitor_events` per-host branch (~:1953-1956) | Unwatched now refuses (MON-1) and `monitor_list` shows `primed`, but the **per-host empty drain** still prints `no new events from X since the last drain` with no `primed` in text or `structuredContent` — a watched-but-**unprimed** host (no usable baseline yet) reads as "quiet". Include the primed state on that path. |
-| **PS-SSHD-\*** | `src/ps-sshd/` | First audit of the C++ server is **in flight** (read-only lane). Expect findings on: `authorized_keys` **option handling** (`from=`/`command=` honoured or silently ignored — silently ignored would be High), SFTP path normalisation/traversal, the PowerShell command wrapper, audit-log rotation and write-failure handling, `keygc` vs `key_rotate` active-key semantics, and libssh/OpenSSL errors surfacing as success. **Source-only; do not attempt a build.** |
+| **PS-SSHD-2** | `authz.cpp` tokenizer (~:36-52) + malformed-line path (~:88) | **Options are parsed but never enforced** — that part is a *documented ruling* (`README.md:124-127`, "treat the file as a plain trust list"), do not re-report it. The undocumented residual: quotes are handled only at **token start**, so `command="echo hello" ssh-ed25519 AAAA…` tokenises as `command="echo` + `ssh-ed25519"`, no key type is found, and **the whole line is silently skipped with no log** — a key that never authorises and never says why. The space-free form (`command="foo" ssh-ed25519 …`) parses and its restriction is simply ignored, so the two shapes behave oppositely. Fix: warn at load with a **count** of unparsed non-comment lines; handle quoted regions after `=`; document it. | [READ] token walk deterministic. |
+| **PS-SSHD-3** | `server.cpp:339`, `:1909`, all `audit_sftp_op` sites | `audit_append` returns `bool` and **every call site ignores it**: disk-full or ACL failure stops the audit trail silently while the server keeps serving. Rotation fail-open is already ruled acceptable; a wholly missing trail is not. Fix: one-time stderr warning on first failure (mirror the `rotation_warned` static-bool pattern in `audit.cpp`), never fail the session for it. | [READ] |
+| **PS-SSHD-4** | `server.cpp:1915-1916` → `:1943-1945` | `ssh_new()` failure takes a bare `break` and falls through to **`return 0`** — server no longer accepting, no message, no audit, clean exit. OOM-only, hence Low, but it is the "error reported as success" class. | [READ] |
+| **PS-SSHD-5** | `install.cpp:612`, `:328-335`, `:569` | `install`'s exit code does not mean "installed and listening": it returns 0 when the 40×200 ms listening probe never succeeded (text does say "NOT YET"); the non-admin `runas` relaunch returns 0 immediately with the real install detached (invisible failure); and there is **no pre-creation port bind**, so an occupied port still creates the task. Pre-create try-bind is clearly right; **exit-code semantics are a judgement call** — the operator's scripts and control-mcp read exit 0, so propose the contract before changing it. | [READ] |
+| **PS-SSHD-doc** | `DESIGN.md:192-197` | Still documents the **removed** bare-flag task creation (`/SC ONSTART /RU SYSTEM /RL HIGHEST /TR …`) while the code registers via `/Create /XML`. Stale docs create wrong mental models — this one framed an entire question in cycle 8. Also: `README.md:131-144` omits the SFTP operation events, and a distinct `auth_state_unreadable` event would stop a missing/unreadable state `authorized_keys` being forensically identical to an unknown key (`server.cpp:310`). | [READ] verified by the lead. |
 | **D3** | `safety.ts` Windows branch | `-like` case/semantics divergence vs the POSIX branch. Deliberately divergent and documented; follow-up only if a real mismatch is demonstrated. |
 | **F1 / F3** | `safety.ts` | `kill -name sshd` named-arg over-breadth; and the fail-safe over-refusal (a program at a path whose args merely begin with a sink verb). Both documented, fail-safe by design. Close only on real operator need. |
 | **WIN_PATH** | `safety.ts` | Drive-root handling in the optional `WIN_PATH` prefix. Documented residual. |
@@ -147,11 +154,29 @@ the real failure.
 
 ## Environment facts a fresh lane will need
 
+- **Deployed ps-sshd binaries predate the source.** Both `msi` and `X1` run a build from **before** the
+  XML task-registration fix, so operator measurements of those boxes (`PT72H`, `DisallowStartIfOnBatteries
+  =True`, `StopIfGoingOnBatteries=True`, `StartWhenAvailable=False`, `RestartCount=0`, and `cd /` being
+  accepted) describe **pre-fix behaviour**, not `HEAD`. HEAD registers the task with `/Create /XML`
+  (`install.cpp:508-556`: `ExecutionTimeLimit=PT0S`, battery flags false, `StartWhenAvailable=true`,
+  `RestartOnFailure Interval=PT1M Count=999`, BootTrigger, `S-1-5-18`/HighestAvailable). Behaviour that
+  differs between deployed and `HEAD` includes bare `/` at REALPATH, which HEAD **rejects**. **Redeploy
+  needs the operator's build** — there is no C++ toolchain in this environment, so do not attempt it.
+  MSI's live task was corrected by hand to 4 of 5 settings (restart-on-failure **missing**) as a stopgap;
+  that hand-fix survives `upgrade` (which never touches the task definition) but a fresh `install` reverts it.
+- **Why `Set-ScheduledTask` silently drops `RestartOnFailure`** — a mystery in one lane, documented at
+  `install.cpp:501-502`: the CIM cmdlet path drops it; `/Create /XML` round-trips. Use the XML path.
 - `msi` runs **ps-sshd on :2222**, sessions are **`nt authority\system`**, command shell is
-  **PowerShell**, SFTP has **no jail** (cwd defaults to `C:\ProgramData\ps-sshd`; `C:/…` and `/C:/…`
-  both work). Native sshd is **Stopped/Disabled**; `sshd_config` and `administrators_authorized_keys`
-  remain on disk. `$var` inside a `-Command` string can be eaten on that host — the dependable channel is
-  upload a `.ps1` and run `powershell -NoProfile -ExecutionPolicy Bypass -File …`.
+  **PowerShell 5.1**, SFTP has **no jail** (documented policy, not an accident; cwd defaults to
+  `C:\ProgramData\ps-sshd`). Native sshd is **Stopped/Disabled**; `sshd_config` and
+  `administrators_authorized_keys` remain on disk. `$var` inside a `-Command` string can be eaten on that
+  host — the dependable channel is upload a `.ps1` and run
+  `powershell -NoProfile -ExecutionPolicy Bypass -File …`.
+- ps-sshd exec sends the whole script as one `-EncodedCommand` UTF-16 base64 blob (`bridge.cpp:282-285`),
+  so there is **no quoting/smuggling surface** — the `[Console]::OutputEncoding=…UTF8;` prefix seen in
+  PowerShell parse errors is ps-sshd's own (`bridge.cpp:277-281`), not something the caller injected.
+  SSH exit-status is **powershell.exe's process exit**; the wrapped command's real code travels in a
+  sentinel that only control-mcp parses (`bridge.cpp:31-53`).
 - Host store as last seen: `msi` 10.255.0.11 windows/development (port 2222), `X1` = this machine,
   `um780` 10.255.0.4 development, `r9` 10.255.0.6 **production**, `nuc` 10.255.0.9 linux/development,
   `n100` 10.255.0.5 windows/workstation, `x1-sshd` 127.0.0.1 (managed-rotation test host),
