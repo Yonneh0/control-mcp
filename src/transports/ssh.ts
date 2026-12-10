@@ -644,6 +644,14 @@ export class SshTransport {
     channel.stderr.on('data', (d: Buffer) => this.onShellData(session, errDecoder.write(d)));
     channel.on('close', () => {
       session.closed = true;
+      // Flush decoders BEFORE rejecting pending waiters: a stream that ends
+      // mid-multibyte-sequence must not drop the held bytes silently.
+      // StringDecoder.end() surfaces a genuinely incomplete tail as U+FFFD,
+      // which the sanitizer layer labels as undecodable bytes — never passed
+      // off as content. A complete sequence simply yields nothing here.
+      for (const rest of [outDecoder.end(), errDecoder.end()]) {
+        if (rest) this.onShellData(session, rest);
+      }
       for (const p of session.pending) {
         clearTimeout(p.timer);
         p.reject(new ControlError('SESSION_GONE', `Shell session ${id} closed`));
