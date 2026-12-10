@@ -65,7 +65,10 @@ describe('key_rotate tool (status path, isolated)', () => {
     const reg: KeyRegistry = {
       version: 1,
       host: 'testbox',
-      active: 'k001.ed25519',
+      // Live convention: `active` stores the bare key id, lineage `file`
+      // carries the extension — the status path must match them via
+      // activeEntry(), not string equality.
+      active: 'k001',
       lineage: [
         {
           file: 'k001.ed25519',
@@ -81,10 +84,12 @@ describe('key_rotate tool (status path, isolated)', () => {
     const res = await tools.get('key_rotate')!.cb({ host: 'testbox', action: 'status' });
     const text = res.content?.[0]?.text ?? '';
     expect(text).toContain('key_rotate status testbox');
-    expect(text).toContain('active=k001.ed25519');
+    expect(text).toContain('active=k001');
+    // The row-level flag must resolve through activeEntry (bare-id vs file name).
+    expect(text).toContain('[active*]');
     const sc = res.structuredContent!;
     expect(sc.managed).toBe(true);
-    expect(sc.active).toBe('k001.ed25519');
+    expect(sc.active).toBe('k001'); // echoed verbatim from the registry (live convention: bare id)
     const lineage = sc.lineage as Record<string, unknown>[];
     expect(lineage).toHaveLength(1);
     expect(lineage[0].file).toBe('k001.ed25519');

@@ -24,7 +24,7 @@ import { EventMonitor, describeEventSinkPolicy, type SystemEvent } from '../tran
 import { adminRoot, adbAvailable, adbBinInfo, adbExec, currentApp, deviceState, dumpUi, findUiNodes, getSetting, inputKey, inputSwipe, inputTap, inputText, knownKeyNames, launchApp, listApps, listDevices, listDir, mediaControl, nowPlaying, openUrl, putSetting, pullFile, pushFile, recordScreen, resolveKeyCode, runUiPreset, screencapPng, setTextField, UI_PRESETS } from '../transports/adb.js';
 import type { AppsScope, SettingsNs, UiNode, UiPreset, UiTarget } from '../transports/adb.js';
 import { decodeWinEventJson, defenderRealtimeSetCommand, defenderSignatureUpdateCommand, defenderStatusCommand, eventQueryCommand, extractJson, firewallAddRuleCommand, firewallRemoveRuleCommand, firewallSetProfileCommand, firewallStatusCommand, isSelfSeverService, serviceChangeCommand, serviceStatusCommand, updateStatusCommand, updateTriggerCommand } from '../transports/windows.js';
-import { DAY_MS, loadRegistry } from '../keys/state.js';
+import { DAY_MS, activeEntry, loadRegistry } from '../keys/state.js';
 import { createSshAdapters, psSshdAuthKeysPath, rotateForce, type RotateOutcome } from '../keys/rotate.js';
 import { purgeDue, type PurgeOutcome } from '../keys/purge.js';
 
@@ -2115,10 +2115,13 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           return toolText(`key_rotate status ${host}: no key registry — this host is not under rotation management`, { host, action, managed: false });
         }
         const nowMs = Date.now();
+        // `active` may store the bare key id ("k001") or the full file name
+        // ("k001.ed25519"); activeEntry() is the canonical matcher.
+        const activeFile = activeEntry(reg)?.file;
         const rows = reg.lineage.map((e) => ({
           file: e.file,
           status: e.status,
-          active: e.file === reg.active,
+          active: activeFile !== undefined && e.file === activeFile,
           createdAt: e.createdAt,
           ageDays: Math.round(((nowMs - Date.parse(e.createdAt)) / DAY_MS) * 10) / 10,
           comment: e.comment,
