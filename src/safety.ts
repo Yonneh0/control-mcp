@@ -49,26 +49,45 @@ const WINDOWS_TERMSERVICE = '(?:termservice|terminalservices)(?![\\w$.])';
 // taskkill /im targets the image file, so the .exe suffix is part of the token.
 const WINDOWS_SSHD_EXE = '(?:sshd|openssh ssh server)\\.exe';
 
+// Windows path prefix for the sink patterns below (sentry-F3): a drive-qualified
+// path (C:\... or C:/..., with or without further segments), or a UNC share
+// (\\server\share\...). cmd.exe and PowerShell both execute
+// `C:\Windows\System32\sc.exe stop sshd`, yet a bare ^ anchor reads that
+// segment as starting with the path, not the verb, and every ^-anchored sink
+// rule missed it (measured: ALLOWED). Only these shapes qualify, because only
+// they are structural: a leading drive letter+colon, or two leading separators
+// — a benign first token cannot masquerade as a path. Accepted residual,
+// fail-safe per AGENTS.md: a program at such a path whose arguments merely
+// BEGIN with a sink verb (C:\tools\logger.exe net stop sshd writing a log line)
+// is refused; the verb gate keeps legitimate non-sink invocations like
+// `<path>\net.exe use \\share` allowed (measured).
+const WIN_PATH = '(?:[A-Za-z]:[\\\\/][^\\s]*[\\\\/]|[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\s]+[\\\\/])?';
+
 function windowsStopPatterns(service: string, startupNameLookahead: string): RegExp[] {
   return [
     // stop-service / restart-service with the service anywhere in the same segment
-    new RegExp(`^${CMD_PREFIX}(?:stop|restart)-service\\s+(?:(?!-startup)[^\\s]+\\s+)*${service}`),
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}(?:stop|restart)-service\\s+(?:(?!-startup)[^\\s]+\\s+)*${service}`),
     // keep the historical start-form refusal too (operator policy, symmetric)
-    new RegExp(`^${CMD_PREFIX}start-service\\s+(?:(?!-startup)[^\\s]+\\s+)*${service}`),
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}start-service\\s+(?:(?!-startup)[^\\s]+\\s+)*${service}`),
     // net.exe is the same controller as net; the .exe must not dodge the pattern.
-    new RegExp(`^${CMD_PREFIX}net(?:\\.exe)?\\s+stop\\s+${service}`),
-    new RegExp(`^${CMD_PREFIX}net(?:\\.exe)?\\s+start\\s+${service}`),
-    new RegExp(`^${CMD_PREFIX}sc(?:\\.exe)?\\s+(?:stop|delete|config|start)\\s+${service}`),
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}net(?:\\.exe)?\\s+stop\\s+${service}`),
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}net(?:\\.exe)?\\s+start\\s+${service}`),
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}sc(?:\\.exe)?\\s+(?:stop|delete|config|start)\\s+${service}`),
+    // wmic's service controller: `wmic service where "name='sshd'" call stop`
+    // severs exactly like `net stop sshd` (sentry-F2). norm() strips the quote
+    // characters, so the pattern matches the unquoted `name=sshd` form; `call`
+    // is the optional method separator wmic accepts (delete is a wmic builtin).
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}wmic\\s+service\\s+where\\s+name=${service}(?:\\s+call)?\\s+(?:stop|delete)(?![\\w$])`),
     // Set-Service with -StartupType Disabled/Manual, either parameter order.
-    new RegExp(`^${CMD_PREFIX}set-service(?=[^\\r\\n]*${startupNameLookahead})(?=[^\\r\\n]*(?:-startup[-\\s]*type\\s+(?:disabled|manual)|-startup\\s+disabled))`),
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}set-service(?=[^\\r\\n]*${startupNameLookahead})(?=[^\\r\\n]*(?:-startup[-\\s]*type\\s+(?:disabled|manual)|-startup\\s+disabled))`),
     // sc config start= disabled for the service
-    new RegExp(`^${CMD_PREFIX}sc(?:\\.exe)?\\s+config\\s+${service}[^\\r\\n]*start\\s*=?\\s*(?:disabled|demand)`),
-    new RegExp(`^${CMD_PREFIX}taskkill[^\\r\\n]*/im\\s+${WINDOWS_SSHD_EXE}`),
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}sc(?:\\.exe)?\\s+config\\s+${service}[^\\r\\n]*start\\s*=?\\s*(?:disabled|demand)`),
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}taskkill[^\\r\\n]*/im\\s+${WINDOWS_SSHD_EXE}`),
     // taskkill targeting the daemon by name without the .exe suffix, or via a
     // /fi image filter, and Stop-Process killing the daemon process — both sever
     // the exec path.
-    new RegExp(`^${CMD_PREFIX}taskkill[^\\r\\n]*(?:sshd|openssh\\s+ssh\\s+server)(?![\\w$])`),
-    new RegExp(`^${CMD_PREFIX}stop-process[^\\r\\n]*(?:sshd|openssh\\s+ssh\\s+server)(?![\\w$])`),
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}taskkill[^\\r\\n]*(?:sshd|openssh\\s+ssh\\s+server)(?![\\w$])`),
+    new RegExp(`^${WIN_PATH}${CMD_PREFIX}stop-process[^\\r\\n]*(?:sshd|openssh\\s+ssh\\s+server)(?![\\w$])`),
   ];
 }
 
@@ -77,22 +96,39 @@ function windowsStopPatterns(service: string, startupNameLookahead: string): Reg
 // of a pipeline like `Get-Service sshd | Stop-Service`, where the SOURCE segment
 // names the transport service. Refused only when the command also names sshd /
 // TermService, so `Get-Process chrome | Stop-Process` stays allowed.
+// The alias spellings are sinks too (sentry-F1): `kill` is Stop-Process and
+// `spps` its abbreviation (measured with Get-Alias on the control host) — an
+// LLM caller writes alias spellings naturally, and `gps sshd | kill` is exactly
+// the pipeline this rule exists for. Optional dash-flags are tolerated
+// (`kill -Force`); a pipeline that names no transport service (`gps chrome |
+// kill`) stays allowed through the namesSvc gate. Residual, documented: a sink
+// verb carrying the service as a trailing argument (`kill -name sshd`) is not
+// covered by the bare-sink form — the named-argument stop-process/net/sc
+// patterns above cover their literal spellings.
 const SINK_WINDOWS = [
-  new RegExp(`^${CMD_PREFIX}(?:stop|restart|start)-service\\s*$`),
-  new RegExp(`^${CMD_PREFIX}net(?:\\.exe)?\\s+(?:stop|start)\\s*$`),
-  new RegExp(`^${CMD_PREFIX}sc(?:\\.exe)?\\s+(?:stop|delete|start)\\s*$`),
-  new RegExp(`^${CMD_PREFIX}stop-process\\s*$`),
-  new RegExp(`^${CMD_PREFIX}taskkill\\s*$`),
+  new RegExp(`^${WIN_PATH}${CMD_PREFIX}(?:stop|restart|start)-service\\s*$`),
+  new RegExp(`^${WIN_PATH}${CMD_PREFIX}net(?:\\.exe)?\\s+(?:stop|start)\\s*$`),
+  new RegExp(`^${WIN_PATH}${CMD_PREFIX}sc(?:\\.exe)?\\s+(?:stop|delete|start)\\s*$`),
+  new RegExp(`^${WIN_PATH}${CMD_PREFIX}stop-process\\s*$`),
+  new RegExp(`^${WIN_PATH}${CMD_PREFIX}taskkill\\s*$`),
+  new RegExp(`^${WIN_PATH}${CMD_PREFIX}kill(?:\\s+-\\S+)*\\s*$`),
+  new RegExp(`^${WIN_PATH}${CMD_PREFIX}spps(?:\\s+-\\S+)*\\s*$`),
 ];
 
 function linuxStopPatterns(): RegExp[] {
   // Unit names: sshd / ssh, optionally .service; never sshd.socket or sshdx.
   const unit = '(?:sshd|ssh)(?![\\w$])(?:\\.service)?(?![-.](?!service)[a-z])';
   return [
-    // systemctl stop/restart/disable/kill/mask with flag tolerance (--now, …).
-    // `mask` is included: a masked unit cannot start at next boot, the same
-    // permanent-outage outcome as stopping it.
-    new RegExp(`^${CMD_PREFIX}systemctl\\s+(?:stop|restart|disable|kill|mask)(?:\\s+--?[\\w=-]+)*\\s+${unit}`),
+    // systemctl stop/restart/disable/kill/mask with flag tolerance. Real
+    // systemctl syntax is `systemctl [OPTIONS...] COMMAND [UNITS...]`, so
+    // options come BEFORE the verb (sentry-F4: `systemctl --now stop sshd`
+    // slipped through a verb-first-only pattern); the pre-verb option group
+    // is what real commands use. The post-verb group stays for spellings
+    // already in the refused set (`systemctl stop --now sshd` is not valid
+    // systemctl — '--now' would parse as a unit name — but refusing it is
+    // the fail-safe direction). `mask` is included: a masked unit cannot
+    // start at next boot, the same permanent-outage outcome as stopping it.
+    new RegExp(`^${CMD_PREFIX}systemctl\\s+(?:--?[\\w=-]+\\s+)*(?:stop|restart|disable|kill|mask)(?:\\s+--?[\\w=-]+)*\\s+${unit}`),
     new RegExp(`^${CMD_PREFIX}service\\s+${unit}\\s+(?:stop|restart|kill)`),
     // pkill/killall aimed at the daemon token. pkill's pattern must be the LAST
     // token so `-f "ssh session"` (a phrase, not the daemon) is not refused,

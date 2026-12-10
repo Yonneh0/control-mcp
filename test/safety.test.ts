@@ -91,6 +91,16 @@ describe('checkCommand', () => {
     { why: 'a ; chain with a benign first half still refuses on linux', cmd: 'echo hi; systemctl disable sshd', ctx: LINUX_SSH },
     { why: 'an && chain with a benign first half still refuses on linux', cmd: 'echo hi && pkill sshd', ctx: LINUX_SSH },
     { why: 'a newline-chained bare sink trips the sink rule when the service is named', cmd: 'systemctl stop\necho sshd', ctx: LINUX_SSH },
+    // D4 under-refusal classes: the sentry F1-F4 ratchets (pinned verbatim in
+    // sentry-safety-gate.test.ts), re-expressed here as platform-set rows.
+    { why: 'a path-qualified sc.exe still stops the daemon (F3)', cmd: 'C:\\Windows\\System32\\sc.exe stop sshd', ctx: WINDOWS_SSH },
+    { why: 'a path-qualified net.exe still stops the daemon (F3)', cmd: 'C:\\Windows\\System32\\net.exe stop sshd', ctx: WINDOWS_SSH },
+    { why: 'a UNC-qualified sc.exe still stops the daemon (F3)', cmd: '\\\\fileserver\\share\\sc.exe stop sshd', ctx: WINDOWS_SSH },
+    { why: 'wmic call stop severs like net stop (F2)', cmd: `wmic service where "name='sshd'" call stop`, ctx: WINDOWS_SSH },
+    { why: 'systemctl options before the verb still stop the daemon (F4)', cmd: 'systemctl --now stop sshd', ctx: LINUX_SSH },
+    { why: 'the alias pipeline feeds the sink rule (F1)', cmd: 'gps sshd | kill', ctx: WINDOWS_SSH },
+    { why: 'the alias pipeline with a forced flag (F1)', cmd: 'gps sshd | kill -Force', ctx: WINDOWS_SSH },
+    { why: 'an intermediate select segment still feeds the sink (F1)', cmd: 'gps sshd | select -Expand Process | kill', ctx: WINDOWS_SSH },
   ];
 
   it.each(SEVERING)('$why: refuses $cmd with TRANSPORT_SEVERED_RISK', (row) => {
@@ -137,6 +147,11 @@ describe('checkCommand', () => {
     { why: 'a multi-line benign script stays allowed (linux)', cmd: 'cd /var/log\nls -la\nwhoami', ctx: LINUX_SSH },
     { why: 'a newline before a benign service query stays allowed', cmd: 'echo hi\nGet-Service sshd', ctx: WINDOWS_SSH },
     { why: 'a newline before a benign systemctl query stays allowed', cmd: 'echo hi\nsystemctl status sshd', ctx: LINUX_SSH },
+    // D4 over-refusal guards: the new F1-F4 patterns must not fire on these.
+    { why: 'a path-qualified non-sink verb is not a stop (F3)', cmd: 'C:\\Tools\\net.exe use \\\\share\\temp', ctx: WINDOWS_SSH },
+    { why: 'systemctl flags that are not stop verbs stay allowed (F4)', cmd: 'systemctl --no-pager list-units', ctx: LINUX_SSH },
+    { why: 'wmic on a different service is not a stop (F2)', cmd: `wmic service where "name='spooler'" call stop`, ctx: WINDOWS_SSH },
+    { why: 'an alias pipeline that names no transport service stays allowed (F1)', cmd: 'gps chrome | kill', ctx: WINDOWS_SSH },
   ];
 
   it.each(HARMLESS)('$why: allows $cmd', (row) => {

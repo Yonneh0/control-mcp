@@ -154,49 +154,56 @@ describe('safety gate: the allowed set stays allowed (over-refusal guard)', () =
 });
 
 // ---------------------------------------------------------------------------
-// DEFECT tests (skipped per protocol). Measured by reading the pattern set in
-// src/safety.ts; the alias resolution was measured on the control host with
-// Get-Alias (kill -> Stop-Process, gps -> Get-Process). Each asserts the
-// DESIRED behaviour, which the gate at d1e5866 does NOT implement — so these
-// fail today and stay skipped until the gate is fixed. See audit report.
+// Formerly DEFECT tests (sentry F1-F4): authored as skipped ratchets while the
+// gate under-implemented them. All four are now fixed and un-skipped, so the
+// strings below are live ratchets and must stay refused. F1: PowerShell alias
+// sinks (kill/spps added to SINK_WINDOWS). F2: wmic service-controller pattern.
+// F3: WIN_PATH prefix lets the ^-anchored sink rules see through full-path
+// invocations (C:\...\sc.exe, UNC). F4: systemctl options before the verb.
 // ---------------------------------------------------------------------------
 
-describe('safety gate: known under-refusals (skipped until fixed)', () => {
-  it.skip('sentry-F1 (Medium): sink rules evaded by PowerShell aliases — `gps sshd | kill` must be refused', () => {
+describe('safety gate: the four under-refusals, fixed and ratcheted', () => {
+  it('sentry-F1 (Medium): sink rules evaded by PowerShell aliases — `gps sshd | kill` must be refused', () => {
     // `kill` is an alias of Stop-Process and `gps` of Get-Process (measured:
-    // Get-Alias on the control host). The SINK_WINDOWS rules match the literal
+    // Get-Alias on the control host). SINK_WINDOWS matched the literal
     // `stop-process` verb only, so the alias spelling of the exact pipeline the
-    // sink rule exists for slips through. An LLM agent — this product's primary
-    // caller — writes alias spellings naturally.
+    // sink rule exists for slipped through — and an LLM agent, this product's
+    // primary caller, writes alias spellings naturally. Fixed: the alias sinks
+    // (kill/spps, with optional dash-flags) are now in SINK_WINDOWS; a pipeline
+    // that names no transport service (e.g. `gps chrome | kill`) stays allowed
+    // via the namesSvc gate.
     expect(checkCommand('gps sshd | kill', WIN_SSH).allowed).toBe(false);
     expect(checkCommand('gps sshd | kill -Force', WIN_SSH).allowed).toBe(false);
   });
 
-  it.skip('sentry-F2 (Low): wmic service controller is not covered — stop via wmic must be refused', () => {
+  it('sentry-F2 (Low): wmic service controller is not covered — stop via wmic must be refused', () => {
     // `wmic service where "name='sshd'" call stop` severs the exec path exactly
-    // like `net stop sshd`; no pattern in windowsStopPatterns mentions wmic,
+    // like `net stop sshd`; no pattern in windowsStopPatterns mentioned wmic,
     // and the sink rules need a bare literal stop verb the wmic syntax lacks.
+    // Fixed: windowsStopPatterns now carries a wmic pattern; norm() strips the
+    // quote characters, so it matches the unquoted `name=sshd` form.
     expect(checkCommand(`wmic service where "name='sshd'" call stop`, WIN_SSH).allowed).toBe(false);
   });
 
-  it.skip('sentry-F3 (Low): full-path invocations evade the segment anchor — sc.exe/net.exe by absolute path must be refused', () => {
+  it('sentry-F3 (Low): full-path invocations evade the segment anchor — sc.exe/net.exe by absolute path must be refused', () => {
     // Every stop pattern is anchored `^` at the segment start (after an
     // optional interpreter/privilege prefix). A segment beginning with the
-    // absolute path of the controller matches none of them, yet cmd.exe and
-    // PowerShell both execute it.
+    // absolute path of the controller matched none of them, yet cmd.exe and
+    // PowerShell both execute it. Fixed: WIN_PATH (drive-qualified or UNC
+    // prefix) on the windows sink rules; the verb gate keeps legitimate
+    // non-sink verbs like `<path>\net.exe use \\share` allowed (measured).
     expect(checkCommand('C:\\Windows\\System32\\sc.exe stop sshd', WIN_SSH).allowed).toBe(false);
     expect(checkCommand('C:\\Windows\\System32\\net.exe stop sshd', WIN_SSH).allowed).toBe(false);
   });
 
-  it.skip('sentry-F4 (Medium): systemctl options BEFORE the verb evade the flag tolerance — `systemctl --now stop sshd` must be refused', () => {
-    // The pattern is `systemctl\s+(?:stop|restart|disable|kill|mask)(?:\s+--?[\w=-]+)*\s+<unit>`:
-    // flags are tolerated AFTER the verb. But real systemctl syntax is
-    // `systemctl [OPTIONS...] COMMAND [UNITS...]` — options come BEFORE the
-    // command (and `systemctl stop --now sshd` is not valid: '--now' would be
-    // parsed as a unit name). So the tolerance matches a spelling that does
-    // not exist while the real spelling slips through. Measured by reading
-    // safety.ts:95; the option-before-command order is documented systemctl
-    // usage, not observed on a host (no hosts touched in this audit).
+  it('sentry-F4 (Medium): systemctl options BEFORE the verb evade the flag tolerance — `systemctl --now stop sshd` must be refused', () => {
+    // The pattern tolerated flags only AFTER the verb. But real systemctl
+    // syntax is `systemctl [OPTIONS...] COMMAND [UNITS...]` — options come
+    // BEFORE the command (and `systemctl stop --now sshd` is not valid:
+    // '--now' would be parsed as a unit name). So the tolerance matched a
+    // spelling that does not exist while the real spelling slipped through.
+    // Fixed: a pre-verb option group is tolerated as well; the post-verb one
+    // stays for the spellings already in the refused set.
     expect(checkCommand('systemctl --now stop sshd', LINUX_SSH).allowed).toBe(false);
     expect(checkCommand('systemctl --no-pager mask sshd', LINUX_SSH).allowed).toBe(false);
     expect(checkCommand('systemctl --now disable sshd.service', LINUX_SSH).allowed).toBe(false);
