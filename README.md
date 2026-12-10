@@ -38,6 +38,28 @@ to a permissive object to hint at arguments that were already invalid. Tools
 registered without an `inputSchema` skip SDK validation entirely
 (`mcp.js:221-223`).
 
+**Non-printables never reach the model raw** (`src/sanitize.ts`). Remote bytes
+can carry control codes that move the cursor or rewrite earlier output, bidi
+overrides that reorder text, and zero-width characters that hide it, so every
+tool result - the text block AND every string inside `structuredContent` -
+passes through one sanitizer: TAB/LF are kept; CRLF pairs are normalised to LF
+and disclosed as `N×CRLF→LF` (Windows hosts emit CRLF through every channel —
+escaping every one would bury signal in noise — while a LONE CR, the actual
+overwrite vector, is escaped); every other C0/C1/DEL, format character
+(zero-width space/joiner/non-joiner, word joiner, bidi controls, BOM/ZWNBSP),
+lone surrogate, U+2028/U+2029, and U+FFFD becomes a visible ASCII escape. A
+bounded summary is appended (`[2 non-printables escaped: 2×ESC; 3×CRLF→LF]`) so
+an alteration is never silent. U+FFFD is labeled *undecodable bytes*, never
+passed off as content. Legitimate text passes through untouched -
+classification is by Unicode category, not code-unit range, so café, 日本語 and
+🌍 are never rewritten. The sanitized view is **one-way by design**: an agent
+that copies escaped text back through `file_write`/`file_patch` writes literal
+backslash sequences, not the original bytes - a corrupted-but-visible write
+beats an invisible reordering - and `file_patch` fails to *match* (and
+therefore refuses) when an `oldString` carries escapes that are not literally
+in the file. For byte-exact work use `file_download`/`file_upload`, which
+stream and never decode; `adb_pull`/`adb_push` are byte-exact the same way.
+
 | code | when it is raised |
 |------|-------------------|
 | `AUTH_FAILED` | the host answered and rejected the credential (or the configured private key file is missing) |

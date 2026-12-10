@@ -70,6 +70,7 @@ const ALLOWED_NON_TOOL_TOKENS = new Set<string>([
   'st_mode',
   // --- node module specifiers ---
   'child_process',
+  'string_decoder',
   // --- file / protocol / sentinel names ---
   'authorized_keys',
   'state_dir',

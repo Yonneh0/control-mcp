@@ -1,11 +1,13 @@
 import { readFileSync, statSync } from 'node:fs';
 import { connect as netConnect, type Socket } from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from 'ssh2';
 import { ControlError, type ErrCode } from '../errors.js';
 import type { ResolvedHost } from '../hosts/store.js';
 import { expandPath, readPasswordFromEnv, requirePrivateKey } from '../config/secrets.js';
 import { isRotationManaged } from '../keys/state.js';
 import { createSshAdapters, psSshdAuthKeysPath, rotateIfNeeded } from '../keys/rotate.js';
+import { cutAtCodepointBoundary } from './utf8.js';
 
 export interface ExecResult {
   stdout: string;
@@ -479,13 +481,13 @@ export class SshTransport {
         let timer: ReturnType<typeof setTimeout> | undefined;
 
         // Decode to a UTF-8 boundary so the byte cap never leaves a lone
-        // replacement char from a split multibyte sequence.
+        // replacement char from a split multibyte sequence. The cut math lives
+        // in cutAtCodepointBoundary (utf8.ts) so the file-read path and this
+        // exec path cannot drift apart.
         const decodeCap = (chunks: Buffer[]): string => {
           const buf = Buffer.concat(chunks);
           if (buf.length <= MAX_OUTPUT_BYTES) return buf.toString('utf8');
-          let end = MAX_OUTPUT_BYTES;
-          while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
-          return buf.subarray(0, end).toString('utf8');
+          return cutAtCodepointBoundary(buf, MAX_OUTPUT_BYTES).toString('utf8');
         };
 
         // S2 (audit cycle 1, F2): a channel/client death BEFORE an exit status
@@ -633,8 +635,13 @@ export class SshTransport {
       closed: false,
       cmdSeq: 0,
     };
-    channel.on('data', (d: Buffer) => this.onShellData(session, d.toString('utf8')));
-    channel.stderr.on('data', (d: Buffer) => this.onShellData(session, d.toString('utf8')));
+    // Chunk boundaries can split a multibyte UTF-8 sequence; a per-stream
+    // StringDecoder holds the partial sequence until it completes instead of
+    // decoding each chunk in isolation (which would yield U+FFFD phantoms).
+    const outDecoder = new StringDecoder('utf8');
+    const errDecoder = new StringDecoder('utf8');
+    channel.on('data', (d: Buffer) => this.onShellData(session, outDecoder.write(d)));
+    channel.stderr.on('data', (d: Buffer) => this.onShellData(session, errDecoder.write(d)));
     channel.on('close', () => {
       session.closed = true;
       for (const p of session.pending) {
@@ -909,7 +916,14 @@ export class SshTransport {
             } catch {
               /* already closing */
             }
-            resolve({ buffer: Buffer.concat(chunks, len).subarray(0, opts.maxBytes), truncated: true, size: len });
+            // Cut at a codepoint boundary: a raw subarray here could split a
+            // multibyte sequence, and the phantom U+FFFD would be presented as
+            // file content (measured: maxBytes=179 on a file of € signs).
+            resolve({
+              buffer: cutAtCodepointBoundary(Buffer.concat(chunks, len), opts.maxBytes),
+              truncated: true,
+              size: len,
+            });
           }
         });
         rs.on('end', () => {

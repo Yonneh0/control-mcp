@@ -47,7 +47,8 @@ function psErrorReason(text: string, max = 240): string {
   const reason = preferred ?? lines[lines.length - 1] ?? text.trim();
   return reason.length > max ? reason.slice(0, max) + '…' : reason;
 }
-import { applyPatch, buildGlobCommand, buildSearchCommand, looksBinary, parseFindOutput, parseGrepOutput, parseWinGlobOutput, parseWinSearchOutput, sliceLines } from '../transports/fileops.js';
+import { applyPatch, buildGlobCommand, buildSearchCommand, looksBinary, parseFindOutput, parseGrepOutput, parseWinGlobOutput, parseWinSearchOutput, sliceLines, type PatchResult } from '../transports/fileops.js';
+import { decodeUtf8Strict, detectLineEnding, detectLineEndingBytes, hasUtf8Bom, type LineEnding } from '../transports/utf8.js';
 import { buildMetricsCommand, parseLinuxMetrics, parseWindowsMetrics } from '../transports/sysinfo.js';
 import { join, win32 } from 'node:path';
 import { homedir } from 'node:os';
@@ -1447,7 +1448,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'file_read',
-    'Read a bounded window of a remote text file over SFTP (no shell involved) and return numbered lines under a header stating the window and the real line count. A file larger than maxBytes is read truncated and says so; a file with a NUL byte in the first 8 KiB is refused in favour of file_download.',
+    'Read a bounded window of a remote text file over SFTP (no shell involved) and return numbered lines under a header stating the window, the real line count, and the file\'s line endings. A file larger than maxBytes is read truncated at a codepoint boundary and says so; a file with a NUL byte in the first 8 KiB, or that is not valid UTF-8, is refused in favour of file_download rather than shown as replacement characters.',
     {
       host: z.string().optional(),
       remotePath: z.string().min(1),
@@ -1466,14 +1467,31 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           'file_download copies it verbatim — decoding it as text here would return mojibake, so nothing is shown',
         );
       }
-      const w = sliceLines(r.buffer.toString('utf8'), offset, limit);
-      const notes: string[] = [];
-      if (r.truncated) notes.push(`(file larger than maxBytes ${maxBytes}B — read truncated, use file_download or raise maxBytes)`);
+      // Validity gate, kept SEPARATE from the NUL gate above: a NUL byte is
+      // valid UTF-8 (binary), invalid bytes are not (refuse, don't show
+      // U+FFFD as content). Decoding lost bytes as text and writing them back
+      // would permanently corrupt the file, so reading them at all is unsafe.
+      let text: string;
+      try {
+        text = decodeUtf8Strict(r.buffer);
+      } catch {
+        return toolError(
+          'BAD_ARGS',
+          'file is not valid UTF-8 — refusing to show it, because undecodable bytes would appear as replacement characters',
+          { host: h.name, remotePath, bytesRead: r.buffer.length },
+          'use file_download, which copies bytes verbatim; nothing here was shown or changed',
+        );
+      }
+      const bom = hasUtf8Bom(r.buffer);
+      const lineEnding = detectLineEnding(text);
+      const w = sliceLines(text, offset, limit);
+      const notes: string[] = [`[line endings: ${lineEnding}${bom ? ', UTF-8 BOM stripped from display' : ''}]`];
+      if (r.truncated) notes.push(`(file larger than maxBytes ${maxBytes}B — read truncated at a codepoint boundary after ${r.buffer.length} bytes; use file_download or raise maxBytes)`);
       if (w.shown.length === 0) notes.push(`(offset ${offset} is past the end of the file — ${w.totalLinesSeen} line(s) seen)`);
-      const header = `${remotePath} lines ${w.firstLine}-${w.lastLine} of ${w.totalLinesSeen}${notes.length ? ' ' + notes.join(' ') : ''}`;
+      const header = `${remotePath} lines ${w.firstLine}-${w.lastLine} of ${w.totalLinesSeen} ${notes.join(' ')}`;
       return toolText(
         `${header}${w.shown.length ? '\n' + w.shown.map((line, i) => `${w.firstLine + i}: ${line}`).join('\n') : ''}${w.truncatedByLimit ? `\n… use offset=${w.lastLine + 1} to continue` : ''}`,
-        { host: h.name, remotePath, offset, firstLine: w.firstLine, lastLine: w.lastLine, totalLinesSeen: w.totalLinesSeen, truncatedByBytes: r.truncated, truncatedByLimit: w.truncatedByLimit, lines: w.shown },
+        { host: h.name, remotePath, offset, firstLine: w.firstLine, lastLine: w.lastLine, totalLinesSeen: w.totalLinesSeen, truncatedByBytes: r.truncated, truncatedByLimit: w.truncatedByLimit, bytesRead: r.buffer.length, lineEnding, bom, lines: w.shown },
       );
     },
   );
@@ -1491,8 +1509,30 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     async ({ host, remotePath, content, append, overwrite }) => {
       const h = p.requireHost(host);
       let mode: 'created' | 'replaced' | 'appended' = append ? 'appended' : 'created';
+      // Fail-closed: the destination's state could not be established, so we
+      // refuse to write — and say plainly that nothing was written. Note that
+      // statRemote resolving null means "no such file" (fine for both modes);
+      // only a genuine failure throws here.
+      let st: { size: number; mtime: number; isDirectory: boolean } | null;
+      try {
+        st = await ssh.statRemote(h, h.address, remotePath);
+      } catch (err) {
+        if (err instanceof ControlError) {
+          throw new ControlError(
+            err.code,
+            `could not stat the destination, so nothing was written: ${err.message}`,
+            { remotePath, host: h.name, ...err.detail },
+            err.hint,
+          );
+        }
+        throw new ControlError(
+          'INTERNAL',
+          `could not stat the destination, so nothing was written: ${err instanceof Error ? err.message : String(err)}`,
+          { remotePath, host: h.name },
+          'check the host connection and the path, then retry; no bytes were transferred',
+        );
+      }
       if (!append) {
-        const st = await ssh.statRemote(h, h.address, remotePath);
         if (st?.isDirectory) {
           throw new ControlError('BAD_ARGS', `target is a directory: ${remotePath} on ${h.name}`, { remotePath, host: h.name }, 'file_write writes files — pass a file path (file_list shows each entry type)');
         }
@@ -1501,8 +1541,37 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         }
         if (st) mode = 'replaced';
       }
+      // Line-ending disclosure: sample the existing target's head (bounded) so
+      // the report can say whether this write changes the file's style or
+      // mixes endings. A sampling failure is reported, never guessed at.
+      let priorLineEnding: LineEnding | null = null;
+      let priorSampleFailed = false;
+      if (st && !st.isDirectory && st.size > 0) {
+        try {
+          const prior = await ssh.readRemoteFile(h, h.address, remotePath, { maxBytes: 65536 });
+          priorLineEnding = detectLineEndingBytes(prior.buffer);
+        } catch {
+          priorSampleFailed = true;
+        }
+      }
+      const written = detectLineEnding(content);
       const w = await ssh.writeRemoteFile(h, h.address, remotePath, Buffer.from(content, 'utf8'), { append });
-      return toolText(`wrote ${w.bytes} bytes (${mode}) to ${remotePath} on ${h.name}`, { host: h.name, remotePath, bytes: w.bytes, mode });
+      const note =
+        priorLineEnding !== null && priorLineEnding !== written
+          ? ` — line-ending style changes: file was ${priorLineEnding}, written content is ${written}${written === 'mixed' ? ' (mixes endings within itself)' : ''}`
+          : '';
+      const structured: Record<string, unknown> = {
+        host: h.name,
+        remotePath,
+        bytes: w.bytes,
+        mode,
+        lineEndingWritten: written,
+        lineEndingPrior: priorLineEnding,
+      };
+      if (priorSampleFailed) {
+        structured.lineEndingPriorNote = 'existing file could not be sampled (read failed or file vanished); style change not assessed';
+      }
+      return toolText(`wrote ${w.bytes} bytes (${mode}) to ${remotePath} on ${h.name}${note}`, structured);
     },
   );
 
@@ -1512,7 +1581,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'file_patch',
-    'Apply targeted string edits to a remote text file (read -> patch -> write over SFTP). Each edit\'s oldString must match exactly once unless replaceAll:true; a 0-match or ambiguous match refuses the WHOLE patch, so no edit lands on its own. Binary files and files over 8 MiB are refused rather than rewritten from a truncated read.',
+    'Apply targeted string edits to a remote text file (read -> patch -> write over SFTP). Each edit\'s oldString must match exactly once unless replaceAll:true; a 0-match or ambiguous match refuses the WHOLE patch, so no edit lands on its own. Binary files, files that are not valid UTF-8, and files over 8 MiB are refused rather than rewritten — patching decodes and re-encodes, so undecodable bytes would be permanently replaced.',
     {
       host: z.string().optional(),
       remotePath: z.string().min(1),
@@ -1535,13 +1604,61 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           'use file_download + file_upload for a file this large, or run a stream editor on the target via exec',
         );
       }
+      // Validity gate: patching is read → decode → edit → re-encode → write.
+      // Decoding undecodable bytes substitutes U+FFFD, and the re-encode
+      // permanently rewrites every such byte (measured: cp1252 `caf\xe9?`
+      // patched `caf`→`CAF` came back with `ef bf bd` where `\xe9` was).
+      // Refuse and write NOTHING.
+      let text: string;
+      try {
+        text = decodeUtf8Strict(r.buffer);
+      } catch {
+        return toolError(
+          'BAD_ARGS',
+          'file is not valid UTF-8 — refusing to patch: writing back would replace undecodable bytes',
+          { host: h.name, remotePath, bytesRead: r.buffer.length },
+          'use file_download, edit the bytes locally with a tool that preserves them, then file_upload; file_patch only works on valid UTF-8 text',
+        );
+      }
+      const hadBom = hasUtf8Bom(r.buffer);
+      const before = detectLineEnding(text);
       // applyPatch validates every edit against a working copy first, so a bad
       // edit anywhere means nothing is written.
-      const { newText, results } = applyPatch(r.buffer.toString('utf8'), edits);
-      await ssh.writeRemoteFile(h, h.address, remotePath, Buffer.from(newText, 'utf8'), { append: false });
+      let newText: string;
+      let results: PatchResult[];
+      try {
+        const patched = applyPatch(text, edits);
+        newText = patched.newText;
+        results = patched.results;
+      } catch (err) {
+        // file_read shows lines without the \r, so an LF-built oldString cannot
+        // match CRLF content. When that is the likely cause, say so instead of
+        // the generic "match exactly" hint.
+        if (err instanceof ControlError && /patch oldString not found/.test(err.message) && text.includes('\r\n')) {
+          const normalized = text.replace(/\r\n/g, '\n');
+          if (edits.some((e) => !text.includes(e.oldString) && normalized.includes(e.oldString))) {
+            throw new ControlError(
+              'BAD_ARGS',
+              `${err.message} — the file uses CRLF line endings`,
+              err.detail,
+              "file_read shows lines without the \\r, so an LF-only oldString cannot match: include the file's CRLF endings in oldString, or match within a single line",
+            );
+          }
+        }
+        throw err;
+      }
+      const after = detectLineEnding(newText);
+      // TextDecoder strips a leading BOM; put it back so the bytes round-trip
+      // (unless an edit itself introduced one at the start).
+      const outBuf =
+        hadBom && !newText.startsWith('\uFEFF')
+          ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(newText, 'utf8')])
+          : Buffer.from(newText, 'utf8');
+      await ssh.writeRemoteFile(h, h.address, remotePath, outBuf, { append: false });
+      const endingNote = after !== before ? ` — line endings changed: ${before} → ${after}` : '';
       return toolText(
-        `patched ${remotePath}: ${results.map((x) => `edit#${x.index} replaced ${x.replaced}`).join('; ')} — read-modify-write, not atomic: concurrent edits can be lost`,
-        { host: h.name, remotePath, results, bytesWritten: newText.length },
+        `patched ${remotePath}: ${results.map((x) => `edit#${x.index} replaced ${x.replaced}`).join('; ')} — read-modify-write, not atomic: concurrent edits can be lost${endingNote}`,
+        { host: h.name, remotePath, results, bytesWritten: outBuf.length, lineEndingBefore: before, lineEndingAfter: after, bomPreserved: hadBom },
       );
     },
   );
