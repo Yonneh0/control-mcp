@@ -563,7 +563,8 @@ export function createSshAdapters(opts: SshAdapterOptions): RotationAdapters {
   const execTimeoutMs = opts.execTimeoutMs ?? 60000;
   return {
     exec: {
-      exec: (command: string): Promise<RemoteExecResult> => oneShotExec(opts, command, execTimeoutMs),
+      exec: (command: string): Promise<RemoteExecResult> =>
+        oneShotExec(opts, command, execTimeoutMs, readyTimeoutMs),
     },
     verify: (privatePem: string): Promise<void> => verifyWithKey(opts, privatePem, readyTimeoutMs),
   };
@@ -573,6 +574,10 @@ async function oneShotExec(
   opts: SshAdapterOptions,
   command: string,
   execTimeoutMs: number,
+  // F22: the caller's effective ready timeout — oneShotExec used to hardcode
+  // 15000 here, silently ignoring opts.readyTimeoutMs (verify already honors
+  // it). Plumbed through so both adapters share one source of truth.
+  readyTimeoutMs: number,
 ): Promise<RemoteExecResult> {
   let key: Buffer;
   try {
@@ -647,7 +652,7 @@ async function oneShotExec(
       port: opts.port ?? 22,
       username: opts.username,
       privateKey: key,
-      readyTimeout: 15000,
+      readyTimeout: readyTimeoutMs,
     });
   });
 }
