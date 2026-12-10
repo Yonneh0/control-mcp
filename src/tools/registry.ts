@@ -697,6 +697,16 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       retentionDays: z.number().int().min(1).max(3650).optional().describe('Per-entry decay window in days (default: store-wide window, 30)'),
     },
     (args) => {
+      // F6: a leading dash in the address would later be parsed as a flag by
+      // anything that feeds it to a command line; refuse at the door.
+      if (args.address !== undefined && args.address.startsWith('-')) {
+        throw new ControlError(
+          'BAD_ARGS',
+          `address must not start with "-": ${args.address}`,
+          { address: args.address },
+          'pass a bare IP or hostname; a leading dash can be parsed as a command-line flag by later probes',
+        );
+      }
       const existing = (args.name ? store.get(args.name) : undefined) ?? (args.address ? store.get(args.address) : undefined);
       if (!existing && !args.address) {
         return toolError(
@@ -1513,6 +1523,16 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       timeoutMs: z.number().int().min(100).max(15000).default(2000),
     },
     async ({ mode, address, port, timeoutMs }) => {
+      // F6: a leading dash would let the address be parsed as a flag by the
+      // probe/ping command line. Refuse before anything spawns.
+      if (address.startsWith('-')) {
+        throw new ControlError(
+          'BAD_ARGS',
+          `address must not start with "-": ${address}`,
+          { address },
+          'pass a bare IP or hostname (e.g. 192.0.2.10); a leading dash can be parsed as a command-line flag',
+        );
+      }
       if (mode === 'tcp') {
         if (port === undefined) {
           throw new ControlError(
@@ -1738,14 +1758,18 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'rdp_screenshot',
-    'Capture an ALREADY-OPEN RDP window (found by class "AxHostWindow", else the hwnd rdp_connect recorded) to an absolute PNG path via PrintWindow and write it with fs. It cannot create a session — on the acceptance box rdp_connect does not connect, so there is usually no window unless one was opened with mstsc; fails with BAD_ARGS when no window exists. Run host_status / rdp_connect status first.',
+    'Capture an ALREADY-OPEN RDP window (found by class "AxHostWindow", else the hwnd rdp_connect recorded) to an absolute PNG path via PrintWindow and write it with fs. It cannot create a session — on the acceptance box rdp_connect does not connect, so there is usually no window unless one was opened with mstsc; fails with BAD_ARGS when no window exists. Refuses an existing outputPath unless overwrite:true. Run host_status / rdp_connect status first.',
     {
       host: z.string().optional(),
       outputPath: z.string().min(1).describe('Absolute path for the PNG file'),
+      overwrite: z.boolean().optional().describe('Replace the file if it already exists (default false)'),
     },
-    async ({ host, outputPath }) => {
+    async ({ host, outputPath, overwrite }) => {
       const h = p.requireHost(host);
       requireAbsolute(outputPath, 'outputPath');
+      if (overwrite !== true && existsSync(outputPath)) {
+        throw new ControlError('BAD_ARGS', `Output already exists: ${outputPath}. Pass overwrite:true to replace it.`, { outputPath });
+      }
       const hwnd = p.rdpWindowHwnd(h.name);
       const png = captureWindowPng(hwnd);
       writeFileSync(outputPath, png);
@@ -1948,14 +1972,18 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'adb_screencap',
-    'Capture the Android device screen to an absolute local PNG path (screencap -p streamed via exec-out); validates the PNG signature before writing.',
+    'Capture the Android device screen to an absolute local PNG path (screencap -p streamed via exec-out); validates the PNG signature before writing. Refuses an existing outputPath unless overwrite:true.',
     {
       serial: z.string().min(1),
       outputPath: z.string().min(1),
+      overwrite: z.boolean().optional().describe('Replace the file if it already exists (default false)'),
       timeoutMs: z.number().int().min(100).max(120000).default(15000),
     },
-    async ({ serial, outputPath, timeoutMs }) => {
+    async ({ serial, outputPath, overwrite, timeoutMs }) => {
       requireAbsolute(outputPath, 'outputPath');
+      if (overwrite !== true && existsSync(outputPath)) {
+        throw new ControlError('BAD_ARGS', `Output already exists: ${outputPath}. Pass overwrite:true to replace it.`, { outputPath });
+      }
       const png = await screencapPng(serial, timeoutMs);
       writeFileSync(outputPath, png);
       return toolText(`wrote ${png.length} bytes of PNG to ${outputPath}`, { serial, outputPath, bytes: png.length });
@@ -2230,10 +2258,13 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'adb_pull',
-    'Copy a file FROM the device to an absolute local path (streamed via adb pull; verifies the local file afterwards).',
-    { serial: serialArg, remotePath: z.string().min(1), localPath: z.string().min(1), timeoutMs: z.number().int().min(1000).max(600000).default(60000) },
-    async ({ serial, remotePath, localPath, timeoutMs }) => {
+    'Copy a file FROM the device to an absolute local path (streamed via adb pull; verifies the local file afterwards). Refuses an existing localPath unless overwrite:true.',
+    { serial: serialArg, remotePath: z.string().min(1), localPath: z.string().min(1), overwrite: z.boolean().optional().describe('Replace the file if it already exists (default false)'), timeoutMs: z.number().int().min(1000).max(600000).default(60000) },
+    async ({ serial, remotePath, localPath, overwrite, timeoutMs }) => {
       requireAbsolute(localPath, 'localPath');
+      if (overwrite !== true && existsSync(localPath)) {
+        throw new ControlError('BAD_ARGS', `Local destination already exists: ${localPath}. Pass overwrite:true to replace it.`, { localPath });
+      }
       const r = await pullFile(serial, remotePath, localPath, timeoutMs);
       return toolText(`pulled ${remotePath} -> ${localPath} (${r.bytes} bytes)`, { serial, remotePath, localPath, bytes: r.bytes });
     },
