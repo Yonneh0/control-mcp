@@ -4,6 +4,8 @@ import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from
 import { ControlError, type ErrCode } from '../errors.js';
 import type { ResolvedHost } from '../hosts/store.js';
 import { expandPath, readPasswordFromEnv, requirePrivateKey } from '../config/secrets.js';
+import { isRotationManaged } from '../keys/state.js';
+import { createSshAdapters, psSshdAuthKeysPath, rotateIfNeeded } from '../keys/rotate.js';
 
 export interface ExecResult {
   stdout: string;
@@ -186,6 +188,34 @@ export class SshTransport {
     const key = this.connectKey(host, address);
     const inflight = this.connections.get(key);
     if (inflight) return await inflight;
+
+    // Key-rotation seam (Task 3, ruling (a)): cache-MISS path only, managed
+    // keys only, rotate-before-first-open — openConnectionInner re-reads the
+    // key file on every open, so a successful rotation is picked up by the
+    // open that follows. Rotation runs over its OWN one-shot connections
+    // (never this pool), so there is no recursion. Every failure here is a
+    // warning: connectivity first — the caller's command proceeds on the
+    // current key regardless.
+    const privKeyPath = host.ssh.privateKeyPath;
+    if (privKeyPath && isRotationManaged(host)) {
+      try {
+        const outcome = await rotateIfNeeded(
+          { hostName: host.name, privateKeyPath: privKeyPath, remoteAuthKeysPath: psSshdAuthKeysPath() },
+          createSshAdapters({ address, port: host.ssh.port ?? 22, username: host.ssh.user, privateKeyPath: privKeyPath }),
+        );
+        if (outcome.status === 'failed' || outcome.status === 'skipped-locked') {
+          const detail =
+            outcome.status === 'failed'
+              ? `${outcome.phase}: ${outcome.error}${outcome.orphanLineLeft ? ' (orphan remote line possible)' : ''}`
+              : `lock held (${outcome.lockPath})`;
+          console.error(`control-mcp: key rotation for ${host.name} did not complete (${detail}) — proceeding with the current key`);
+        }
+      } catch (err) {
+        console.error(
+          `control-mcp: key rotation for ${host.name} threw unexpectedly (${err instanceof Error ? err.message : String(err)}) — proceeding with the current key`,
+        );
+      }
+    }
 
     const opening = this.openConnection(host, address, key);
     this.connections.set(key, opening);
