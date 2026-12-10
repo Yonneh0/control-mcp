@@ -350,7 +350,11 @@ export class HostResolveError extends Error {
   }
 }
 
-/** A host-like pointer: dotted quad, bracketed v6, or a bare hostname label. */
+/** Host-like pointer check applied after parseHostRef: a dotted quad or a
+ *  bare hostname label. (The class also admits ':'/'-'/'_' but parseHostRef's
+ *  address group excludes ':', so IPv6 literals — bracketed or bare — never
+ *  reach this test; bracketed-v6 support is a backlog feature, not built.
+ *  Cycle-2 audit F-T12-4: comment previously claimed "bracketed v6".) */
 const HOSTLIKE = /^[A-Za-z0-9._:-]+$/;
 
 /** What the transport layer accepts: a HostConfig whose os may still be unknown. */

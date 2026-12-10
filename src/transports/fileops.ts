@@ -180,8 +180,24 @@ export function buildSearchCommand(os: OS, o: { root: string; pattern: string; i
     // Select-String takes a .NET regex — a different dialect from grep -E; the
     // tool description says so rather than pretending they are interchangeable.
     const nameFilter = include !== undefined ? `$_.Name -like ${psq(include)}` : '$true';
+    // An invalid .NET pattern is NOT "no matches": Select-String validates
+    // -Pattern at binding time, so the ArgumentException is TERMINATING even
+    // under -ErrorAction SilentlyContinue (measured: exit 1, empty stdout), and
+    // the registry's success path (only exit >= 2 is an error) would answer
+    // "0 match(es)" for a pattern that never ran. Pre-validate with the same
+    // engine Select-String uses and exit 2 the way winRootGuard does — the
+    // registry maps exit >= 2 to REMOTE_ERROR, the same shape Linux grep
+    // produces for a bad ERE.
+    const regexGuard =
+      `try {\n` +
+      `  $null = [System.Text.RegularExpressions.Regex]::new(${psq(pattern)})\n` +
+      `} catch {\n` +
+      `  Write-Error "invalid regex pattern: $($_.Exception.Message)"\n` +
+      `  exit 2\n` +
+      `}\n`;
     return psCommand(
       winRootGuard(root) +
+      regexGuard +
       `Get-ChildItem -LiteralPath ${psq(root)} -Recurse -File -ErrorAction SilentlyContinue` +
       ` | Where-Object { ${nameFilter} }` +
       ` | Select-String -Pattern ${psq(pattern)} -ErrorAction SilentlyContinue` +

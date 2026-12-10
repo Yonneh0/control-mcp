@@ -56,6 +56,14 @@ export interface TransferProgress {
   total: number;
 }
 
+// Cap-pairing note (cycle-2 INFO-2): the ps-sshd server caps each exec stream
+// at 16 MiB (kExecStreamCapBytes, bridge.cpp) and appends a visible marker
+// when it does. While this cap stays BELOW the server's, that marker never
+// reaches the parsers here — and any truncation at this level is disclosed.
+// If this cap is ever raised above the server's, the parsers
+// (parseGrepOutput/parseFindOutput/parseWinSearchOutput) would not recognize
+// the server's marker and could silently under-report. Check BOTH caps when
+// touching either one.
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 // In-band completion sentinel for shell sessions: after every command the shell
 // prints a marker line carrying the exit code, and the reader resolves only on
