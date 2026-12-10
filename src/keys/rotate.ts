@@ -139,9 +139,10 @@ const baseName = (file: string): string => file.replace(/\.[^.]+$/, '');
 
 /** Default remote authorized_keys path for ps-sshd hosts.
  *  Server-side truth: every connection authenticates against <state_dir>\authorized_keys
- *  (ps-sshd src/server.cpp: conn->authz_path is built from the state dir at ~:1847-1864;
- *  the per-attempt hash lookup is ~:369 over load_authorized_hashes at ~:300), and the
- *  default state dir is %ProgramData%\ps-sshd (src/config.cpp:93). Override with
+ *  (in-tree ps-sshd, src/ps-sshd/src/server.cpp: cmd_serve builds conn->authz_path
+ *  from the resolved state dir, and cb_auth_pubkey does the per-attempt hash
+ *  lookup via load_authorized_hashes), and the
+ *  default state dir is %ProgramData%\ps-sshd (resolve_config in src/ps-sshd/src/config.cpp). Override with
  *  PS_SSHD_STATE_DIR when ps-sshd runs a non-default --state-dir. */
 export function psSshdAuthKeysPath(): string {
   const stateDir = process.env.PS_SSHD_STATE_DIR ?? 'C:\\ProgramData\\ps-sshd';

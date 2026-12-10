@@ -86,7 +86,9 @@ matter how else it looks:
   resolved from the environment; nothing secret is echoed into tool results or
   logs.
 - **No new required runtime deps** without justification in the PR. koffi FFI
-  stays lazily loaded (importing a module must not touch FFI until first use).
+  stays lazily loaded: `koffi.struct` descriptors register at module load
+  (metadata only — no DLL opened), while DLL loading (`koffi.load()`) happens on
+  first use, so importing a module never opens a native library.
 - **Teardown:** preserve `registerTools()`'s dispose contract — monitors stop
   before the transport closes.
 

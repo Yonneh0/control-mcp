@@ -266,7 +266,7 @@ pixels.
 
 ```
 src/index.ts            stdio MCP server (stdout is JSON-RPC only; stderr is the log)
-src/tools/registry.ts   the 63 tools + the audited pipeline: zod -> safety gate -> transport
+src/tools/registry.ts   the 69 tools + the audited pipeline: zod -> safety gate -> transport
 src/config/             TOML config: schema (zod, .strict()), loader, secret resolution
 src/transports/ssh.ts       ssh2 exec, persistent shell sessions (in-band sentinel), SFTP streaming
 src/transports/fileops.ts   pure file-management builders/parsers (find+grep, PowerShell, patch) — no transport
@@ -281,6 +281,11 @@ src/capability.ts     per-host RDP verdict with measured evidence and human-read
 src/errors.ts         ControlError + the two result builders (text line and structuredContent)
 src/hints.ts          the per-code recovery-hint table every refusal falls back to
 ```
+
+Note: `src/ps-sshd/` is the Windows SSH server the Windows exec path targets — a
+separate C++ project built and tested by its own toolchain (`fetch-deps.ps1` +
+CMake), not by `pnpm build` or control-mcp's toolchain; control-mcp's suite only
+runs against a prebuilt `ps-sshd.exe` when one is present.
 
 `registerTools()` returns a dispose handle: the event-monitor polls stop before the
 SSH transport closes, so teardown cannot resurrect connections. The same guarded

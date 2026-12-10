@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SshTransport } from '../src/transports/ssh.js';
 import type { ResolvedHost } from '../src/hosts/store.js';
 
@@ -13,11 +14,25 @@ import type { ResolvedHost } from '../src/hosts/store.js';
 // timeout fires. Runs against an ISOLATED ps-sshd instance on :2225 with a
 // throwaway state dir; production (:2222) is never touched by this test.
 
-const EXE = process.env.PS_SSHD_EXE ?? 'C:\\Projects\\local_mcp\\ps-sshd\\build\\Release\\ps-sshd.exe';
+// ps-sshd binary resolution (cycle-4 A2): env override first, then the
+// in-tree checkout, then the deployed service binary. Never one hard-coded
+// path that rots on move: every candidate is named in the skip warning.
+const REPO_ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
+const EXE_CANDIDATES: string[] = [
+  process.env.PS_SSHD_EXE,
+  join(REPO_ROOT, 'src', 'ps-sshd', 'build', 'Release', 'ps-sshd.exe'),
+  'C:\\Program Files\\ps-sshd\\ps-sshd.exe',
+].filter((p): p is string => p !== undefined && p.length > 0);
+const EXE = EXE_CANDIDATES.find((p) => existsSync(p));
+const SERVER_AVAILABLE = EXE !== undefined;
 const PORT = 2225;
-const SERVER_AVAILABLE = existsSync(EXE);
+// Reachable only when SERVER_AVAILABLE is true (the suite is skipped then);
+// keeps the type simple without assertions at each use site.
+const EXE_PATH: string = EXE ?? EXE_CANDIDATES[0];
 if (!SERVER_AVAILABLE) {
-  console.warn(`ssh-exec-connlost: ps-sshd binary not found at ${EXE} — suite skipped (set PS_SSHD_EXE)`);
+  console.warn(
+    `ssh-exec-connlost: no ps-sshd binary found — tried, in order:\n  ${EXE_CANDIDATES.join('\n  ')}\nsuite skipped (set PS_SSHD_EXE, or build src/ps-sshd)`,
+  );
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -46,12 +61,15 @@ describe.skipIf(!SERVER_AVAILABLE)('exec connection-loss (S2/F2, isolated :2225)
   beforeAll(async () => {
     stateDir = mkdtempSync(join(tmpdir(), 'cmcp-t10-state-'));
     sshDir = mkdtempSync(join(tmpdir(), 'cmcp-t10-keys-'));
-    execFileSync(EXE, ['keygen', '--host', '--state-dir', stateDir], { stdio: 'ignore' });
-    execFileSync(EXE, ['keygen', '--key-name', 't10', '--ssh-dir', sshDir], { stdio: 'ignore' });
+    execFileSync(EXE_PATH, ['keygen', '--host', '--state-dir', stateDir], { stdio: 'ignore' });
+    execFileSync(EXE_PATH, ['keygen', '--key-name', 't10', '--ssh-dir', sshDir], { stdio: 'ignore' });
     privPath = join(sshDir, 't10');
     const pub = readFileSync(privPath + '.pub', 'utf8').trim();
     writeFileSync(join(stateDir, 'authorized_keys'), pub + '\n');
-    serve = spawn(EXE, ['serve', '--port', String(PORT), '--state-dir', stateDir], {
+    // Loopback-only bind: the isolated instance must never listen on all
+    // interfaces, not even briefly (cycle-4 lead constraint — production is
+    // 0.0.0.0:2222 and this test must not resemble it).
+    serve = spawn(EXE_PATH, ['serve', '--bind', '127.0.0.1', '--port', String(PORT), '--state-dir', stateDir], {
       stdio: 'ignore',
     });
     const deadline = Date.now() + 15_000;

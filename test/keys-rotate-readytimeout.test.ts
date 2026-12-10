@@ -1,20 +1,38 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createServer, type AddressInfo, type Server } from 'node:net';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createSshAdapters } from '../src/keys/rotate.js';
 
-const PS_SSHD_EXE =
-  process.env.PS_SSHD_EXE ?? 'C:\\Projects\\local_mcp\\ps-sshd\\build\\Release\\ps-sshd.exe';
+// ps-sshd binary resolution (cycle-4 A2): env override first, then the
+// in-tree checkout, then the deployed service binary. This suite only runs
+// `keygen` (no server, no listening port), but an unresolved binary must
+// skip loudly — never throw ENOENT out of beforeAll: every candidate path
+// tried is named in the warning.
+const REPO_ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
+const EXE_CANDIDATES: string[] = [
+  process.env.PS_SSHD_EXE,
+  join(REPO_ROOT, 'src', 'ps-sshd', 'build', 'Release', 'ps-sshd.exe'),
+  'C:\\Program Files\\ps-sshd\\ps-sshd.exe',
+].filter((p): p is string => p !== undefined && p.length > 0);
+const EXE = EXE_CANDIDATES.find((p) => existsSync(p));
+const SERVER_AVAILABLE = EXE !== undefined;
+const EXE_PATH: string = EXE ?? EXE_CANDIDATES[0];
+if (!SERVER_AVAILABLE) {
+  console.warn(
+    `keys-rotate-readytimeout: no ps-sshd binary found — tried, in order:\n  ${EXE_CANDIDATES.join('\n  ')}\nsuite skipped (set PS_SSHD_EXE, or build src/ps-sshd)`,
+  );
+}
 
 // F22 regression: createSshAdapters().exec must honor opts.readyTimeoutMs.
 // The old code hardcoded 15000 in oneShotExec (verify already honored the
 // option). The blackhole server below accepts TCP but never sends an SSH
 // banner, so the only thing that can end the attempt is readyTimeout — with
 // 800 ms configured, the result must arrive in ~1 s, not ~15 s.
-describe('oneShotExec readyTimeout (F22)', () => {
+describe.skipIf(!SERVER_AVAILABLE)('oneShotExec readyTimeout (F22)', () => {
   let blocker: Server;
   let port = 0;
   let dir = '';
@@ -25,7 +43,7 @@ describe('oneShotExec readyTimeout (F22)', () => {
     // Real key material via ps-sshd's own keygen (ssh2's generateKeySync is
     // not available in this build); the key is only used to get PAST key
     // parsing so the handshake blackhole is what decides the timing.
-    execFileSync(PS_SSHD_EXE, ['keygen', '--key-name', 'f22', '--ssh-dir', dir], {
+    execFileSync(EXE_PATH, ['keygen', '--key-name', 'f22', '--ssh-dir', dir], {
       stdio: 'ignore',
     });
     keyPath = join(dir, 'f22');
@@ -37,7 +55,10 @@ describe('oneShotExec readyTimeout (F22)', () => {
   });
 
   afterAll(() => {
-    blocker.close();
+    // Tolerate a beforeAll that never reached the server creation (e.g.
+    // keygen against a broken binary): closing an uncreated handle throws
+    // and masks the real failure.
+    if (blocker) blocker.close();
     rmSync(dir, { recursive: true, force: true });
   });
 
