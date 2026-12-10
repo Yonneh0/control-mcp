@@ -7,7 +7,11 @@ import type { ControlConfig } from '../config/schema.js';
 import {
   HostStore,
   HostResolveError,
+  HOST_DESCRIPTION_MAX,
+  HOST_USAGES,
   defaultHostsPath,
+  hostClassification,
+  hostUsageOf,
   sanitizeHostName,
   toResolvedHost,
   type HostEntry,
@@ -16,11 +20,13 @@ import {
 import { checkCommand } from '../safety.js';
 import { pickInterface } from '../capability.js';
 import { SshTransport, type ExecResult } from '../transports/ssh.js';
-import { localArpTable, localInfo, listenCdpWindows, ping, probeHost, probeTcp, sendWake, type CdpNeighbor } from '../transports/netprobe.js';
+import { localArpTable, localInfo, listenCdpWindows, ping, probeHost, probeTcp, sendWake, unreachableSshNote, wolSummary, type CdpNeighbor } from '../transports/netprobe.js';
 import { CLSID_MsRdpClientNotSafeForScripting, DLL_PATH_DEFAULT, IID_IMsRdpExInstance, createInstanceViaFactory, failed, guidBuffer, hr, loadMsRdpEx, loadOle32, wrapCom, type ComObject } from '../transports/msrdpex.js';
 import { findAllWindows, hotkey, keyPress, mouseClick, typeText, VK } from '../transports/wininput.js';
 import { captureWindowPng } from '../transports/winsnapshot.js';
 import { EventMonitor, describeEventSinkPolicy, type SystemEvent } from '../transports/monitor.js';
+import { WakeWatch, describeWakeWatchPolicy, wakeWatchText } from '../transports/wakewatch.js';
+import { PowerOps, describePowerCyclePolicy, type PowerMode } from '../transports/powerops.js';
 import { adminRoot, adbAvailable, adbBinInfo, adbExec, currentApp, deviceState, dumpUi, findUiNodes, getSetting, inputKey, inputSwipe, inputTap, inputText, knownKeyNames, launchApp, listApps, listDevices, listDir, mediaControl, nowPlaying, openUrl, putSetting, pullFile, pushFile, recordScreen, resolveKeyCode, runUiPreset, screencapPng, setTextField, UI_PRESETS } from '../transports/adb.js';
 import type { AppsScope, SettingsNs, UiNode, UiPreset, UiTarget } from '../transports/adb.js';
 import { decodeWinEventJson, defenderRealtimeSetCommand, defenderSignatureUpdateCommand, defenderStatusCommand, eventQueryCommand, extractJson, firewallAddRuleCommand, firewallRemoveRuleCommand, firewallSetProfileCommand, firewallStatusCommand, isSelfSeverService, serviceChangeCommand, serviceStatusCommand, updateStatusCommand, updateTriggerCommand } from '../transports/windows.js';
@@ -269,7 +275,14 @@ export function createPipeline(
     store.seedFromConfig(cfg.hosts);
     store.save();
   }
-  const state: { events: EventMonitor } = { events: new EventMonitor(ssh, { hosts: hostMapOf(store.all()) }) };
+  const state: { events: EventMonitor; wake: WakeWatch; ops: PowerOps } = {
+    events: new EventMonitor(ssh, { hosts: hostMapOf(store.all()) }),
+    // One wake-watch and one power-cycle tracker per server: both own timers that
+    // must be cleared on dispose, and both hold the "already in flight" guard that
+    // stops an operator re-firing a wake or a shutdown while one is being observed.
+    wake: new WakeWatch(),
+    ops: new PowerOps(),
+  };
 
   async function guarded(name: string, body: () => CallToolResult | Promise<CallToolResult>): Promise<CallToolResult> {
     try {
@@ -360,7 +373,7 @@ export function createPipeline(
     }
   }
 
-  async function power(host: ResolvedHost, kind: 'reboot' | 'shutdown', timeoutMs: number): Promise<{ command: string; result: ExecResult; note: string }> {
+  async function power(host: ResolvedHost, kind: 'reboot' | 'shutdown', timeoutMs: number, force = false): Promise<{ command: string; result: ExecResult; note: string }> {
     const os = requireOs(host, `host_${kind}`);
     const me = localInfo();
     const localAddrs = new Set<string>(me.addresses.map((a) => a.address.toLowerCase()));
@@ -383,13 +396,18 @@ export function createPipeline(
         { host: host.name, localHostname: me.hostname, localAddresses: me.addresses.map((a) => a.address) },
       );
     }
+    // force maps per OS, and only where the platform has the concept: Windows /f
+    // closes apps that would otherwise hold the transition open forever (measured:
+    // an unforced shutdown on a laptop sat pending indefinitely, refusing even
+    // abort and a later forced reboot); Linux --force skips the clean-down, which
+    // polkit may refuse to a non-admin SSH session.
     const command = os === 'windows'
-      ? (kind === 'reboot' ? 'shutdown /r /t 5' : 'shutdown /s /t 5')
-      : (kind === 'reboot' ? 'systemctl reboot' : 'systemctl poweroff');
+      ? (kind === 'reboot' ? `shutdown /r /t 5${force ? ' /f' : ''}` : `shutdown /s /t 5${force ? ' /f' : ''}`)
+      : (kind === 'reboot' ? `systemctl reboot${force ? ' --force' : ''}` : `systemctl poweroff${force ? ' --force' : ''}`);
     const result = await runChecked(host, `host_${kind}`, command, timeoutMs);
     const note = os === 'linux'
-      ? 'linux path used systemctl reboot/poweroff; the safety gate does not flag those, so no transport-sever override was needed.'
-      : 'windows shutdown schedule starts in 5s; the SSH channel may close when the box powers down.';
+      ? `linux path used ${command}; the safety gate does not flag those, so no transport-sever override was needed.${force ? ' --force skips the clean-down and polkit may demand an admin for it.' : ''}`
+      : `windows shutdown schedule starts in 5s${force ? ' and forces running apps closed' : ''}; the SSH channel may close when the box powers down.`;
     return { command, result, note };
   }
 
@@ -428,7 +446,7 @@ export function createPipeline(
     });
   }
 
-  return { define, noArgs, safetyGate, runChecked, power, requireHost, requireOs, rdp, store, get events() { return state.events; }, setEvents(m: EventMonitor) { state.events = m; }, rdpWindowHwnd, listenCdpGuarded };
+  return { define, noArgs, safetyGate, runChecked, power, requireHost, requireOs, rdp, store, get events() { return state.events; }, setEvents(m: EventMonitor) { state.events = m; }, get wakeWatch() { return state.wake; }, get powerOps() { return state.ops; }, rdpWindowHwnd, listenCdpGuarded };
 }
 
 // POSIX single-quote escaping: wrap in '...' and turn each embedded ' into '\''.
@@ -524,6 +542,9 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           hostname: e.hostname ?? null,
           lanIp: e.lanIp ?? null,
           mac: e.mac ?? null,
+          description: e.description ?? null,
+          usage: hostUsageOf(e).usage,
+          usageDeclared: hostUsageOf(e).explicit,
           sshUser: e.ssh?.user ?? null,
           sshPort: e.ssh?.port ?? 22,
           sshCredentialRef: e.ssh?.privateKeyPath ?? (e.ssh?.passwordEnv ? `env:${e.ssh.passwordEnv}` : null),
@@ -536,11 +557,18 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           lastReachable: e.lastReachable ?? null,
         };
       });
+      const undeclared = summary.filter((h) => !h.usageDeclared).map((h) => h.name);
       return toolText(
         summary
-          .map((h) => `${h.name} ${h.address} os=${h.os ?? '?'} ssh-user=${h.sshUser ?? '-'} source=${h.source} ${h.pinned ? 'pinned' : `decays in ${h.daysUntilDecay}d`} lastSeen=${h.lastSeen ? new Date(h.lastSeen).toISOString() : 'never'} reachable=${h.lastReachable ?? 'unknown'}`)
-          .join('\n'),
-        { hosts: summary },
+          .map(
+            (h) =>
+              `${h.name} ${h.address} os=${h.os ?? '?'} usage=${h.usage}${h.usageDeclared ? '' : '*'}${h.description ? ` "${h.description}"` : ''} ssh-user=${h.sshUser ?? '-'} source=${h.source} ${h.pinned ? 'pinned' : `decays in ${h.daysUntilDecay}d`} lastSeen=${h.lastSeen ? new Date(h.lastSeen).toISOString() : 'never'} reachable=${h.lastReachable ?? 'unknown'}`,
+          )
+          .join('\n') +
+          (undeclared.length > 0
+            ? `\n* usage UNSET for: ${undeclared.join(', ')} — assumed production (the restrictive reading). Classify with host_remember(name=..., usage=development|workstation) so an assistant knows what it may touch.`
+            : ''),
+        { hosts: summary, usageUndeclared: undeclared },
       );
     },
   );
@@ -572,6 +600,9 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
             hostname: e.hostname ?? null,
             lanIp: e.lanIp ?? null,
             mac: e.mac ?? null,
+            description: e.description ?? null,
+            usage: hostUsageOf(e).usage,
+            usageDeclared: hostUsageOf(e).explicit,
             sshPort: port,
             sshUser: e.ssh?.user ?? null,
             credsRecorded: Boolean(e.ssh?.privateKeyPath || e.ssh?.passwordEnv || e.ssh?.user),
@@ -586,18 +617,25 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         }),
       );
       store.save();
+      const unclassified = rows.filter((r) => !r.usageDeclared).map((r) => r.name);
       return toolText(
         rows
-          .map((r) => `${r.name} ${r.address} os=${r.os} ssh=${r.sshReachableNow ? 'OPEN' : 'closed/unreachable'} power=${r.power} lastSeen=${r.lastSeen ?? 'never'} (${r.daysSinceContact}d ago)`)
-          .join('\n'),
-        { generatedAt: new Date().toISOString(), pruneAfterDays: 30, entries: rows },
+          .map(
+            (r) =>
+              `${r.name} ${r.address} os=${r.os} usage=${r.usage}${r.usageDeclared ? '' : '*'}${r.description ? ` "${r.description}"` : ''} ssh=${r.sshReachableNow ? 'OPEN' : 'closed/unreachable'} power=${r.power} lastSeen=${r.lastSeen ?? 'never'} (${r.daysSinceContact}d ago)`,
+          )
+          .join('\n') +
+          (unclassified.length > 0
+            ? `\n* usage UNSET for: ${unclassified.join(', ')} — assumed production (the restrictive reading). Classify with host_remember(name=..., usage=development|workstation) so an assistant knows what it may touch.`
+            : ''),
+        { generatedAt: new Date().toISOString(), pruneAfterDays: 30, entries: rows, usageUndeclared: unclassified },
       );
     },
   );
 
   p.define(
     'host_remember',
-    'Register or update a sticky host entry without touching config.toml or restarting: address (required only when creating), optional name/aliases, os, ssh user/port/key-path/password-ENV-NAME (never the secret), observed hostname/LAN IP/MAC, and retention policy. NEW entries default to pinned=true (kept until host_forget); pass pinned=false to put them on the decay schedule (global 30 days unless retentionDays overrides). Updating an existing entry: omit address and pass name (or an alias/address) plus whichever fields change; omitted fields are kept. Later host-scoped calls resolve by name, address, or alias.',
+    'Register or update a sticky host entry without touching config.toml or restarting: address (required only when creating), optional name/aliases, os, ssh user/port/key-path/password-ENV-NAME (never the secret), observed hostname/LAN IP/MAC, the operator classification (description free text + usage=production|development|workstation — an UNCLASSIFIED host is listed and treated as production everywhere), and retention policy. NEW entries default to pinned=true (kept until host_forget); pass pinned=false to put them on the decay schedule (global 30 days unless retentionDays overrides). Updating an existing entry: omit address and pass name (or an alias/address) plus whichever fields change; omitted fields are kept. Later host-scoped calls resolve by name, address, or alias.',
     {
       address: z.string().min(1).optional().describe('IP or hostname; required to create a new entry'),
       name: z.string().optional().describe('Canonical name (default: sanitized address when creating)'),
@@ -610,6 +648,15 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       hostname: z.string().optional(),
       lanIp: z.string().optional(),
       mac: z.string().optional(),
+      description: z
+        .string()
+        .max(HOST_DESCRIPTION_MAX)
+        .optional()
+        .describe(`Free-text note shown on every status surface, e.g. "Development Linux Inference Server (CUDA)" (max ${HOST_DESCRIPTION_MAX} chars)`),
+      usage: z
+        .enum(HOST_USAGES)
+        .optional()
+        .describe('What this machine is for. An UNSET host is treated as production, so classify the boxes you want an assistant to test on freely'),
       alternateAddresses: z.array(z.string()).optional(),
       pinned: z.boolean().optional().describe('true = exempt from decay pruning (default for new entries); false = decays per retentionDays/global window'),
       retentionDays: z.number().int().min(1).max(3650).optional().describe('Per-entry decay window in days (default: store-wide window, 30)'),
@@ -625,6 +672,26 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         );
       }
       const name = args.name?.trim() || existing?.name || sanitizeHostName(args.address ?? '');
+      // The zod enum is the client-facing boundary; this is the one that matters
+      // for what gets STORED. A half-classified machine is worse than an
+      // unclassified one: the reader of a bogus value cannot tell it was a typo,
+      // and a reload silently demotes it to the default. Refuse with the list.
+      if (args.usage !== undefined && !HOST_USAGES.includes(args.usage)) {
+        throw new ControlError(
+          'BAD_ARGS',
+          `usage must be one of ${HOST_USAGES.join(', ')}; got ${JSON.stringify(args.usage)}`,
+          { name, usage: args.usage, allowed: [...HOST_USAGES] },
+          'host_remember does not guess a classification. An unclassified host is read as production, so name the one that applies; use host_list to see what is already recorded.',
+        );
+      }
+      if (args.description !== undefined && args.description.length > HOST_DESCRIPTION_MAX) {
+        throw new ControlError(
+          'BAD_ARGS',
+          `description must be at most ${HOST_DESCRIPTION_MAX} characters (got ${args.description.length})`,
+          { name, length: args.description.length },
+          'this note is echoed on every status surface, so it is capped on purpose: keep the one line that tells an assistant what the machine is, and leave the long version in your hardware docs',
+        );
+      }
       const entry = store.upsert({
         name,
         ...(args.address ? { address: args.address.trim() } : {}),
@@ -639,6 +706,8 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         hostname: args.hostname,
         lanIp: args.lanIp,
         mac: args.mac,
+        description: args.description,
+        usage: args.usage,
         alternateAddresses: args.alternateAddresses,
         pinned: args.pinned !== undefined ? args.pinned : existing ? existing.pinned : true,
         retentionDays: args.retentionDays,
@@ -649,8 +718,8 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         ? 'pinned (kept until host_forget)'
         : `decaying after ${entry.retentionDays ?? 'store-wide'} day(s) without contact`;
       return toolText(
-        `${existing ? 'updated' : 'remembered'} ${entry.name} -> ${entry.address} (user=${entry.ssh?.user ?? '-'}, port=${entry.ssh?.port ?? 22}, os=${entry.os ?? 'unknown'}); ${policy}; ${store.all().length} known host(s)`,
-        { entry },
+        `${existing ? 'updated' : 'remembered'} ${entry.name} -> ${entry.address} (user=${entry.ssh?.user ?? '-'}, port=${entry.ssh?.port ?? 22}, os=${entry.os ?? 'unknown'}); ${hostClassification(entry)}; ${policy}; ${store.all().length} known host(s)`,
+        { entry, classification: hostUsageOf(entry) },
       );
     },
   );
@@ -693,15 +762,16 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
               : st === 'filtered'
                 ? `ssh: NO RESPONSE — the host answers ping but :${h.ssh.port ?? 22} timed out/reset (service down or firewalled-to-drop). The box itself is reachable`
                 : st === 'down'
-                  ? `ssh: host not reachable — no interface answered ping (likely powered off or off-network); this is the case WoL is for`
+                  ? unreachableSshNote()
                   : `ssh: probe error: ${status.ssh.error ?? 'unknown'}`;
       return toolText(
         `host ${status.name} via ${status.address}${degradedNote}\n` +
+        `classification: ${hostClassification(h)}\n` +
         `host: ${status.hostUp ? 'UP' : 'DOWN'} (${upAddrs.length ? `pinged ${upAddrs.join(', ')}` : 'no interface answered'})\n` +
         `interfaces: ${iface || 'none probed'}\n` +
         sshLine + '\n' +
         `rdp: ${rd.available ? 'prerequisites present (NOT a verified session)' : 'refused'} -- ${rd.reason}`,
-        { status, rdpVerdict: rd, interfacePick: pick },
+        { status, rdpVerdict: rd, interfacePick: pick, classification: hostUsageOf(h), description: h.description ?? null },
       );
     },
   );
@@ -1421,19 +1491,155 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'wol_wake',
-    'Send the Wake-on-LAN magic packet for a MAC address over the LAN and report per-interface send results. Without an explicit broadcast target it fans out to every IPv4 interface\'s directed broadcast plus 255.255.255.255; malformed MACs fail with BAD_ARGS.',
+    'Send the Wake-on-LAN magic packet for a MAC address over the LAN and report per-target socket-send results — a successful send is NOT evidence the frame reached the NIC, and not evidence the machine woke. Pass address (the IP you expect it to answer on) and the server keeps a wake-watch on it: the call returns immediately with a watch id, wake_status reports watching / awake (+Ns) / timeout, and a second wol_wake for the same MAC while that watch runs sends NOTHING (it returns the running snapshot instead). Without an explicit broadcast target it fans out to every IPv4 interface\'s directed broadcast plus 255.255.255.255; malformed MACs fail with BAD_ARGS.',
     {
       mac: z.string().min(1),
       broadcast: z.string().optional(),
       port: z.number().int().min(1).max(65535).optional(),
+      address: z.string().optional(),
+      observeMs: z.number().int().min(15000).max(900000).default(180000),
+      probeIntervalMs: z.number().int().min(1000).max(60000).default(5000),
     },
-    async ({ mac, broadcast, port }) => {
-      const results = await sendWake(mac, { broadcast, port });
-      const okCount = results.filter((r) => r.sent).length;
+    async ({ mac, broadcast, port, address, observeMs, probeIntervalMs }) => {
+      if (address === undefined) {
+        const results = await sendWake(mac, { broadcast, port });
+        return toolText(
+          `${wolSummary(mac, results)}\nNo address given, so nothing is observing the result. Pass address=<the IP it should answer on> and the server watches it, reports through wake_status, and refuses duplicate packets for you.`,
+          { mac, results, observed: false },
+        );
+      }
+      const { snapshot, duplicate } = await p.wakeWatch.start({
+        mac,
+        address,
+        broadcast,
+        port,
+        timeoutMs: observeMs,
+        intervalMs: probeIntervalMs,
+      });
+      if (duplicate) {
+        return toolText(
+          `wake ${mac}: NOT RE-SENT — a wake-watch is already running. ${wakeWatchText(snapshot)}\n→ poll wake_status instead of sending more packets; a magic packet does not boot a machine faster.`,
+          { mac, duplicate: true, watch: snapshot, hint: 'poll wake_status; re-send only after a watch reports timeout, and then with address so it stays observed' },
+        );
+      }
       return toolText(
-        `wake ${mac}: sent via ${okCount}/${results.length} target(s): ${results.map((r) => `${r.broadcast}=${r.sent ? 'sent' : 'FAILED (' + (r.detail ?? '?') + ')'}`).join(', ')}`,
-        { mac, results },
+        `${wolSummary(mac, snapshot.sendResults)}\n${wakeWatchText(snapshot)}\n${describeWakeWatchPolicy()}`,
+        { mac, results: snapshot.sendResults, watch: snapshot, duplicate: false },
       );
+    },
+  );
+
+  p.define(
+    'power_cycle',
+    'Run a TRACKED power cycle on a host and return immediately: issue shutdown (or reboot), watch the address go silent, send one magic packet, watch it answer again, and keep a timestamped timeline. Destructive — requires confirm:"yes". Read the outcome with power_status; do not re-issue it to check progress, because a second call for the same host is refused while one is running. Remotely observable silence is NOT power state, so the timeline says silent / answered and never off / on: silence is equally consistent with powered off, asleep, wedged mid-shutdown, or off-network.',
+    {
+      host: z.string().optional(),
+      mode: z.enum(['shutdown', 'reboot']).default('shutdown'),
+      mac: z.string().optional(),
+      wake: z.boolean().default(true),
+      force: z.boolean().default(true),
+      confirm: z.enum(['yes']).optional().describe('Must be exactly "yes" or the tool refuses'),
+      offWindowMs: z.number().int().min(5000).max(3600000).default(120000),
+      onWindowMs: z.number().int().min(5000).max(3600000).default(300000),
+      probeIntervalMs: z.number().int().min(1000).max(60000).default(5000),
+    },
+    async ({ host, mode, mac, wake, force, confirm, offWindowMs, onWindowMs, probeIntervalMs }) => {
+      // Refuse before touching the store: an unconfirmed call must not even
+      // register the machine it was aimed at.
+      if (confirm !== 'yes') {
+        return toolError(
+          'BAD_ARGS',
+          'power_cycle refuses without confirm:"yes" — it powers a machine off and back on, so it must be requested intentionally.',
+          { host: host ?? null },
+          're-issue with confirm:"yes"; for a plain reboot with no wake, use host_reboot',
+        );
+      }
+      const h = p.requireHost(host);
+      p.requireOs(h, 'power_cycle');
+      if (mac !== undefined && mac !== '' && !wake) {
+        return toolText(
+          `power_cycle ${h.name}: mac given with wake=false — the MAC is ignored, the cycle will wait for the box to answer again on its own`,
+          { host: h.name, ignored: 'mac' },
+        );
+      }
+      const useMac = wake ? (mac ?? h.mac ?? undefined) : undefined;
+      if (wake && useMac === undefined) {
+        throw new ControlError(
+          'BAD_ARGS',
+          `power_cycle ${h.name}: wake=true but no MAC is known for this host — pass mac, or register it with host_remember(mac:...).`,
+          { host: h.name },
+          'get the MAC from the box itself (ip link / Get-NetAdapter) or from arp_table while it is up, then host_remember to store it',
+        );
+      }
+      const { snapshot, duplicate } = await p.powerOps.start({
+        id: h.name,
+        host: h.name,
+        address: h.address,
+        mac: useMac,
+        mode,
+        wake,
+        force,
+        offWindowMs,
+        onWindowMs,
+        intervalMs: probeIntervalMs,
+        issue: async (kind, forced) => {
+          const r = await p.power(h, kind, 30000, forced);
+          // A dead channel (code null) is what powering off looks like from here, so
+          // it is not a failure. A definite nonzero exit IS: the command was refused.
+          if (r.result.code !== null && r.result.code !== 0) {
+            throw new ControlError(
+              'REMOTE_ERROR',
+              `${r.command} on ${h.name} exited ${r.result.code}: ${(r.result.stderr || r.result.stdout || '').trim().slice(0, 200) || 'no output'}`,
+              { host: h.name, command: r.command, code: r.result.code },
+              'a nonzero shutdown exit usually means the transition was refused or already pending (Windows 1115 = a shutdown is already in progress and may be wedged); read the host event log rather than repeating the command',
+            );
+          }
+        },
+      });
+      if (duplicate) {
+        return toolText(
+          `power_cycle ${h.name}: NOT RE-ISSUED — a cycle is already running. ${snapshot.verdict}\n→ read power_status ${h.name}; issuing another shutdown into a running cycle changes nothing except the risk.`,
+          { host: h.name, duplicate: true, cycle: snapshot, hint: `power_status ${h.name}` },
+        );
+      }
+      const usage = hostUsageOf(h);
+      const caution =
+        usage.usage === 'production'
+          ? `\nCAUTION: ${h.name} is classified production${usage.explicit ? '' : ' by default (never classified)'} — anything served on it stopped for the duration of this cycle.`
+          : '';
+      return toolText(
+        `power_cycle ${h.name} started (${mode}${force ? ', forced' : ''}${useMac ? `, wake via ${useMac}` : ', no wake'}): observing ${h.address} every ${probeIntervalMs}ms.\nclassification: ${hostClassification(h)}${caution}\n${describePowerCyclePolicy()}\nRead it with power_status ${h.name}.`,
+        { host: h.name, cycle: snapshot, duplicate: false, classification: usage, description: h.description ?? null },
+      );
+    },
+  );
+
+  p.define(
+    'power_status',
+    'Read tracked power cycles and wake-watches: phase, the measured timeline (when the address went silent, when the magic packet went out, when it answered again), probe counts, and the verdict. Poll-based, never push — this is how you check a cycle instead of re-issuing it. Silence is reported as silence, never as "off". Empty output honestly means nothing is being tracked by this server process.',
+    { id: z.string().optional() },
+    async ({ id }) => {
+      if (id !== undefined) {
+        const cycle = p.powerOps.snapshot(id);
+        if (cycle !== null) return toolText(`${cycle.id}: ${cycle.verdict}`, { cycle });
+        const wake = p.wakeWatch.snapshot(id);
+        if (wake !== null) return toolText(wakeWatchText(wake), { watch: wake });
+        throw new ControlError(
+          'BAD_ARGS',
+          `no tracked cycle or wake-watch named "${id}"`,
+          { id },
+          'call power_status with no id to list everything this server is tracking (a restart clears them)',
+        );
+      }
+      const cycles = p.powerOps.list();
+      const wakes = p.wakeWatch.list();
+      if (cycles.length === 0 && wakes.length === 0) {
+        return toolText('nothing tracked: no power cycles and no wake-watches in this server process (they do not survive a restart)', { cycles: [], watches: [] });
+      }
+      const lines: string[] = [];
+      if (cycles.length > 0) lines.push(...cycles.map((c) => `${c.id}: ${c.verdict}`));
+      if (wakes.length > 0) lines.push(...wakes.map(wakeWatchText));
+      return toolText(lines.join('\n'), { cycles, watches: wakes });
     },
   );
 
@@ -2086,8 +2292,8 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const h = p.requireHost(host);
       const pw = await p.power(h, 'reboot', timeoutMs);
       return toolText(
-        `host_reboot ${h.name}: "${pw.command}" issued; ${exitLabel(pw.result)} -- the box will come back up; re-probe with host_status. ${pw.note}`,
-        { host: h.name, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note },
+        `host_reboot ${h.name}: "${pw.command}" issued; ${exitLabel(pw.result)} -- the box will come back up; re-probe with host_status. ${pw.note} Classification: ${hostClassification(h)}.`,
+        { host: h.name, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note, classification: hostUsageOf(h) },
       );
     },
   );
@@ -2101,8 +2307,8 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const h = p.requireHost(host);
       const pw = await p.power(h, 'shutdown', timeoutMs);
       return toolText(
-        `host_shutdown ${h.name}: "${pw.command}" issued; ${exitLabel(pw.result)} -- the box powers off; reach it again only by rebooting it on site. ${pw.note}`,
-        { host: h.name, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note },
+        `host_shutdown ${h.name}: "${pw.command}" issued; ${exitLabel(pw.result)} -- the box powers off; reach it again only by rebooting it on site, unless it answers a wake packet (see wol_wake/power_cycle, and note the NIC must be armed). ${pw.note} Classification: ${hostClassification(h)}.`,
+        { host: h.name, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note, classification: hostUsageOf(h) },
       );
     },
   );
@@ -2171,9 +2377,12 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     },
   );
 
-  // Disposal handle for index.ts: stops every EventMonitor poll before the SSH
-  // transport closes, so teardown cannot resurrect connections.
+  // Disposal handle for index.ts: stops every EventMonitor poll, wake-watch and
+  // power-cycle timer before the SSH transport closes, so teardown cannot
+  // resurrect connections or leave a probe running against a dead transport.
   return () => {
     p.events.dispose();
+    p.wakeWatch.dispose();
+    p.powerOps.dispose();
   };
 }

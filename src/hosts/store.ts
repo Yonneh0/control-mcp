@@ -33,6 +33,35 @@ export interface HostEntrySsh {
   passwordEnv?: string;
 }
 
+/** What a machine is FOR, as the operator classified it. Carried on every status
+ *  surface so an assistant reads it before it runs something destructive: it is
+ *  the difference between "there is a dev box I can test on" and "I just stopped
+ *  a production inference service". */
+export const HOST_USAGES = ['production', 'development', 'workstation'] as const;
+export type HostUsage = (typeof HOST_USAGES)[number];
+
+/** The classification an UNCLASSIFIED host is treated as. Deliberately the most
+ *  restrictive of the three: silence about a machine is not permission to reboot
+ *  it. Readers say the default out loud (hostClassification) so an unset entry is
+ *  never mistaken for a declared one. */
+export const DEFAULT_HOST_USAGE: HostUsage = 'production';
+
+/** Free-text operator note, capped so one hand-edited field cannot dominate a
+ *  status line. */
+export const HOST_DESCRIPTION_MAX = 240;
+
+export function hostUsageOf(e: { usage?: HostUsage }): { usage: HostUsage; explicit: boolean } {
+  return e.usage !== undefined ? { usage: e.usage, explicit: true } : { usage: DEFAULT_HOST_USAGE, explicit: false };
+}
+
+/** One classification line for tool text: description first, then the usage with
+ *  its defaulted-ness visible. */
+export function hostClassification(e: { usage?: HostUsage; description?: string }): string {
+  const { usage, explicit } = hostUsageOf(e);
+  const desc = e.description !== undefined && e.description !== '' ? e.description : 'no description recorded';
+  return `${desc} — usage=${usage}${explicit ? '' : ` (UNSET: assumed ${DEFAULT_HOST_USAGE}; classify with host_remember)`}`;
+}
+
 export interface HostEntry {
   /** Canonical key; also the env-derivation base for secrets, like config names. */
   name: string;
@@ -47,6 +76,10 @@ export interface HostEntry {
   hostname?: string;
   lanIp?: string;
   mac?: string;
+  /** Operator's own words about the machine. Mutable via host_remember. */
+  description?: string;
+  /** Operator's classification. Absent means DEFAULT_HOST_USAGE, never a guess. */
+  usage?: HostUsage;
   firstSeen: number;
   /** Last time the machine answered anything (ssh, probe, or tool success). */
   lastSeen?: number;
@@ -148,6 +181,17 @@ export class HostStore {
       hostname: str(o.hostname),
       lanIp: str(o.lanIp),
       mac: str(o.mac),
+      description: (() => {
+        // Bounded on read as well as at the tool boundary: these strings are
+        // echoed into every status surface an agent reads, so a hand-edited
+        // megabyte must not become a context flood. Truncation is marked, not hidden.
+        const d = str(o.description);
+        if (d === undefined) return undefined;
+        return d.length > HOST_DESCRIPTION_MAX ? `${d.slice(0, HOST_DESCRIPTION_MAX - 1)}…` : d;
+      })(),
+      // An invalid hand-edited usage degrades to UNSET — the most restrictive
+      // reading — rather than being trusted or silently rewritten to something else.
+      usage: HOST_USAGES.includes(o.usage as HostUsage) ? (o.usage as HostUsage) : undefined,
       firstSeen: num(o.firstSeen) ?? this.now(),
       lastSeen: num(o.lastSeen),
       lastProbe: num(o.lastProbe),
@@ -218,6 +262,8 @@ export class HostStore {
       hostname: patch.hostname !== undefined ? patch.hostname : base.hostname,
       lanIp: patch.lanIp !== undefined ? patch.lanIp : base.lanIp,
       mac: patch.mac !== undefined ? patch.mac : base.mac,
+      description: patch.description !== undefined ? patch.description : base.description,
+      usage: patch.usage !== undefined ? patch.usage : base.usage,
       pinned: patch.pinned !== undefined ? patch.pinned : base.pinned,
       retentionDays: patch.retentionDays !== undefined ? patch.retentionDays : base.retentionDays,
     };
@@ -358,7 +404,12 @@ export class HostResolveError extends Error {
 const HOSTLIKE = /^[A-Za-z0-9._:-]+$/;
 
 /** What the transport layer accepts: a HostConfig whose os may still be unknown. */
-export type ResolvedHost = Omit<HostConfig, 'os'> & { os: 'windows' | 'linux' | 'unknown' };
+export type ResolvedHost = Omit<HostConfig, 'os'> & {
+  os: 'windows' | 'linux' | 'unknown';
+  mac?: string;
+  description?: string;
+  usage?: HostUsage;
+};
 
 export function toResolvedHost(e: HostEntry): ResolvedHost {
   return {
@@ -386,5 +437,12 @@ export function toResolvedHost(e: HostEntry): ResolvedHost {
         }
       : {}),
     capabilities: { rdp: Boolean(e.rdp) },
+    // The stored MAC rides through so a wake needs no human to retype it: the
+    // store has always kept it, the resolver has always discarded it.
+    ...(e.mac ? { mac: e.mac } : {}),
+    // Classification rides through for the same reason: a tool that is about to
+    // cut power must be able to see what the operator called this machine.
+    ...(e.description ? { description: e.description } : {}),
+    ...(e.usage ? { usage: e.usage } : {}),
   };
 }

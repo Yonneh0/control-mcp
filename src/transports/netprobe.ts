@@ -250,7 +250,7 @@ export interface WakeResult {
   detail?: string;
 }
 
-function normalizeMac(mac: string): string | null {
+export function normalizeMac(mac: string): string | null {
   const hex = mac.replace(/[:\-\s.]/g, '').toUpperCase();
   if (!/^[0-9A-F]{12}$/.test(hex)) return null;
   return hex;
@@ -298,6 +298,25 @@ export async function sendWake(mac: string, opts: { broadcast?: string; port?: n
     }
   }
   return results;
+}
+
+// Ping silence is not a measurement of power state. Measured 2026-12-10: a box
+// with 1,006,330 s of uptime answered no ping, no SSH and no RDP — it was running
+// the whole time, with a wedged shutdown state machine. Wording here used to say
+// "likely powered off ... this is the case WoL is for", which turned an inference
+// into an instruction and sent the operator chasing a wake that had nothing to act
+// on. State only what was measured, and name the alternatives as unmeasured.
+export function unreachableSshNote(): string {
+  return 'ssh: NO RESPONSE — no interface answered ping. Ping silence does not measure power state: powered off, asleep or hibernating, wedged, or off-network are all consistent with it. Confirm the power state before sending a magic packet — a box that is running but unresponsive will not answer WoL either.';
+}
+
+// A UDP send to a broadcast address is not evidence that a frame reached the
+// target NIC, and is no evidence at all that the machine woke. Verify delivery
+// with a listener on the target and a wake by the target answering afterwards.
+export function wolSummary(mac: string, results: WakeResult[]): string {
+  const okCount = results.filter((r) => r.sent).length;
+  const detail = results.map((r) => `${r.broadcast}=${r.sent ? 'transmitted' : `FAILED (${r.detail ?? '?'})`}`).join(', ');
+  return `wake ${mac}: ${okCount}/${results.length} target(s) transmitted, port ${results[0]?.port ?? '?'}. This is a local socket send: it is not evidence the frame reached ${mac}, and not evidence of a wake. ${detail}`;
 }
 
 function localBroadcastTargets(): string[] {

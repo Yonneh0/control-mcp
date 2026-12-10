@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import {
   HostStore,
   HostResolveError,
+  HOST_DESCRIPTION_MAX,
+  hostClassification,
+  hostUsageOf,
   parseHostRef,
   sanitizeHostName,
   toResolvedHost,
@@ -203,5 +206,63 @@ describe('HostStore', () => {
     expect(host.os).toBe('unknown');
     expect(host.ssh).toMatchObject({ port: 22, user: '' });
     expect(host.capabilities.rdp).toBe(false);
+  });
+
+  describe('operator classification (description + usage)', () => {
+    it('treats an unclassified host as production and says the default out loud', () => {
+      const store = new HostStore(path, { now });
+      store.upsert({ name: 'bare', address: '192.0.2.20' });
+      const e = store.get('bare') as HostEntry;
+      expect(e.usage).toBeUndefined();
+      expect(hostUsageOf(e)).toEqual({ usage: 'production', explicit: false });
+      expect(hostClassification(e)).toMatch(/usage=production \(UNSET/);
+      expect(hostClassification(e)).toMatch(/no description recorded/);
+    });
+
+    it('records description and usage, and they survive save/load', () => {
+      const store = new HostStore(path, { now });
+      store.upsert({ name: 'dev1', address: '192.0.2.21', description: 'Development Linux Server (Vulkan)', usage: 'development' });
+      store.save();
+      const reloaded = new HostStore(path, { now });
+      expect(reloaded.get('dev1')).toMatchObject({ description: 'Development Linux Server (Vulkan)', usage: 'development' });
+      expect(hostUsageOf(reloaded.get('dev1') as HostEntry)).toEqual({ usage: 'development', explicit: true });
+      expect(hostClassification(reloaded.get('dev1') as HostEntry)).toContain('usage=development');
+    });
+
+    it('keeps the classification when an update does not mention it', () => {
+      const store = new HostStore(path, { now });
+      store.upsert({ name: 'ws1', address: '192.0.2.22', description: 'User Windows Workstation', usage: 'workstation' });
+      store.upsert({ name: 'ws1', mac: 'AA-BB-CC-DD-EE-FF' });
+      expect(store.get('ws1')).toMatchObject({
+        description: 'User Windows Workstation',
+        usage: 'workstation',
+        mac: 'AA-BB-CC-DD-EE-FF',
+      });
+    });
+
+    it('degrades a hand-edited bogus usage to unset — the restrictive reading', () => {
+      writeFileSync(
+        path,
+        JSON.stringify({
+          version: 1,
+          hosts: [{ name: 'odd', address: '192.0.2.23', firstSeen: clock, usage: 'prod', description: 'x'.repeat(5000) }],
+        }) + '\n',
+        'utf8',
+      );
+      const e = new HostStore(path, { now }).get('odd') as HostEntry;
+      expect(e.usage).toBeUndefined();
+      expect(hostUsageOf(e).usage).toBe('production');
+      // A huge hand-edited note cannot become a context flood on every status call.
+      expect((e.description ?? '').length).toBeLessThanOrEqual(HOST_DESCRIPTION_MAX);
+      expect(e.description).toMatch(/…$/);
+    });
+
+    it('rides through toResolvedHost so a power tool can see what it is about to cut', () => {
+      const store = new HostStore(path, { now });
+      store.upsert({ name: 'inf1', address: '192.0.2.24', description: 'Production Linux Inference Server', usage: 'production' });
+      const host = toResolvedHost(store.get('inf1') as HostEntry);
+      expect(host.description).toBe('Production Linux Inference Server');
+      expect(host.usage).toBe('production');
+    });
   });
 });
