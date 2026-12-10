@@ -174,6 +174,58 @@ describe('purgeDue', () => {
     expect(regAfter.lineage.find((e) => e.file === 'k002.ed25519')!.status).toBe('active');
   });
 
+  // KEYS-1: the active-key guard must fire on registries as rotate writes
+  // them. rotate.ts stores `active` as the bare keyId ("k002") while lineage
+  // files carry the extension ("k002.ed25519"), so the guard has to resolve
+  // the active entry (state.ts activeEntry) instead of comparing strings —
+  // an exact compare never matches a rotate-written registry, and the corrupt
+  // row below would otherwise lose the live credential line.
+  it('refuses to purge the active key in the rotate-written form (bare keyId in active)', async () => {
+    const reg: KeyRegistry = {
+      version: 1,
+      host: 'host1',
+      active: 'k002', // the form rotate.ts:498 writes
+      lineage: [
+        entry('k002.ed25519', B2, 'retired', { retiredAt: NOW - 10 * DAY_MS, purgeAt: NOW - 1 * DAY_MS }),
+      ],
+    };
+    const s = baseSetup(reg);
+    const outcome = await purgeDue(s.ctx, { exec: s.remote });
+    expect(outcome.status).toBe('partial');
+    if (outcome.status !== 'partial') return;
+    expect(outcome.entries).toEqual([
+      { file: 'k002.ed25519', result: 'failed', phase: 'remote', detail: 'refusing to purge the active key' },
+    ]);
+    expect(s.remote.calls).toHaveLength(0); // no removeExact ever fired
+    expect(s.remote.files.get(REMOTE_PATH)).toContain(B2); // live line survives
+    expect(existsSync(join(s.keysDir, 'k002.ed25519'))).toBe(true);
+    expect(existsSync(join(s.keysDir, 'k002.ed25519.pub'))).toBe(true);
+    const regAfter = JSON.parse(readFileSync(join(s.keysDir, 'registry.json'), 'utf8')) as KeyRegistry;
+    expect(regAfter.lineage.find((e) => e.file === 'k002.ed25519')!.status).toBe('retired'); // row untouched
+  });
+
+  it('refuses to purge the active key in the hand-written full-filename form (regression pin)', async () => {
+    // active stays the full filename 'k002.ed25519' — the form hand-written
+    // registries use. The canonical matcher (activeEntry) covers both forms;
+    // this pin stops the KEYS-1 fix from trading one shape for the other.
+    const reg: KeyRegistry = {
+      version: 1,
+      host: 'host1',
+      active: 'k002.ed25519',
+      lineage: [
+        entry('k002.ed25519', B2, 'retired', { retiredAt: NOW - 10 * DAY_MS, purgeAt: NOW - 1 * DAY_MS }),
+      ],
+    };
+    const s = baseSetup(reg);
+    const outcome = await purgeDue(s.ctx, { exec: s.remote });
+    expect(outcome.status).toBe('partial');
+    if (outcome.status !== 'partial') return;
+    expect(outcome.entries[0]).toMatchObject({ file: 'k002.ed25519', result: 'failed', phase: 'remote' });
+    expect(s.remote.calls).toHaveLength(0);
+    expect(s.remote.files.get(REMOTE_PATH)).toContain(B2);
+    expect(existsSync(join(s.keysDir, 'k002.ed25519'))).toBe(true);
+  });
+
   it('remote removal failure keeps files and leaves the registry row untouched', async () => {
     const s = baseSetup(standardRegistry());
     s.remote.removeMode = 'error-status';

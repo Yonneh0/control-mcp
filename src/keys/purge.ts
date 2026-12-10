@@ -43,7 +43,7 @@ import { mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { RemoteAuthorizedKeys, type RemoteExec } from './remote.js';
 import { acquireLock, releaseLock } from './rotate.js';
-import { hostKeysDir, loadRegistry, saveRegistry, type KeyRegistry } from './state.js';
+import { activeEntry, hostKeysDir, loadRegistry, saveRegistry, type KeyRegistry } from './state.js';
 
 export interface PurgeHostContext {
   /** Registry host id (== keys directory name). */
@@ -170,6 +170,13 @@ async function purge(
     const due = collectDue(reg2);
     if (due.length === 0) return { status: 'nothing-due' };
 
+    // Canonical active-entry resolution (state.ts activeEntry, the matcher
+    // registry.ts documents as canonical): rotate writes `active` as the bare
+    // keyId ("k002") while lineage files carry the extension ("k002.ed25519"),
+    // so an exact `reg2.active === entry.file` compare never fires on a
+    // registry rotate itself wrote (KEYS-1) — resolve instead of compare.
+    const act = activeEntry(reg2);
+
     const remote = new RemoteAuthorizedKeys(adapters.exec, ctx.remoteAuthKeysPath);
     const ts = now();
     const results: PurgeEntryResult[] = [];
@@ -178,7 +185,7 @@ async function purge(
     for (const entry of due) {
       // Defense in depth: the filter selects 'retired' only; refuse even a
       // corrupt row that claims to be the active key.
-      if (reg2.active === entry.file) {
+      if (act && act.file === entry.file) {
         results.push({ file: entry.file, result: 'failed', phase: 'remote', detail: 'refusing to purge the active key' });
         log(`refused to purge ${entry.file}: it is the active key`);
         continue;
