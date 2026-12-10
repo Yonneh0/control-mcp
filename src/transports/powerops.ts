@@ -253,6 +253,17 @@ export class PowerOps {
     if (typeof state.timer.unref === 'function') state.timer.unref();
   }
 
+  /**
+   * True while the cycle is still tracked AND its phase has not been changed
+   * under us: stop() flips the phase to 'stopped' but keeps the entry, dispose()
+   * removes the entry entirely. run() awaits between every phase transition, and
+   * a stop()/dispose() landing on one of those awaits must not be overwritten by
+   * the resuming step - same post-await re-check pattern as wakewatch.ts.
+   */
+  private stillActive(state: CycleState, phase: PowerPhase): boolean {
+    return this.cycles.get(state.id) === state && state.phase === phase;
+  }
+
   private async step(state: CycleState): Promise<void> {
     if (state.phase === 'done' || state.phase === 'failed' || state.phase === 'stopped' || state.busy) return;
     state.busy = true;
@@ -277,6 +288,7 @@ export class PowerOps {
       // Already silent? Then a shutdown is pointless — go straight to the wake and
       // report that the pre-state was not measured.
       const alive = await this.probe(state.address, PROBE_TIMEOUT_MS);
+      if (!this.stillActive(state, 'issuing')) return;
       if (!alive) {
         this.event(state, `address ${state.address} did not answer before any command; skipping the shutdown (pre-state not measured)`);
         state.phase = state.wake && state.mac !== null ? 'waking' : 'waiting_up';
@@ -286,6 +298,7 @@ export class PowerOps {
       }
       this.event(state, `address ${state.address} answered before the command`);
       await state.issue(state.mode, state.force);
+      if (!this.stillActive(state, 'issuing')) return;
       this.event(state, state.mode === 'reboot'
         ? `reboot command accepted${state.force ? ' (forced)' : ''}`
         : `shutdown command accepted${state.force ? ' (forced: open apps were closed rather than allowed to hold the transition)' : ''}`);
@@ -322,6 +335,7 @@ export class PowerOps {
       }
       state.probes += 1;
       const answered = await this.probe(state.address, PROBE_TIMEOUT_MS);
+      if (!this.stillActive(state, 'waiting_down')) return;
       if (answered) {
         state.streak = 0;
         state.answeredDuringWindow = true;
@@ -347,10 +361,14 @@ export class PowerOps {
 
     if (state.phase === 'waking') {
       const results = await this.send(state.mac as string, { broadcast: state.broadcast, port: state.port });
+      // The packet went out or it did not: record that measured fact even if
+      // tracking was stopped while the send was in flight. Only the phase
+      // transition and the re-arm are conditional on still being tracked.
       state.sendResults = results;
       state.wakeSentAtMs = this.now();
       const ok = results.filter((r) => r.sent).length;
       this.event(state, `magic packet transmitted on ${ok}/${results.length} target(s) (a local socket send, not evidence of delivery)`);
+      if (!this.stillActive(state, 'waking')) return;
       if (ok === 0) {
         state.phase = 'failed';
         state.verdict = `FAILED: no magic packet left this machine (0/${results.length} targets: ${results.map((r) => r.detail ?? '?').join(', ')}); nothing was observed afterwards.`;
@@ -375,6 +393,7 @@ export class PowerOps {
       }
       state.probes += 1;
       const answered = await this.probe(state.address, PROBE_TIMEOUT_MS);
+      if (!this.stillActive(state, 'waiting_up')) return;
       if (!answered) {
         this.arm(state, state.intervalMs);
         return;

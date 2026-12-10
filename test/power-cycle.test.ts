@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { PowerOps, type PowerCycleRequest, type PowerCycleSnapshot, type PowerMode } from '../src/transports/powerops.js';
 import type { WakeResult } from '../src/transports/netprobe.js';
 
@@ -254,5 +254,94 @@ describe('POWEROPS-2: fast-reboot honesty in the off-window verdict', () => {
     const s = await settled(() => ops.snapshot('slow'));
     expect(s.verdict).not.toMatch(/STILL ANSWERING/i);
     expect(s.verdict).toMatch(/never answered/i);
+  });
+});
+
+describe('POWEROPS post-await guards (POWEROPS-1 / POWEROPS-3)', () => {
+  it('stop() during issue(): the cycle stays stopped and does not resurrect', async () => {
+    // run() awaits state.issue(); a stop() landing on that await used to be
+    // overwritten when the issue resolved: phase flipped back to waiting_down
+    // and the aborted cycle kept probing, able to report DONE against stop()'s
+    // own verdict.
+    let releaseIssue: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseIssue = resolve;
+    });
+    let probeCalls = 0;
+    const ops = new PowerOps({
+      probe: async () => {
+        probeCalls += 1;
+        return true;
+      },
+    });
+    await ops.start({
+      id: 'gate',
+      host: 'gate',
+      address: ADDR,
+      mode: 'shutdown',
+      wake: false,
+      force: true,
+      intervalMs: 250,
+      offWindowMs: 1000,
+      onWindowMs: 1000,
+      issue: async () => {
+        await gate;
+      },
+    });
+    await sleep(150);
+    // The cycle is blocked inside issue(); probe #1 (the pre-state) already ran.
+    expect(probeCalls).toBe(1);
+    expect(ops.stop('gate')).toBe(true);
+    releaseIssue();
+    await sleep(500); // > two intervals: a resurrected cycle would probe again here
+    expect(ops.snapshot('gate')?.phase).toBe('stopped');
+    expect(probeCalls).toBe(1);
+  });
+
+  it('dispose() during an in-flight probe: no further probe and no re-armed timer', async () => {
+    // dispose() clears the map and the timers, but a step already suspended on
+    // this.probe(...) used to resume into the answered branch and re-arm - the
+    // cycle kept probing invisibly, contradicting "dispose() clears every
+    // pending timer". The post-await identity check must stop it.
+    const origSetTimeout = globalThis.setTimeout;
+    let releaseSecondProbe: (value: boolean) => void = () => {};
+    let probeCalls = 0;
+    const ops = new PowerOps({
+      probe: async () => {
+        probeCalls += 1;
+        if (probeCalls === 1) return true; // answering pre-state -> command issued
+        return new Promise<boolean>((resolve) => {
+          releaseSecondProbe = resolve;
+        });
+      },
+    });
+    await ops.start({
+      id: 'disposed',
+      host: 'disposed',
+      address: ADDR,
+      mode: 'shutdown',
+      wake: false,
+      force: true,
+      intervalMs: 250,
+      offWindowMs: 60000,
+      onWindowMs: 60000,
+      issue: async () => {},
+    });
+    await sleep(400);
+    expect(probeCalls).toBe(2); // sitting inside the second probe when disposed
+    const spy = vi.spyOn(globalThis, 'setTimeout');
+    ops.dispose();
+    releaseSecondProbe(true);
+    // Wait past several intervals WITHOUT going through the spy: only the code
+    // under test should arm a timer here.
+    await new Promise<void>((resolve) => {
+      origSetTimeout(resolve, 800);
+    });
+    expect(probeCalls).toBe(2); // nothing probed after dispose
+    const reArmed = spy.mock.calls.filter(
+      (call) => typeof call[1] === 'number' && (call[1] as number) <= 300,
+    ).length;
+    expect(reArmed).toBe(0); // no short-interval timer was armed post-dispose
+    spy.mockRestore();
   });
 });
