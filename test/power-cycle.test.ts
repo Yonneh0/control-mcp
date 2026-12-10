@@ -98,6 +98,38 @@ describe('PowerOps happy paths', () => {
     expect(c.issued).toEqual([{ kind: 'reboot', force: true }]);
     expect(s.verdict).toMatch(/no wake packet involved/);
   });
+
+  it('reboot mode never sends a wake packet even with wake:true and a known MAC', async () => {
+    // Lead's field measurement (MSI, live): a real reboot completed on its own
+    // schedule while the tracker sent a magic packet and then credited the
+    // reply to it. A rebooting host is EXPECTED to answer without any wake;
+    // sending a packet and calling the reply evidence invents causality the
+    // state machine cannot see. The operator workaround (wake:false) must not
+    // be required - the default has to get this right.
+    const { ops, c, req } = make((n) => n === 1 || n >= 4);
+    await ops.start(req({ mode: 'reboot', wake: true }));
+    const s = await settled(() => ops.snapshot('bench'));
+    expect(c.sends).toBe(0);
+    expect(s.wakeSentAtMs).toBeNull();
+    expect(s.phase).toBe('done');
+    expect(s.wake).toBe(false); // snapshot reports the effective, normalized value
+    expect(s.verdict).toMatch(/no wake packet involved/);
+    expect(s.verdict).not.toMatch(/magic packet at/);
+    expect(s.events.some((e) => /wake suppressed/.test(e.note))).toBe(true);
+  });
+
+  it('a shutdown wake verdict reports timing without inferring causality', async () => {
+    // The packet precedes the answer; that is the whole measurement. A scheduled
+    // power-on or a manual press looks identical from polling, so the verdict
+    // must not claim the packet caused the reply.
+    const { ops, req } = make((n) => n === 1 || n >= 4);
+    await ops.start(req({ mode: 'shutdown', wake: true }));
+    const s = await settled(() => ops.snapshot('bench'));
+    expect(s.phase).toBe('done');
+    expect(s.verdict).toMatch(/magic packet at/);
+    expect(s.verdict).not.toMatch(/evidence the wake worked/);
+    expect(s.verdict).toMatch(/temporal|not observable|causality/);
+  });
 });
 
 describe('PowerOps measures silence, never power', () => {

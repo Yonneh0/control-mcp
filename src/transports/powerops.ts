@@ -116,7 +116,8 @@ export function describePowerCyclePolicy(): string {
     'A power cycle is a tracked sequence, run by the server and read back with power_status — poll-based, ' +
     'never push: issue shutdown (or reboot), then probe the address every intervalMs (5000 ms default) until ' +
     'it has missed silentStreakNeeded probes in a row (2 by default, because one dropped ping is a dropped ' +
-    'ping), then send one magic packet unless wake=false or no MAC is known, then probe until the address ' +
+    'ping), then send one magic packet unless wake=false, no MAC is known, or the mode is reboot ' +
+    '(a rebooting host is expected to answer on its own; no packet is sent for it), then probe until the address ' +
     'answers or the window closes. Verdicts are measured transitions only: this tool CANNOT observe power ' +
     'state, so it reports SILENCE (no answer for N consecutive probes) and ANSWERED, never "off" or "on" — ' +
     'silence is equally consistent with powered off, asleep, wedged mid-shutdown, or off-network, and those ' +
@@ -232,6 +233,16 @@ export class PowerOps {
       issue: req.issue,
       phaseStartedAtMs: this.now(),
     };
+    // A rebooted host is EXPECTED to answer on its own schedule. Sending a
+    // magic packet and then crediting the reply to it would invent causality
+    // the state machine cannot see (measured live: MSI rebooted by itself at
+    // +27s while the tracker sent a packet at +32s and called the +43s answer
+    // "evidence the wake worked"). Normalize once, disclose via the event,
+    // and let the snapshot report the effective value.
+    if (state.mode === 'reboot' && state.wake) {
+      state.wake = false;
+      this.event(state, 'wake suppressed for mode "reboot": a rebooting host is expected to answer on its own schedule; a packet sent now would be credited with a return it may not have caused');
+    }
     this.cycles.set(req.id, state);
     this.event(state, 'Where this cycle started is not measured: the address may or may not have been answering before the command.');
     // Kick the machine off; every later step runs from arm()/tick().
@@ -293,6 +304,11 @@ export class PowerOps {
         this.event(state, `address ${state.address} did not answer before any command; skipping the shutdown (pre-state not measured)`);
         state.phase = state.wake && state.mac !== null ? 'waking' : 'waiting_up';
         state.phaseStartedAtMs = this.now();
+        if (state.phase === 'waiting_up') {
+          this.event(state, state.mode === 'reboot'
+            ? 'mode reboot: no wake packet will be sent; waiting for the address to answer again on its own'
+            : 'no wake packet requested (wake=false or no MAC known); waiting for the address to answer again on its own');
+        }
         this.arm(state, 0);
         return;
       }
@@ -352,8 +368,9 @@ export class PowerOps {
       state.phase = state.wake && state.mac !== null ? 'waking' : 'waiting_up';
       state.phaseStartedAtMs = this.now();
       if (state.phase === 'waiting_up') {
-        // Reboot path: the box should come back by itself.
-        this.event(state, 'no MAC wake requested; waiting for the address to answer again on its own');
+        this.event(state, state.mode === 'reboot'
+          ? 'mode reboot: no wake packet will be sent; waiting for the address to answer again on its own'
+          : 'no wake packet requested (wake=false or no MAC known); waiting for the address to answer again on its own');
       }
       this.arm(state, state.intervalMs);
       return;
@@ -406,8 +423,8 @@ export class PowerOps {
         `DONE: ${state.mode} → silent${downLeg === null ? '' : ` at +${fmtMs(downLeg)}`}` +
         (state.wakeSentAtMs === null
           ? ` → answered again at +${fmtMs(upLeg)} (no wake packet involved).`
-          : ` → magic packet at +${fmtMs(state.wakeSentAtMs - state.startedAtMs)} → answered at +${fmtMs(upLeg)}. ` +
-            `The reply after the packet is the evidence the wake worked.`);
+          : ` → magic packet at +${fmtMs(state.wakeSentAtMs - state.startedAtMs)} → answered at +${fmtMs(upLeg)} ` +
+            `(temporal only: the packet precedes the answer, but a scheduled power-on or a manual press looks identical from polling; causality is not observable here).`);
       this.event(state, state.verdict);
       return;
     }

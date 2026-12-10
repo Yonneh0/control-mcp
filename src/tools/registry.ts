@@ -1616,7 +1616,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'power_cycle',
-    'Run a TRACKED power cycle on a host and return immediately: issue shutdown (or reboot), watch the address go silent, send one magic packet, watch it answer again, and keep a timestamped timeline. Destructive — requires confirm:"yes". Read the outcome with power_status; do not re-issue it to check progress, because a second call for the same host is refused while one is running. Remotely observable silence is NOT power state, so the timeline says silent / answered and never off / on: silence is equally consistent with powered off, asleep, wedged mid-shutdown, or off-network.',
+    'Run a TRACKED power cycle on a host and return immediately: issue shutdown (or reboot), watch the address go silent, send one magic packet for a shutdown (a reboot sends none - the host is expected to answer on its own), watch it answer again, and keep a timestamped timeline. Destructive — requires confirm:"yes". Read the outcome with power_status; do not re-issue it to check progress, because a second call for the same host is refused while one is running. Remotely observable silence is NOT power state, so the timeline says silent / answered and never off / on: silence is equally consistent with powered off, asleep, wedged mid-shutdown, or off-network.',
     {
       host: z.string().optional(),
       mode: z.enum(['shutdown', 'reboot']).default('shutdown'),
@@ -1693,7 +1693,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           ? `\nCAUTION: ${h.name} is classified production${usage.explicit ? '' : ' by default (never classified)'} — anything served on it stopped for the duration of this cycle.`
           : '';
       return toolText(
-        `power_cycle ${h.name} started (${mode}${force ? ', forced' : ''}${useMac ? `, wake via ${useMac}` : ', no wake'}): observing ${h.address} every ${probeIntervalMs}ms.\nclassification: ${hostClassification(h)}${caution}\n${describePowerCyclePolicy()}\nRead it with power_status ${h.name}.`,
+        `power_cycle ${h.name} started (${mode}${force ? ', forced' : ''}${mode === 'reboot' ? ', no wake (reboot mode)' : useMac ? `, wake via ${useMac}` : ', no wake'}): observing ${h.address} every ${probeIntervalMs}ms.\nclassification: ${hostClassification(h)}${caution}\n${describePowerCyclePolicy()}\nRead it with power_status ${h.name}.`,
         { host: h.name, cycle: snapshot, duplicate: false, classification: usage, description: h.description ?? null },
       );
     },
