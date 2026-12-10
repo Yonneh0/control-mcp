@@ -14,19 +14,35 @@
 // interop-safe shape here (esModuleInterop is on).
 //
 // BOUNDED RETRY — mitigation of a measured upstream ssh2 defect, not a fix.
-// ssh2 1.17.0's ed25519 key writer (lib/keygen.js) strips ALL leading zero
-// bytes from the DER BitString when converting the public key. When a drawn
-// public key's first byte is 0x00 (~1 draw in 256 by construction), a real key
-// byte is stripped: the public blob comes back 31 bytes instead of 32 and the
+// Root cause (traced in the asn1/ssh2 sources): asn1@0.2.6's BER reader
+// (lib/ber/reader.js:160-188) returns a BIT STRING value verbatim — no
+// BitString handling — so ssh2's ed25519 key writer sees an ed25519 SPKI
+// (03 21 00 <32 bytes>; the 00 is the DER "number of unused bits" octet,
+// always 00 for ed25519) as a 33-byte buffer, and lib/keygen.js:291-297
+// skips that octet with a crude unbounded leading-zero scan. The scan is
+// innocent unless the first key byte is 0x00 (~1 in 256 by construction);
+// then a real key byte goes with the octet — a 31-byte public blob, or 30
+// for a 00 00 start, 29 for 00 00 00 (~1 in 16.7M, not observed) — and the
 // OpenSSH private structure is malformed, so ssh2's own parseKey rejects it
-// ("Malformed OpenSSH private key"). Measured rate: ~0.5% of draws — 14
-// malformed in 3000 keys in one run, 15 in 3000 in an independent run (all
-// parse-rejections, zero false positives among the clean keys). The rotation
-// retry re-draws up to MAX_KEYGEN_ATTEMPTS times instead of failing rotation
-// on one bad sample. This MITIGATES the defect; the FIX belongs upstream in
-// ssh2's key writer. Do not patch node_modules. No post-retry figure is quoted
-// here: any such number is arithmetic on the measured per-attempt rate, not a
-// measurement, and the measured rate is what we can defend.
+// ("Malformed OpenSSH private key"). Measured over 70,000 draws, bucketed
+// by the actual key-byte length in the emitted public blob: 69,732 clean
+// 32-byte keys, 267 damaged 31-byte keys, 1 damaged 30-byte key; pooled
+// with two earlier runs, 297 damaged in 76,000 draws = 0.3908%, against
+// 1/256 = 0.390625% — the trigger is exactly "first key byte is zero". The
+// scan has no count limit and no next-byte guard, so the damage is fully
+// determined by the key's first byte. Two measured facts shape the
+// mitigation: declared == actual length in every damaged case, so a damaged
+// key is a self-consistent truncated key, not a detectable length mismatch
+// — nothing downstream can repair it, only draw again; and zero false
+// positives among the 69,732 full-length keys, so the round-trip assertion
+// fires on this and nothing else. The rotation retry re-draws up to
+// MAX_KEYGEN_ATTEMPTS times instead of failing rotation on one bad sample;
+// with the bound at 3, three consecutive damaged draws would be ~1 in 17M
+// rotations — arithmetic on the measured rate, not a measurement, and no
+// other post-retry figure is quoted for the same reason. This MITIGATES the
+// defect; the FIX belongs upstream in ssh2's key writer — a one-liner,
+// `pubBin = pubBin.slice(1)`, dropping the unused-bits octet unconditionally
+// instead of scanning for zeros. Do not patch node_modules.
 import ssh2 from 'ssh2';
 
 const { utils } = ssh2;
