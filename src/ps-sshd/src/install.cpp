@@ -54,6 +54,23 @@ static std::string run_capture(const std::string& cmdline) {
     return out;
 }
 
+// Escape a string for use inside XML text content (minimal schema-safe set).
+static std::string xml_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (char c : in) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
 static bool port_open(uint16_t port) {
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
@@ -474,17 +491,71 @@ int cmd_install(const Config& cfg, int argc, char** argv) {
     harden_acl(resolved.state_dir);
 
     // 5. scheduled task: SYSTEM, highest, at boot, started now.
-    // schtasks wants the runnable command wrapped in quotes with the inner
-    // quotes escaped: /TR "\"exe path\" args". The state dir is passed
-    // explicitly: without it the service would silently fall back to the
-    // default %ProgramData%\ps-sshd - catastrophic for isolated installs
-    // (they would read/write the production state), and it keeps the task
-    // self-describing.
-    std::string create = "schtasks /Create /F /TN \"" + resolved.task_name + "\" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR \"" +
-                         std::string("\\\"") + target_exe +
-                         std::string("\\\" serve --port ") + std::to_string(resolved.port) +
-                         " --state-dir \\\"" + resolved.state_dir + "\\\"";
+    //    Settings are written EXPLICITLY via a task XML file, because
+    //    `schtasks /Create` without them silently inherits schtasks'
+    //    defaults - measured on two machines: ExecutionTimeLimit PT72H
+    //    (the server is killed after 72 h of continuous run), no
+    //    restart-on-failure, and battery start/stop refusals (a laptop
+    //    simply stops running ps-sshd when unplugged). The XML shape
+    //    below was verified by create+export round-trip on a live box:
+    //    every setting comes back unchanged, including RestartOnFailure
+    //    (which the Set-ScheduledTask CIM path drops). /Create /XML
+    //    carries the principal, so no /RU or /RL is passed. The exe path
+    //    and state dir are passed as XML text instead of the old quoted
+    //    /TR command string.
+    std::string task_args = "serve --port " + std::to_string(resolved.port) +
+                            " --state-dir \"" + resolved.state_dir + "\"";
+    std::string task_xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n"
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
+        "  <Triggers>\n"
+        "    <BootTrigger>\n"
+        "      <Enabled>true</Enabled>\n"
+        "    </BootTrigger>\n"
+        "  </Triggers>\n"
+        "  <Principals>\n"
+        "    <Principal id=\"Author\">\n"
+        "      <UserId>S-1-5-18</UserId>\n"
+        "      <RunLevel>HighestAvailable</RunLevel>\n"
+        "    </Principal>\n"
+        "  </Principals>\n"
+        "  <Settings>\n"
+        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"  // no time limit; absent element = PT72H
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        "    <RestartOnFailure>\n"
+        "      <Interval>PT1M</Interval>\n"
+        "      <Count>999</Count>\n"
+        "    </RestartOnFailure>\n"
+        "  </Settings>\n"
+        "  <Actions Context=\"Author\">\n"
+        "    <Exec>\n"
+        "      <Command>" + xml_escape(target_exe) + "</Command>\n"
+        "      <Arguments>" + xml_escape(task_args) + "</Arguments>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n";
+    // schtasks' /XML reader matches its own export format: UTF-16LE with BOM.
+    // Path bytes are converted with CP_ACP, matching the ANSI handling the
+    // rest of this installer uses for schtasks arguments.
+    int wlen = MultiByteToWideChar(CP_ACP, 0, task_xml.c_str(), -1, nullptr, 0);
+    std::wstring wide_xml(static_cast<size_t>(wlen > 0 ? wlen - 1 : 0), L'\0');
+    if (wlen > 0) MultiByteToWideChar(CP_ACP, 0, task_xml.c_str(), -1, wide_xml.data(), wlen);
+    const char* temp_dir = std::getenv("TEMP");
+    std::string xml_path = std::string(temp_dir ? temp_dir : ".") + "\\ps-sshd-install.xml";
+    FILE* f = std::fopen(xml_path.c_str(), "wb");
+    if (f == nullptr) {
+        std::fprintf(stderr, "ps-sshd install: cannot write task XML to %s\n", xml_path.c_str());
+        return 1;
+    }
+    const unsigned char bom[2] = {0xFF, 0xFE};
+    std::fwrite(bom, 1, 2, f);
+    if (wlen > 0) std::fwrite(wide_xml.data(), sizeof(wide_xml[0]), wide_xml.size(), f);
+    std::fclose(f);
+    std::string create = "schtasks /Create /F /TN \"" + resolved.task_name + "\" /XML \"" + xml_path + "\"";
     std::string create_out = run_capture(create);
+    std::remove(xml_path.c_str());
     if (create_out.find("SUCCESS") == std::string::npos) {
         std::fprintf(stderr, "ps-sshd install: schtasks create failed:\n%s\n", create_out.c_str());
         return 1;
