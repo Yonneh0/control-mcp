@@ -42,6 +42,15 @@ Nothing is asserted that was not observed:
 - `exec` labels a killed command `timed out (TERM requested; the remote process may
   still be running)`, reports `exit code not reported` when the server sent no exit
   status, and reports a signal **only** when the server confirmed one.
+- Windows `exec` through ps-sshd reports exit code **1 for every failure**: the
+  server runs each command inside its own `powershell -EncodedCommand` wrapper, and
+  any non-zero inner exit resurfaces as 1 regardless of the inner code (measured:
+  `cmd /c exit 3` → 1; a nested powershell exiting 2 → outer 1). Exact values are
+  NOT preserved. `file_search`'s guarded failures (invalid regex, missing root) are
+  detected by their stderr markers, not by the exit code. Propagating
+  `$LASTEXITCODE` through the wrapper was measured to work but would flip the
+  "native command failed, script continued successfully" case from 1 → 0 — a
+  failure-detection regression — so it stays backlog **F-T13-1**, not applied.
 - `admin_exec` states the effective privilege it actually measured (see below); an
   inconclusive probe says `not measured`, never a guess.
 - `PostMessageW` returning `FALSE` is raised as `REMOTE_ERROR` rather than reported

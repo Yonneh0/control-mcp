@@ -5,3 +5,6 @@ build/
 reports/
 __pycache__/
 *.log
+
+# local test artifacts (probe scripts, live-verification harnesses)
+test-runs/
