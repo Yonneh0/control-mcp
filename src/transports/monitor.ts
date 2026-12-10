@@ -1,6 +1,6 @@
 import { ControlError } from '../errors.js';
 import type { ExecResult } from './ssh.js';
-import type { HostConfig } from '../config/schema.js';
+import type { ResolvedHost } from '../hosts/store.js';
 
 export interface SystemEvent {
   host: string;
@@ -15,7 +15,7 @@ export interface SystemEvent {
 // Structural subset of SshTransport: a monitor only needs exec().
 export interface SshTransportLike {
   exec(
-    host: HostConfig,
+    host: ResolvedHost,
     address: string,
     command: string,
     opts?: { timeoutMs?: number; stdinData?: string },
@@ -36,7 +36,7 @@ interface LogRecord {
 
 interface WatchState {
   name: string;
-  host: HostConfig;
+  host: ResolvedHost;
   address: string;
   timer: NodeJS.Timeout | null;
   watching: boolean;
@@ -268,7 +268,7 @@ function parseJournalRecords(stdout: string): LogRecord[] {
   return out;
 }
 
-function pollCommand(host: HostConfig): string {
+function pollCommand(host: ResolvedHost): string {
   return host.os === 'windows' ? WIN_POLL_COMMAND : JOURNAL_POLL_COMMAND;
 }
 
@@ -298,10 +298,10 @@ export function describeEventSinkPolicy(): string {
 export class EventMonitor {
   private readonly ssh: SshTransportLike;
   private readonly intervalMs: number;
-  private readonly hosts = new Map<string, HostConfig>();
+  private readonly hosts = new Map<string, ResolvedHost>();
   private readonly watched = new Map<string, WatchState>();
 
-  constructor(ssh: SshTransportLike, opts?: { intervalMs?: number; hosts?: Record<string, HostConfig> }) {
+  constructor(ssh: SshTransportLike, opts?: { intervalMs?: number; hosts?: Record<string, ResolvedHost> }) {
     this.ssh = ssh;
     const raw = opts?.intervalMs ?? DEFAULT_INTERVAL_MS;
     this.intervalMs = Number.isFinite(raw) ? Math.max(MIN_INTERVAL_MS, Math.floor(raw)) : MIN_INTERVAL_MS;

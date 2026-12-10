@@ -1,0 +1,355 @@
+// Sticky host registry: the runtime source of truth for "which machines exist".
+//
+// config.toml remains a *seed*: on startup its hosts are merged into the store,
+// but after that the store owns membership. Machines enter it by being referenced
+// (any host-scoped tool call, including `user@address:port` forms), by
+// host_remember, or by the config seed; machines that answer drop out again
+// 30 days after their last observed contact so the registry cannot rot into a
+// phone book of dead boxes.
+//
+// Secrets policy: the store never holds secret values. Only references live
+// here (privateKeyPath, passwordEnv names). A password passed at use time is
+// never written back.
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import type { HostConfig } from '../config/schema.js';
+
+export const HOSTS_PATH_ENV = 'CONTROL_MCP_HOSTS_PATH';
+export const PRUNE_AFTER_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export function defaultHostsPath(): string {
+  return (
+    process.env[HOSTS_PATH_ENV] ??
+    join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'control-mcp', 'hosts.json')
+  );
+}
+
+export interface HostEntrySsh {
+  port?: number;
+  user?: string;
+  privateKeyPath?: string;
+  passwordEnv?: string;
+}
+
+export interface HostEntry {
+  /** Canonical key; also the env-derivation base for secrets, like config names. */
+  name: string;
+  /** Case-insensitive alternates that resolve to this entry (incl. its addresses). */
+  aliases: string[];
+  address: string;
+  alternateAddresses: string[];
+  os?: 'windows' | 'linux';
+  ssh?: HostEntrySsh;
+  rdp?: { user?: string; port?: number; credentialTarget?: string; passwordEnv?: string };
+  /** Observed facts, filled by probes; never asserted without measurement. */
+  hostname?: string;
+  lanIp?: string;
+  mac?: string;
+  firstSeen: number;
+  /** Last time the machine answered anything (ssh, probe, or tool success). */
+  lastSeen?: number;
+  /** Last reachability probe, whatever the outcome. */
+  lastProbe?: number;
+  lastReachable?: boolean;
+  source: 'config' | 'runtime' | 'tool';
+}
+
+/** `user@address:port` / `address:port` / `address` / bare name. */
+export function parseHostRef(spec: string): { user?: string; address: string; port?: number } | null {
+  const m = /^(?:([^@\s/]+)@)?([^:\s/@]+)(?::(\d{1,5}))?$/.exec(spec.trim());
+  if (!m) return null;
+  const port = m[3] ? Number.parseInt(m[3], 10) : undefined;
+  if (port !== undefined && (port < 1 || port > 65535)) return null;
+  return { user: m[1], address: m[2], port };
+}
+
+/** Names must stay env-var-derivable and shell-safe; sanitize what we auto-create. */
+export function sanitizeHostName(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^[-]+|[-]+$/g, '');
+  return cleaned.length > 0 ? cleaned.slice(0, 64) : 'host';
+}
+
+export interface HostStoreOptions {
+  now?: () => number;
+  pruneAfterDays?: number;
+}
+
+export class HostStore {
+  readonly path: string;
+  private entries = new Map<string, HostEntry>();
+  private now: () => number;
+  private pruneAfterDays: number;
+
+  constructor(path: string, opts: HostStoreOptions = {}) {
+    this.path = path;
+    this.now = opts.now ?? Date.now;
+    this.pruneAfterDays = opts.pruneAfterDays ?? PRUNE_AFTER_DAYS;
+    this.load();
+  }
+
+  private key(name: string): string {
+    return name.trim().toLowerCase();
+  }
+
+  load(): void {
+    this.entries.clear();
+    if (!existsSync(this.path)) return;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(this.path, 'utf8'));
+    } catch {
+      // A corrupt store must not brick the server; start empty and report below.
+      console.error(`control-mcp: hosts store at ${this.path} is unreadable/invalid; starting empty.`);
+      return;
+    }
+    const list = Array.isArray(raw) ? raw : Array.isArray((raw as { hosts?: unknown } | null)?.hosts) ? ((raw as { hosts: unknown[] }).hosts) : [];
+    for (const item of list) {
+      const entry = this.normalize(item);
+      if (entry) this.entries.set(this.key(entry.name), entry);
+    }
+    this.prune();
+  }
+
+  private normalize(item: unknown): HostEntry | null {
+    if (typeof item !== 'object' || item === null) return null;
+    const o = item as Record<string, unknown>;
+    const name = typeof o.name === 'string' ? o.name.trim() : '';
+    const address = typeof o.address === 'string' ? o.address.trim() : '';
+    if (!name || !address) return null;
+    const strArray = (v: unknown): string[] =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+    const ssh = typeof o.ssh === 'object' && o.ssh !== null ? (o.ssh as Record<string, unknown>) : undefined;
+    const rdp = typeof o.rdp === 'object' && o.rdp !== null ? (o.rdp as Record<string, unknown>) : undefined;
+    const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    const str = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
+    return {
+      name,
+      aliases: strArray(o.aliases),
+      address,
+      alternateAddresses: strArray(o.alternateAddresses),
+      os: o.os === 'windows' || o.os === 'linux' ? o.os : undefined,
+      ssh: ssh
+        ? {
+            port: num(ssh.port),
+            user: str(ssh.user),
+            privateKeyPath: str(ssh.privateKeyPath),
+            // password values are never stored, even if a hand-edited file has one.
+          }
+        : undefined,
+      rdp: rdp
+        ? { user: str(rdp.user), port: num(rdp.port), credentialTarget: str(rdp.credentialTarget), passwordEnv: str(rdp.passwordEnv) }
+        : undefined,
+      hostname: str(o.hostname),
+      lanIp: str(o.lanIp),
+      mac: str(o.mac),
+      firstSeen: num(o.firstSeen) ?? this.now(),
+      lastSeen: num(o.lastSeen),
+      lastProbe: num(o.lastProbe),
+      lastReachable: typeof o.lastReachable === 'boolean' ? o.lastReachable : undefined,
+      source: o.source === 'config' || o.source === 'runtime' || o.source === 'tool' ? o.source : 'tool',
+    };
+  }
+
+  save(): void {
+    const hosts = [...this.entries.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const dir = dirname(this.path);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    const tmp = `${this.path}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ version: 1, hosts }, null, 2) + '\n', 'utf8');
+    renameSync(tmp, this.path);
+  }
+
+  all(): HostEntry[] {
+    return [...this.entries.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  get(spec?: string): HostEntry | undefined {
+    if (spec === undefined) return undefined;
+    const want = this.key(spec);
+    for (const e of this.entries.values()) {
+      if (this.key(e.name) === want) return e;
+      if (e.aliases.some((a) => this.key(a) === want)) return e;
+      if (this.key(e.address) === want) return e;
+      if (e.alternateAddresses.some((a) => this.key(a) === want)) return e;
+    }
+    return undefined;
+  }
+
+  /** Create or update; returns the stored entry. `patch` merges (ssh sub-objects too). */
+  upsert(patch: Partial<HostEntry> & { name?: string; address?: string }): HostEntry {
+    const existing =
+      (patch.name ? this.get(patch.name) : undefined) ?? (patch.address ? this.get(patch.address) : undefined);
+    const name = existing?.name ?? patch.name?.trim() ?? '';
+    if (!name) throw new Error('upsert needs a name or an address that resolves to a known entry');
+    const base: HostEntry =
+      this.entries.get(this.key(name)) ??
+      {
+        name,
+        aliases: [],
+        address: (patch.address ?? '').trim(),
+        alternateAddresses: [],
+        firstSeen: this.now(),
+        source: 'runtime',
+      };
+    const merged: HostEntry = {
+      ...base,
+      ...patch,
+      name,
+      address: patch.address?.trim() || base.address,
+      aliases: [...new Set([...base.aliases, ...(patch.aliases ?? [])])],
+      alternateAddresses: [...new Set([...base.alternateAddresses, ...(patch.alternateAddresses ?? [])])],
+      ssh: { ...base.ssh, ...patch.ssh },
+      source: patch.source ?? base.source,
+    };
+    if (!merged.firstSeen) merged.firstSeen = this.now();
+    this.entries.set(this.key(name), merged);
+    return merged;
+  }
+
+  /** Record that the machine (un)answered: updates probe bookkeeping only. */
+  touch(name: string, reachable: boolean): void {
+    const cur = this.entries.get(this.key(name));
+    if (!cur) return;
+    cur.lastProbe = this.now();
+    cur.lastReachable = reachable;
+    if (reachable) cur.lastSeen = this.now();
+  }
+
+  remove(name: string): boolean {
+    const key = this.key(name);
+    if (!this.entries.has(key)) return false;
+    this.entries.delete(key);
+    return true;
+  }
+
+  /** Drop entries untouched for longer than the retention window. Returns names. */
+  prune(days: number = this.pruneAfterDays): string[] {
+    const cutoff = this.now() - days * DAY_MS;
+    const removed: string[] = [];
+    for (const [key, e] of this.entries) {
+      const last = e.lastSeen ?? e.lastProbe ?? e.firstSeen;
+      if (last < cutoff) {
+        this.entries.delete(key);
+        removed.push(e.name);
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Resolve a host reference to a stored entry, creating one when the reference
+   * is a bare address (the sticky path: referencing a machine is what puts it
+   * in the registry). `user@address[:port]` also records the user/port on the
+   * entry so the next bare-address call works without credentials again.
+   * Never stores secret values — only references.
+   */
+  resolve(spec?: string, defaultName?: string): HostEntry {
+    if (spec === undefined || spec.trim() === '') {
+      if (defaultName) {
+        const known = this.get(defaultName);
+        if (known) return known;
+      }
+      const all = this.all();
+      if (all.length === 1) return all[0];
+      throw new HostResolveError(
+        'BAD_ARGS',
+        all.length === 0
+          ? 'no hosts are known: reference one by address (host="user@192.0.2.10" or host_remember), or seed config.toml'
+          : `host is ambiguous: ${all.length} known entries (${all.map((e) => e.name).join(', ')}); pass host= or set defaultHost in config`,
+        { knownHosts: all.map((e) => e.name) },
+      );
+    }
+    const parsed = parseHostRef(spec);
+    if (!parsed) {
+      throw new HostResolveError('BAD_ARGS', `cannot parse host reference "${spec}"; expected name, address, or user@address[:port]`, { spec });
+    }
+    let entry = this.get(spec) ?? this.get(parsed.address);
+    if (!entry) {
+      if (!HOSTLIKE.test(parsed.address)) {
+        throw new HostResolveError('BAD_ARGS', `cannot parse host reference "${spec}"; expected name, address, or user@address[:port]`, { spec });
+      }
+      entry = this.upsert({ name: sanitizeHostName(parsed.address), address: parsed.address, source: 'runtime' });
+    }
+    if (parsed.user || parsed.port) {
+      const ssh: HostEntrySsh = {};
+      if (parsed.user) ssh.user = parsed.user;
+      if (parsed.port) ssh.port = parsed.port;
+      entry = this.upsert({ name: entry.name, ssh });
+    }
+    return entry;
+  }
+
+  /** Merge config.toml hosts into the store without clobbering runtime facts. */
+  seedFromConfig(hosts: readonly HostConfig[]): void {
+    for (const h of hosts) {
+      const existing = this.get(h.name) ?? this.get(h.address);
+      // Only declare keys that are actually present: merging an explicit
+      // `undefined` would erase a runtime-recorded value.
+      const sshPatch: HostEntrySsh = { port: h.ssh.port, user: h.ssh.user };
+      if (h.ssh.privateKeyPath !== undefined) sshPatch.privateKeyPath = h.ssh.privateKeyPath;
+      if (h.ssh.passwordEnv !== undefined) sshPatch.passwordEnv = h.ssh.passwordEnv;
+      const patch: Partial<HostEntry> = {
+        name: h.name,
+        address: h.address,
+        alternateAddresses: [...h.alternateAddresses],
+        os: h.os,
+        ssh: sshPatch,
+      };
+      if (h.rdp) {
+        patch.rdp = { user: h.rdp.user, port: h.rdp.port, credentialTarget: h.rdp.credentialTarget, passwordEnv: h.rdp.passwordEnv };
+      }
+      const entry = this.upsert(patch);
+      entry.source = existing && existing.source !== 'config' ? existing.source : 'config';
+      if (!existing) entry.firstSeen = this.now();
+    }
+  }
+}
+
+/** Resolution failures carry the tool error code the registry maps onto. */
+export class HostResolveError extends Error {
+  constructor(
+    readonly code: 'BAD_ARGS',
+    message: string,
+    readonly detail?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'HostResolveError';
+  }
+}
+
+/** A host-like pointer: dotted quad, bracketed v6, or a bare hostname label. */
+const HOSTLIKE = /^[A-Za-z0-9._:-]+$/;
+
+/** What the transport layer accepts: a HostConfig whose os may still be unknown. */
+export type ResolvedHost = Omit<HostConfig, 'os'> & { os: 'windows' | 'linux' | 'unknown' };
+
+export function toResolvedHost(e: HostEntry): ResolvedHost {
+  return {
+    name: e.name,
+    address: e.address,
+    alternateAddresses: [...e.alternateAddresses],
+    os: e.os ?? 'unknown',
+    ssh: {
+      port: e.ssh?.port ?? 22,
+      user: e.ssh?.user ?? '',
+      ...(e.ssh?.privateKeyPath ? { privateKeyPath: e.ssh.privateKeyPath } : {}),
+      ...(e.ssh?.passwordEnv ? { passwordEnv: e.ssh.passwordEnv } : {}),
+    },
+    ...(e.rdp
+      ? {
+          rdp: {
+            user: e.rdp.user ?? '',
+            port: e.rdp.port ?? 3389,
+            // RdpSchema defaults; the store keeps no resolution of its own.
+            width: 1920,
+            height: 1080,
+            ...(e.rdp.credentialTarget ? { credentialTarget: e.rdp.credentialTarget } : {}),
+            ...(e.rdp.passwordEnv ? { passwordEnv: e.rdp.passwordEnv } : {}),
+          },
+        }
+      : {}),
+    capabilities: { rdp: Boolean(e.rdp) },
+  };
+}

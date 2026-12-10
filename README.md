@@ -46,17 +46,26 @@ Nothing is asserted that was not observed:
   inconclusive probe says `not measured`, never a guess.
 - `PostMessageW` returning `FALSE` is raised as `REMOTE_ERROR` rather than reported
   as a click that landed.
-- A missing or invalid config does not crash the server: it starts with zero hosts,
-  logs the offending path to stderr, and host-scoped tools answer
-  `CAPABILITY_UNAVAILABLE` naming that path. The local tools (`net_ping`,
-  `net_probe_tcp`, `wol_wake`, `arp_table`, `cdp_discover`) and the adb tools keep
-  working with no config at all.
+- A missing or invalid config does not crash the server: it starts without a
+  config seed, logs the offending path to stderr, and the sticky host store
+  (`hosts.json`) keeps every host already referenced or remembered working. Only
+  hosts that exist *nowhere else* are unknown, and referencing
+  `user@address` on any host tool registers one on the spot. The local tools
+  (`net_ping`, `net_probe_tcp`, `wol_wake`, `arp_table`, `cdp_discover`) and the
+  adb tools keep working with no config at all.
 
-## Tools (63)
+## Tools (66)
 
 **Host discovery**
-- `host_list` — configured hosts (name, address, os, alternate addresses, declared
-  capabilities, ssh user, rdp-configured flag); never any secrets.
+- `host_list` — the sticky host registry (name, addresses, os, observed identity
+  facts, ssh user/credential refs, provenance, last seen); never any secrets.
+- `status` — overview of every known (or recently seen) machine: cached hostname/OS/
+  LAN IP/MAC plus a fresh short TCP probe of the ssh port, an honest power
+  implication, and days-since-last-contact. Read-only; `host=` narrows to one entry.
+- `host_remember` / `host_forget` — register or drop a registry entry without
+  touching config.toml or restarting the server (address required; optional name,
+  aliases, os, ssh user/port/key-path/password-**env-name**, observed hostname/LAN
+  IP/MAC). Secret *values* are never stored, only references.
 - `host_status` — probes one host over every configured interface: ping on each
   address, SSH handshake, TCP/3389, and (for a declared Windows RDP account) the
   live policy probe. Returns a per-interface verdict plus the RDP verdict with its
@@ -326,6 +335,16 @@ with the `CONTROL_MCP_CONFIG_PATH` environment variable — an explicit path win
 otherwise the per-user default. `src/index.ts` and the tools resolve the same path,
 so the override applies to the running server and to the paths quoted in error
 messages.
+
+The config is a **seed, not the registry**. Hosts live in a sticky store at
+`%APPDATA%\control-mcp\hosts.json` (override with `CONTROL_MCP_HOSTS_PATH`):
+config entries are merged in at startup without clobbering runtime-observed
+facts, and any host you simply *reference* (`host="user@address"` on any host
+tool, or `host_remember`) is added automatically, tracked with last-seen/
+reachability, and pruned after 30 days unseen — no config edit and no restart
+required. Missing or invalid config is no longer fatal: the server starts with
+the store alone. Secret values are never stored, only references (key paths,
+`passwordEnv` variable names).
 
 A complete example (the addresses use the RFC 5737 documentation range
 `192.0.2.0/24`; substitute your own):

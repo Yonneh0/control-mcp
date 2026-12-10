@@ -21,21 +21,21 @@ function serverVersion(): string {
   }
 }
 
-// A bad config must not crash the server: log it and run with zero hosts, so
-// host-scoped tools answer CAPABILITY_UNAVAILABLE/BAD_ARGS with the reason.
+// A bad or missing config must not crash the server: the sticky host store
+// (and host_remember/status) still work, so only the config *seed* is absent.
 function loadServerConfig(): ControlConfig | null {
   const path = CONTROL_MCP_CONFIG_PATH;
   if (!existsSync(path)) {
-    console.error(`control-mcp: no config file at ${path}; starting with zero hosts. Host tools will answer CAPABILITY_UNAVAILABLE until a valid config.toml exists there.`);
+    console.error(`control-mcp: no config file at ${path}; starting without a config seed. Hosts resolve from the sticky store (host_remember, or any host="user@address" reference); config.toml entries would be seeded if present.`);
     return null;
   }
   try {
     return parseConfigText(readFileSync(path, 'utf8'), path);
   } catch (err: unknown) {
     if (err instanceof ConfigError) {
-      console.error(`control-mcp: config error: ${err.message}${err.hint ? ` (offending key: ${err.hint})` : ''} -- starting with zero hosts.`);
+      console.error(`control-mcp: config error: ${err.message}${err.hint ? ` (offending key: ${err.hint})` : ''} -- starting without a config seed; the sticky host store still resolves known hosts.`);
     } else {
-      console.error(`control-mcp: failed to read config: ${err instanceof Error ? err.message : String(err)} -- starting with zero hosts.`);
+      console.error(`control-mcp: failed to read config: ${err instanceof Error ? err.message : String(err)} -- starting without a config seed; the sticky host store still resolves known hosts.`);
     }
     return null;
   }

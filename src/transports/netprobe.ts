@@ -6,7 +6,7 @@ import { connect as netConnect, type Socket } from 'node:net';
 import { createSocket } from 'node:dgram';
 import { classifyRdp, pickInterface, type RdpVerdict } from '../capability.js';
 import { ControlError } from '../errors.js';
-import type { HostConfig } from '../config/schema.js';
+import type { ResolvedHost } from '../hosts/store.js';
 import type { SshTransport } from './ssh.js';
 
 const execFileP = promisify(execFile);
@@ -136,7 +136,7 @@ export function parseRdpPolicyLine(line: string): { blankPasswordAccount?: boole
   return out;
 }
 
-async function windowsRdpPolicy(host: HostConfig, address: string, ssh: SshTransport): Promise<Awaited<ReturnType<typeof parseRdpPolicyLine>>> {
+async function windowsRdpPolicy(host: ResolvedHost, address: string, ssh: SshTransport): Promise<Awaited<ReturnType<typeof parseRdpPolicyLine>>> {
   if (!host.rdp?.user) return {};
   try {
     const b64 = rdpPolicyCommand(address, host.rdp.user);
@@ -163,7 +163,7 @@ async function hasStoredRdpCredential(address: string): Promise<boolean> {
   }
 }
 
-export async function probeHost(host: HostConfig, ssh: SshTransport): Promise<HostStatus> {
+export async function probeHost(host: ResolvedHost, ssh: SshTransport): Promise<HostStatus> {
   const candidates = [host.address, ...host.alternateAddresses];
   const interfaces: Record<string, boolean> = {};
   await Promise.all(

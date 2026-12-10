@@ -3,3 +3,5 @@ build/
 *.tsbuildinfo
 
 reports/
+__pycache__/
+*.log

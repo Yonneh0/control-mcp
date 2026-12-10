@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { connect as netConnect, type Socket } from 'node:net';
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from 'ssh2';
 import { ControlError, type ErrCode } from '../errors.js';
-import type { HostConfig } from '../config/schema.js';
+import type { ResolvedHost } from '../hosts/store.js';
 import { expandPath, readPasswordFromEnv, requirePrivateKey } from '../config/secrets.js';
 
 export interface ExecResult {
@@ -20,10 +20,10 @@ export interface ShellSession {
   host: string;
   address: string;
   user: string;
-  /** The remote shell family, from HostConfig.os — selects the POSIX vs cmd.exe
+  /** The remote shell family, from ResolvedHost.os — selects the POSIX vs cmd.exe
    *  sentinel so a completed command's marker is actually observable. cmd.exe is
    *  the Windows OpenSSH default shell and cannot run printf/$?/{ … ; }. */
-  os: HostConfig['os'];
+  os: ResolvedHost['os'];
   createdAt: number;
   lastUsedAt: number;
   cwd: string | null;
@@ -178,11 +178,11 @@ export class SshTransport {
   private sessions = new Map<string, ShellSession>();
   private seq = 0;
 
-  private connectKey(host: HostConfig, address: string): string {
+  private connectKey(host: ResolvedHost, address: string): string {
     return `${host.name}|${address}|${host.ssh.user}`;
   }
 
-  async getConnection(host: HostConfig, address: string): Promise<Client> {
+  async getConnection(host: ResolvedHost, address: string): Promise<Client> {
     const key = this.connectKey(host, address);
     const inflight = this.connections.get(key);
     if (inflight) return await inflight;
@@ -200,11 +200,11 @@ export class SshTransport {
 
   private liveClients = new Map<string, Client>();
 
-  private openConnection(host: HostConfig, address: string, key: string): Promise<Client> {
+  private openConnection(host: ResolvedHost, address: string, key: string): Promise<Client> {
     return this.openConnectionInner(host, address, key);
   }
 
-  private async openConnectionInner(host: HostConfig, address: string, key: string): Promise<Client> {
+  private async openConnectionInner(host: ResolvedHost, address: string, key: string): Promise<Client> {
     const keyPath = host.ssh.privateKeyPath ? requirePrivateKey(host.ssh.privateKeyPath, host.name) : undefined;
     const secret = readPasswordFromEnv(host.name, host.ssh.passwordEnv) ?? (host.ssh.password ? { value: host.ssh.password, source: 'config' } : undefined);
     if (!keyPath && !secret) {
@@ -253,7 +253,7 @@ export class SshTransport {
     return client;
   }
 
-  async probe(host: HostConfig, address: string): Promise<{ ok: boolean; error?: string; tcpOpen?: boolean }> {
+  async probe(host: ResolvedHost, address: string): Promise<{ ok: boolean; error?: string; tcpOpen?: boolean }> {
     // Establish the network-level fact INDEPENDENTLY of the SSH handshake first:
     // does the port accept a raw TCP connection at all? This separates "service
     // down / firewalled" (TCP fails) from "a daemon is answering but the
@@ -299,7 +299,7 @@ export class SshTransport {
   }
 
   async exec(
-    host: HostConfig,
+    host: ResolvedHost,
     address: string,
     command: string,
     opts: { timeoutMs?: number; stdinData?: string } = {},
@@ -396,7 +396,7 @@ export class SshTransport {
     });
   }
 
-  async openShell(host: HostConfig, address: string, cols = 120, rows = 40): Promise<ShellSession> {
+  async openShell(host: ResolvedHost, address: string, cols = 120, rows = 40): Promise<ShellSession> {
     const client = await this.getConnection(host, address);
     const channel = await new Promise<ClientChannel>((resolve, reject) => {
       client.shell({ cols, rows, term: 'dumb' }, (err, ch) => {
@@ -572,7 +572,7 @@ export class SshTransport {
     return true;
   }
 
-  private getSftp(host: HostConfig, address: string): Promise<SFTPWrapper> {
+  private getSftp(host: ResolvedHost, address: string): Promise<SFTPWrapper> {
     return new Promise((resolve, reject) => {
       this.getConnection(host, address).then(
         (client) => client.sftp((err, sftp) => (err ? reject(mapAuthError(err)) : resolve(sftp))),
@@ -582,7 +582,7 @@ export class SshTransport {
   }
 
   async uploadFile(
-    host: HostConfig,
+    host: ResolvedHost,
     address: string,
     localPath: string,
     remotePath: string,
@@ -611,7 +611,7 @@ export class SshTransport {
   }
 
   async downloadFile(
-    host: HostConfig,
+    host: ResolvedHost,
     address: string,
     remotePath: string,
     localPath: string,
@@ -637,7 +637,7 @@ export class SshTransport {
     return { bytes, remoteBytes, verified: remoteBytes !== null && remoteBytes === bytes };
   }
 
-  async listDir(host: HostConfig, address: string, remotePath: string): Promise<Array<{ name: string; size: number; type: string; mode: number; mtime: number }>> {
+  async listDir(host: ResolvedHost, address: string, remotePath: string): Promise<Array<{ name: string; size: number; type: string; mode: number; mtime: number }>> {
     const sftp = await this.getSftp(host, address);
     try {
       const entries = await new Promise<Array<{ filename: string; attrs: import('ssh2').Stats }>>((resolve, reject) => {
@@ -666,7 +666,7 @@ export class SshTransport {
   // BAD_ARGS (a missing file / directory is an argument problem, not a remote
   // fault); anything else stays REMOTE_ERROR.
   async readRemoteFile(
-    host: HostConfig,
+    host: ResolvedHost,
     address: string,
     remotePath: string,
     opts: { maxBytes: number },
@@ -717,7 +717,7 @@ export class SshTransport {
   }
 
   async writeRemoteFile(
-    host: HostConfig,
+    host: ResolvedHost,
     address: string,
     remotePath: string,
     content: Buffer,
@@ -752,7 +752,7 @@ export class SshTransport {
   // stat with an honest null for "no such file" so callers can guard overwrites
   // without treating a missing file as an error.
   async statRemote(
-    host: HostConfig,
+    host: ResolvedHost,
     address: string,
     remotePath: string,
   ): Promise<{ size: number; mtime: number; isDirectory: boolean } | null> {

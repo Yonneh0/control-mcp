@@ -3,7 +3,9 @@ import type { ErrCode } from './errors.js';
 export interface GuardOptions {
   refuseSelfSevering: boolean;
   transport: 'ssh' | 'rdp';
-  platform: 'windows' | 'linux';
+  // 'unknown' applies BOTH pattern sets: a host whose OS was never observed
+  // must not get the weaker of the two screens just because we could not ask.
+  platform: 'windows' | 'linux' | 'unknown';
 }
 
 export interface GuardVerdict {
@@ -154,7 +156,7 @@ function scanCommand(cmd: string, opts: GuardOptions): GuardVerdict {
   // service we care about by an earlier segment).
   const namesSvc = /(?:sshd|termservice|terminalservices|openssh\s+ssh\s+server)/.test(c);
 
-  if (opts.platform === 'windows') {
+  if (opts.platform !== 'linux') {
     const sshPatterns = windowsStopPatterns(WINDOWS_SSHD, '(?:sshd|openssh\\s+ssh\\s+server)');
     const rdpPatterns = windowsStopPatterns(WINDOWS_TERMSERVICE, '(?:termservice|terminalservices)');
     // Both pattern sets always apply: a command that stops TermService severs an
@@ -176,7 +178,7 @@ function scanCommand(cmd: string, opts: GuardOptions): GuardVerdict {
     }
   }
 
-  if (opts.platform === 'linux' && opts.transport === 'ssh') {
+  if (opts.platform !== 'windows' && opts.transport === 'ssh') {
     const patterns = linuxStopPatterns();
     const segs = segments(c);
     for (const seg of segs) {

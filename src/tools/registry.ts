@@ -3,8 +3,16 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { type AnySchema, type ShapeOutput, type ZodRawShapeCompat } from '@modelcontextprotocol/sdk/server/zod-compat.js';
 import { ControlError, toolError, toolText } from '../errors.js';
-import { ConfigError, getHost } from '../config/loader.js';
-import type { ControlConfig, HostConfig } from '../config/schema.js';
+import type { ControlConfig } from '../config/schema.js';
+import {
+  HostStore,
+  HostResolveError,
+  defaultHostsPath,
+  sanitizeHostName,
+  toResolvedHost,
+  type HostEntry,
+  type ResolvedHost,
+} from '../hosts/store.js';
 import { checkCommand } from '../safety.js';
 import { pickInterface } from '../capability.js';
 import { SshTransport, type ExecResult } from '../transports/ssh.js';
@@ -89,9 +97,9 @@ interface RdpSessionState {
   updatedAt: number;
 }
 
-function hostMapOf(cfg: ControlConfig | null): Record<string, HostConfig> {
-  const map: Record<string, HostConfig> = {};
-  if (cfg !== null) for (const h of cfg.hosts) map[h.name] = h;
+function hostMapOf(entries: readonly HostEntry[]): Record<string, ResolvedHost> {
+  const map: Record<string, ResolvedHost> = {};
+  for (const e of entries) map[e.name] = toResolvedHost(e);
   return map;
 }
 
@@ -109,7 +117,7 @@ class RdpSessionManager {
     return this.states.get(hostName) ?? this.fresh(hostName);
   }
 
-  public connect(host: HostConfig): RdpSessionState {
+  public connect(host: ResolvedHost): RdpSessionState {
     const st = this.fresh(host.name);
     st.attempted = true;
     st.updatedAt = Date.now();
@@ -170,9 +178,22 @@ class RdpSessionManager {
  * runChecked before any remote command, then every thrown ControlError maps to
  * toolError(code) and everything else to INTERNAL.
  */
-export function createPipeline(server: McpServer, cfg: ControlConfig | null, ssh: SshTransport) {
+export function createPipeline(
+  server: McpServer,
+  cfg: ControlConfig | null,
+  ssh: SshTransport,
+  opts: { hostsPath?: string; now?: () => number } = {},
+) {
   const rdp = new RdpSessionManager();
-  const state: { events: EventMonitor } = { events: new EventMonitor(ssh, { hosts: hostMapOf(cfg) }) };
+  // Sticky host registry: config.toml is only a seed; membership and observed
+  // facts live in the store so adding a machine needs no config edit and no
+  // restart. Reachability bookkeeping rides on every ssh call and every probe.
+  const store = new HostStore(opts.hostsPath ?? defaultHostsPath(), { now: opts.now });
+  if (cfg) {
+    store.seedFromConfig(cfg.hosts);
+    store.save();
+  }
+  const state: { events: EventMonitor } = { events: new EventMonitor(ssh, { hosts: hostMapOf(store.all()) }) };
 
   async function guarded(name: string, body: () => CallToolResult | Promise<CallToolResult>): Promise<CallToolResult> {
     try {
@@ -183,27 +204,41 @@ export function createPipeline(server: McpServer, cfg: ControlConfig | null, ssh
     }
   }
 
-  function requireHost(name?: string): HostConfig {
-    if (cfg === null) {
-      throw new ControlError(
-        'CAPABILITY_UNAVAILABLE',
-        `control-mcp has no hosts: the config at ${CONTROL_MCP_CONFIG_PATH} is missing or invalid. Fix or create that config to use host-scoped tools; local tools (net_ping, arp_table, wol_wake, cdp_discover) still work.`,
-        { configPath: CONTROL_MCP_CONFIG_PATH },
-      );
-    }
+  // Resolve a host reference against the sticky store. Referencing an unknown
+  // address registers it (that is the "sticky" half); referencing it with
+  // user@address[:port] also records the login form for next time.
+  function requireHost(name?: string): ResolvedHost {
+    let entry: HostEntry;
     try {
-      return getHost(cfg, name);
+      entry = store.resolve(name, cfg?.defaultHost);
     } catch (err: unknown) {
-      if (err instanceof ConfigError) {
-        const known = cfg.hosts.map((h) => h.name).join(', ');
-        throw new ControlError(
-          'BAD_ARGS',
-          `${err.message} Known hosts (name or any configured address): ${known}. Omit host only when exactly one is configured.`,
-          { path: err.path, hint: err.hint, knownHosts: cfg.hosts.map((h) => h.name) },
-        );
+      if (err instanceof HostResolveError) {
+        throw new ControlError(err.code, err.message, err.detail, err.code === 'BAD_ARGS' ? 'Call host_remember with an address (and ssh user/credential refs) to register a machine, or reference it as user@address.' : undefined);
       }
       throw err;
     }
+    return toResolvedHost(entry);
+  }
+
+  /** Record observed reachability for a resolved entry (ssh calls and probes). */
+  function noteReachability(hostName: string, reachable: boolean): void {
+    store.touch(hostName, reachable);
+    store.save();
+  }
+
+  // Tools whose command dialect differs per OS refuse to guess: running linux
+  // syntax against a windows box (or vice versa) is how "successful" nonsense
+  // happens, so an unrecorded OS is a refusal, not a default.
+  function requireOs(host: ResolvedHost, toolName: string): 'windows' | 'linux' {
+    if (host.os === 'unknown') {
+      throw new ControlError(
+        'CAPABILITY_UNAVAILABLE',
+        `host "${host.name}" has no recorded OS; ${toolName} must not guess the shell dialect. Record it with host_remember(name="${host.name}", os="windows" or "linux").`,
+        { host: host.name },
+        `call host_remember with name="${host.name}" and os="windows" or os="linux"`,
+      );
+    }
+    return host.os;
   }
 
   function define<S extends ZodRawShapeCompat>(name: string, description: string, shape: S, run: (args: ShapeOutput<S>) => CallToolResult | Promise<CallToolResult>): void {
@@ -223,23 +258,34 @@ export function createPipeline(server: McpServer, cfg: ControlConfig | null, ssh
   // SDK validates against inputSchema), then safety.checkCommand inside
   // runChecked before any remote command, then every thrown ControlError maps to
   // toolError(code) and everything else to INTERNAL.
-  async function safetyGate(host: HostConfig, toolName: string, command: string, override?: string): Promise<void> {
+  async function safetyGate(host: ResolvedHost, toolName: string, command: string, override?: string): Promise<void> {
     if (override === 'sever-transport') {
       console.error(`AUDIT control-mcp: ${toolName} on host=${host.name} ran with override=sever-transport: ${JSON.stringify(command)}`);
     }
-    const refuseSelfSevering = cfg === null || cfg.safety.refuseSelfSevering;
+    const refuseSelfSevering = cfg?.safety.refuseSelfSevering ?? true;
     const guard = checkCommand(command, { refuseSelfSevering, transport: 'ssh', platform: host.os });
     if (!guard.allowed && override !== 'sever-transport') {
       throw new ControlError(guard.code ?? 'TRANSPORT_SEVERED_RISK', guard.reason ?? 'Refused by the safety gate.', { tool: toolName, host: host.name, command });
     }
   }
 
-  async function runChecked(host: HostConfig, toolName: string, command: string, timeoutMs: number, override?: string): Promise<ExecResult> {
+  async function runChecked(host: ResolvedHost, toolName: string, command: string, timeoutMs: number, override?: string): Promise<ExecResult> {
     await safetyGate(host, toolName, command, override);
-    return await ssh.exec(host, host.address, command, { timeoutMs });
+    try {
+      const result = await ssh.exec(host, host.address, command, { timeoutMs });
+      noteReachability(host.name, true);
+      return result;
+    } catch (err: unknown) {
+      // AUTH_FAILED/TIMEOUT/etc. still prove the box answered; only a
+      // unreachable transport counts as "not seen".
+      const reachable = !(err instanceof ControlError && err.code === 'HOST_UNREACHABLE');
+      noteReachability(host.name, reachable);
+      throw err;
+    }
   }
 
-  async function power(host: HostConfig, kind: 'reboot' | 'shutdown', timeoutMs: number): Promise<{ command: string; result: ExecResult; note: string }> {
+  async function power(host: ResolvedHost, kind: 'reboot' | 'shutdown', timeoutMs: number): Promise<{ command: string; result: ExecResult; note: string }> {
+    const os = requireOs(host, `host_${kind}`);
     const me = localInfo();
     const localAddrs = new Set<string>(me.addresses.map((a) => a.address.toLowerCase()));
     localAddrs.add(me.hostname.toLowerCase());
@@ -261,11 +307,11 @@ export function createPipeline(server: McpServer, cfg: ControlConfig | null, ssh
         { host: host.name, localHostname: me.hostname, localAddresses: me.addresses.map((a) => a.address) },
       );
     }
-    const command = host.os === 'windows'
+    const command = os === 'windows'
       ? (kind === 'reboot' ? 'shutdown /r /t 5' : 'shutdown /s /t 5')
       : (kind === 'reboot' ? 'systemctl reboot' : 'systemctl poweroff');
     const result = await runChecked(host, `host_${kind}`, command, timeoutMs);
-    const note = host.os === 'linux'
+    const note = os === 'linux'
       ? 'linux path used systemctl reboot/poweroff; the safety gate does not flag those, so no transport-sever override was needed.'
       : 'windows shutdown schedule starts in 5s; the SSH channel may close when the box powers down.';
     return { command, result, note };
@@ -306,7 +352,7 @@ export function createPipeline(server: McpServer, cfg: ControlConfig | null, ssh
     });
   }
 
-  return { define, noArgs, safetyGate, runChecked, power, requireHost, rdp, get events() { return state.events; }, setEvents(m: EventMonitor) { state.events = m; }, rdpWindowHwnd, listenCdpGuarded };
+  return { define, noArgs, safetyGate, runChecked, power, requireHost, requireOs, rdp, store, get events() { return state.events; }, setEvents(m: EventMonitor) { state.events = m; }, rdpWindowHwnd, listenCdpGuarded };
 }
 
 // POSIX single-quote escaping: wrap in '...' and turn each embedded ' into '\''.
@@ -316,7 +362,7 @@ function shSingleQuote(value: string): string {
   return `'${value.split("'").join(`'\\''`)}'`;
 }
 
-async function refuseExistingRemote(p: { runChecked: (h: HostConfig, t: string, c: string, ms: number, o?: string) => Promise<ExecResult> }, h: HostConfig, remotePath: string): Promise<void> {
+async function refuseExistingRemote(p: { runChecked: (h: ResolvedHost, t: string, c: string, ms: number, o?: string) => Promise<ExecResult> }, h: ResolvedHost, remotePath: string): Promise<void> {
   // Exit code 0 means exists. Windows paths may not contain a double quote, so
   // reject rather than strip one (stripping would probe a different path than the
   // one we are about to write). POSIX uses single-quote escaping — no expansion.
@@ -352,8 +398,8 @@ function formatEvent(e: SystemEvent): string {
 // report what a command actually ran with (Windows: the High mandatory label
 // S-1-16-12288; Linux: uid 0). Read-only, and 'not measured' on any doubt.
 async function measurePrivilege(
-  run: (h: HostConfig, toolName: string, command: string, timeoutMs: number) => Promise<ExecResult>,
-  h: HostConfig,
+  run: (h: ResolvedHost, toolName: string, command: string, timeoutMs: number) => Promise<ExecResult>,
+  h: ResolvedHost,
 ): Promise<string> {
   const probeCmd = h.os === 'windows' ? 'whoami /groups' : 'id -u';
   let privilege = 'not measured (introspection unavailable)';
@@ -375,28 +421,148 @@ async function measurePrivilege(
 
 export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh: SshTransport): () => void {
   const p = createPipeline(server, cfg, ssh);
+  const store = p.store;
 
   // ---------------------------------------------------------------- hosts --
   p.noArgs(
     'host_list',
-    'List configured hosts (name, address, os, alternate addresses, declared capabilities, ssh user, rdp configured flag) and never any secrets; answers CAPABILITY_UNAVAILABLE when control-mcp started without a valid config.',
+    'List the sticky host registry (name, addresses, os, observed identity facts, ssh user/credential refs, source config|runtime|tool, last seen) and never any secrets. The registry is seeded from config.toml at startup and grows by use; entries untouched for 30 days are pruned.',
     () => {
-      if (cfg === null) {
-        return toolError('CAPABILITY_UNAVAILABLE', `no hosts: the config at ${CONTROL_MCP_CONFIG_PATH} is missing or invalid, so nothing is configured.`, { configPath: CONTROL_MCP_CONFIG_PATH });
+      const entries = store.all();
+      if (entries.length === 0) {
+        return toolText(
+          'no hosts known yet: reference a machine (host="user@address" on any host tool) or call host_remember; config.toml hosts are seeded at startup',
+          { hosts: [] },
+        );
       }
-      const summary = cfg.hosts.map((h) => ({
-        name: h.name,
-        address: h.address,
-        os: h.os,
-        alternateAddresses: h.alternateAddresses,
-        capabilities: h.capabilities,
-        sshUser: h.ssh.user,
-        rdpConfigured: Boolean(h.rdp),
+      const summary = entries.map((e) => ({
+        name: e.name,
+        address: e.address,
+        alternateAddresses: e.alternateAddresses,
+        aliases: e.aliases,
+        os: e.os ?? null,
+        hostname: e.hostname ?? null,
+        lanIp: e.lanIp ?? null,
+        mac: e.mac ?? null,
+        sshUser: e.ssh?.user ?? null,
+        sshPort: e.ssh?.port ?? 22,
+        sshCredentialRef: e.ssh?.privateKeyPath ?? (e.ssh?.passwordEnv ? `env:${e.ssh.passwordEnv}` : null),
+        rdpConfigured: Boolean(e.rdp),
+        source: e.source,
+        lastSeen: e.lastSeen ?? null,
+        lastReachable: e.lastReachable ?? null,
       }));
       return toolText(
-        summary.map((h) => `${h.name} ${h.address} ${h.os} ssh-user=${h.sshUser} rdp=${h.rdpConfigured} alternates=${h.alternateAddresses.join(',') || '-'}`).join('\n') || 'no hosts configured',
+        summary
+          .map((h) => `${h.name} ${h.address} os=${h.os ?? '?'} ssh-user=${h.sshUser ?? '-'} source=${h.source} lastSeen=${h.lastSeen ? new Date(h.lastSeen).toISOString() : 'never'} reachable=${h.lastReachable ?? 'unknown'}`)
+          .join('\n'),
         { hosts: summary },
       );
+    },
+  );
+
+  p.define(
+    'status',
+    'Overview of every known (or recently seen) machine: cached identity facts (hostname, OS, LAN IP, MAC) plus a fresh reachability probe of the ssh port, power implication, and age since last contact. Read-only; probes are short TCP connects, never logins. Pass host to narrow to one entry.',
+    { host: z.string().optional().describe('Host name/address to narrow to; omit for all known hosts') },
+    async ({ host }) => {
+      const entries = host !== undefined ? [store.resolve(host, cfg?.defaultHost)] : store.all();
+      if (entries.length === 0) {
+        return toolText('no hosts known yet: reference a machine (host="user@address") or call host_remember', { entries: [] });
+      }
+      const rows = await Promise.all(
+        entries.map(async (e) => {
+          const port = e.ssh?.port ?? 22;
+          let sshOpen = false;
+          try {
+            sshOpen = (await probeTcp(e.address, port, 1500)).open;
+          } catch {
+            sshOpen = false;
+          }
+          store.touch(e.name, sshOpen);
+          const last = e.lastSeen ?? e.lastProbe ?? e.firstSeen;
+          return {
+            name: e.name,
+            address: e.address,
+            os: e.os ?? 'unknown',
+            hostname: e.hostname ?? null,
+            lanIp: e.lanIp ?? null,
+            mac: e.mac ?? null,
+            sshPort: port,
+            sshUser: e.ssh?.user ?? null,
+            credsRecorded: Boolean(e.ssh?.privateKeyPath || e.ssh?.passwordEnv || e.ssh?.user),
+            sshReachableNow: sshOpen,
+            power: sshOpen ? 'reachable (ssh port answered; power on implied)' : 'unreachable (power state not measured)',
+            lastSeen: e.lastSeen ? new Date(e.lastSeen).toISOString() : null,
+            daysSinceContact: Math.round((Date.now() - last) / 86400000),
+            source: e.source,
+          };
+        }),
+      );
+      store.save();
+      return toolText(
+        rows
+          .map((r) => `${r.name} ${r.address} os=${r.os} ssh=${r.sshReachableNow ? 'OPEN' : 'closed/unreachable'} power=${r.power} lastSeen=${r.lastSeen ?? 'never'} (${r.daysSinceContact}d ago)`)
+          .join('\n'),
+        { generatedAt: new Date().toISOString(), pruneAfterDays: 30, entries: rows },
+      );
+    },
+  );
+
+  p.define(
+    'host_remember',
+    'Register or update a sticky host entry without touching config.toml or restarting: address (required), optional name/aliases, os, ssh user/port/key-path/password-ENV-NAME (never the secret), observed hostname/LAN IP/MAC. Later host-scoped calls resolve by name, address, or alias.',
+    {
+      address: z.string().min(1).describe('IP or hostname of the machine'),
+      name: z.string().optional().describe('Canonical name (default: sanitized address)'),
+      aliases: z.array(z.string()).optional(),
+      os: z.enum(['windows', 'linux']).optional(),
+      user: z.string().optional().describe('ssh user'),
+      port: z.number().int().min(1).max(65535).optional(),
+      privateKeyPath: z.string().optional(),
+      passwordEnv: z.string().regex(/^[A-Z0-9_]+$/, 'passwordEnv must be an UPPER_SNAKE_CASE environment variable name').optional(),
+      hostname: z.string().optional(),
+      lanIp: z.string().optional(),
+      mac: z.string().optional(),
+      alternateAddresses: z.array(z.string()).optional(),
+    },
+    (args) => {
+      const name = args.name?.trim() || sanitizeHostName(args.address);
+      const entry = store.upsert({
+        name,
+        address: args.address.trim(),
+        aliases: args.aliases,
+        os: args.os,
+        ssh: {
+          ...(args.user !== undefined ? { user: args.user } : {}),
+          ...(args.port !== undefined ? { port: args.port } : {}),
+          ...(args.privateKeyPath !== undefined ? { privateKeyPath: args.privateKeyPath } : {}),
+          ...(args.passwordEnv !== undefined ? { passwordEnv: args.passwordEnv } : {}),
+        },
+        hostname: args.hostname,
+        lanIp: args.lanIp,
+        mac: args.mac,
+        alternateAddresses: args.alternateAddresses,
+        source: 'tool',
+      });
+      store.save();
+      return toolText(
+        `remembered ${entry.name} -> ${entry.address} (user=${entry.ssh?.user ?? '-'}, port=${entry.ssh?.port ?? 22}, os=${entry.os ?? 'unknown'}); ${store.all().length} known host(s)`,
+        { entry },
+      );
+    },
+  );
+
+  p.define(
+    'host_forget',
+    'Remove a sticky host entry from the registry (config.toml seeds re-add it on next startup if still declared there).',
+    { name: z.string().min(1).describe('Entry name, alias, or address to forget') },
+    ({ name }) => {
+      const entry = store.get(name);
+      if (!entry) return toolError('BAD_ARGS', `no known host matches "${name}"`, { knownHosts: store.all().map((e) => e.name) });
+      store.remove(entry.name);
+      store.save();
+      return toolText(`forgot ${entry.name} (${entry.address}); ${store.all().length} known host(s)`, { removed: entry.name });
     },
   );
 
@@ -537,8 +703,8 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   // Firewall / Defender / Update over SSH PowerShell. Every mutation reads the
   // affected setting back and reports the effective privilege, so a success is
   // always measured and a token that cannot elevate is reported, not hidden.
-  const winPriv = (h: HostConfig) => measurePrivilege((hh, tt, cc, mm) => p.runChecked(hh, tt, cc, mm), h);
-  const requireWindows = (h: HostConfig): void => {
+  const winPriv = (h: ResolvedHost) => measurePrivilege((hh, tt, cc, mm) => p.runChecked(hh, tt, cc, mm), h);
+  const requireWindows = (h: ResolvedHost): void => {
     if (h.os !== 'windows') throw new ControlError('CAPABILITY_UNAVAILABLE', `${h.name} is ${h.os}; these controls are Windows-only`, { host: h.name, os: h.os });
   };
 
@@ -768,6 +934,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     { host: z.string().optional() },
     async ({ host }) => {
       const h = p.requireHost(host);
+      p.requireOs(h, 'shell_open');
       const s = await ssh.openShell(h, h.address);
       return toolText(`shell session ${s.id} open on ${h.name}`, { id: s.id, host: s.host, address: s.address, user: s.user });
     },
@@ -913,8 +1080,9 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     },
     async ({ host, pattern, path, maxResults, timeoutMs }) => {
       const h = p.requireHost(host);
-      const root = path ?? (h.os === 'windows' ? 'C:\\' : '/');
-      const res = await p.runChecked(h, 'file_glob', buildGlobCommand(h.os, { root, pattern, filesOnly: true, maxResults }), timeoutMs);
+      const gOs = p.requireOs(h, 'file_glob');
+      const root = path ?? (gOs === 'windows' ? 'C:\\' : '/');
+      const res = await p.runChecked(h, 'file_glob', buildGlobCommand(gOs, { root, pattern, filesOnly: true, maxResults }), timeoutMs);
       if (res.code !== 0) {
         // Honesty about what can be diagnosed: the query ends in 2>/dev/null (it
         // suppresses the permission-denied noise of a recursive walk), so on Linux
@@ -970,8 +1138,9 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     },
     async ({ host, pattern, path, include, maxResults, timeoutMs }) => {
       const h = p.requireHost(host);
+      const sOs = p.requireOs(h, 'file_search');
       const root = path ?? '.';
-      const res = await p.runChecked(h, 'file_search', buildSearchCommand(h.os, { root, pattern, include, maxResults }), timeoutMs);
+      const res = await p.runChecked(h, 'file_search', buildSearchCommand(sOs, { root, pattern, include, maxResults }), timeoutMs);
       // grep exits 1 for "no matches": that is success with zero results. >=2 is a
       // real remote failure, and a missing exit status (timeout, or no exit-status
       // payload) is never reported as success.
@@ -1197,7 +1366,13 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const st = action === 'connect' ? p.rdp.connect(h) : action === 'disconnect' ? p.rdp.disconnect(h.name) : p.rdp.snapshot(h.name);
       return toolText(
         `rdp ${h.name}: connected=${st.connected} attempted=${st.attempted}${st.lastError ? ' lastError=' + st.lastError : ' (no error recorded)'}`,
-        { state: st, note: st.connected ? 'input-window handle recorded; rdp_screenshot/rdp_click/rdp_key/rdp_type can act on it' : 'No live session: this server cannot open a scripted RDP session in-process on this host. To drive a desktop, open an RDP window on the control machine first (e.g. mstsc); then the rdp_* tools act on that window. disconnect only clears our recorded state (MsRdpEx exports no terminate API).' },
+        {
+          state: st,
+          inProcessLimitation: st.connected
+            ? null
+            : 'in-process MsRdpEx hosting cannot hold an RDP session on this machine; open an RDP window on the control host (e.g. mstsc) and the rdp_* tools act on that window',
+          note: st.connected ? 'input-window handle recorded; rdp_screenshot/rdp_click/rdp_key/rdp_type can act on it' : 'No live session: this server cannot open a scripted RDP session in-process on this host. To drive a desktop, open an RDP window on the control machine first (e.g. mstsc); then the rdp_* tools act on that window. disconnect only clears our recorded state (MsRdpEx exports no terminate API).',
+        },
       );
     },
   );
@@ -1293,7 +1468,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         // events. Say so rather than pretending the restart is free.
         const previous = p.events.listWatched();
         p.events.dispose();
-        p.setEvents(new EventMonitor(ssh, { intervalMs, hosts: hostMapOf(cfg) }));
+        p.setEvents(new EventMonitor(ssh, { intervalMs, hosts: hostMapOf(store.all()) }));
         const ok: string[] = [];
         const failed: string[] = [];
         // Start the subject host FIRST so an unrelated host that is down cannot
