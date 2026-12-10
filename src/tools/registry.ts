@@ -217,6 +217,11 @@ class RdpSessionManager {
       // COM must be initialized on this thread before activating a class object,
       // or DllGetClassObject fails with CO_E_NOTINITIALIZED and the reported
       // cause is misleading. APTYPE_DONTCARE (0) is fine for our single-threaded use.
+      // The apartment is process-lifetime BY DESIGN: CoUninitialize is exported
+      // by msrdpex.ts but intentionally never called here — this thread outlives
+      // every connect() caller, and uninitializing per connection would tear COM
+      // down for any other work in flight. registerTools()'s dispose contract
+      // therefore stops monitors and timers but deliberately does not touch COM.
       const ole = loadOle32();
       const init = ole.CoInitializeEx(null, 0);
       if (failed(init)) throw new Error(`CoInitializeEx -> ${hr(init)}`);
@@ -224,7 +229,12 @@ class RdpSessionManager {
       const clsOut = Buffer.alloc(8);
       const cls = lib.DllGetClassObject(guidBuffer(CLSID_MsRdpClientNotSafeForScripting), guidBuffer(IID_IMsRdpExInstance), clsOut);
       if (failed(cls)) throw new Error(`DllGetClassObject(CLID MsRdpClientNotSafeForScripting) -> ${hr(cls)}`);
-      factory = wrapCom(clsOut.readBigUInt64LE(0));
+      const factoryPtr = clsOut.readBigUInt64LE(0);
+      if (factoryPtr === 0n) {
+        // S_OK with a null out-param would otherwise reach koffi.decode as address 0.
+        throw new Error('DllGetClassObject(CLSID MsRdpClientNotSafeForScripting) returned S_OK with a null class-factory pointer');
+      }
+      factory = wrapCom(factoryPtr);
       instance = createInstanceViaFactory(factory.ptr, IID_IMsRdpExInstance);
       const winOut = Buffer.alloc(8);
       const win = lib.Instance_GetInputWindow(instance.ptr, winOut);
@@ -234,6 +244,16 @@ class RdpSessionManager {
       // Honest wording: an input window exists, but nothing here ever reached
       // Connected=1 (MsRdpEx hooks only attach inside real client processes).
       st.connected = false;
+      // Query-then-release order, recorded honestly: st.hwnd captures the input
+      // window obtained from Instance_GetInputWindow before the finally block
+      // releases instance/factory. If the owning object later destroys that
+      // window, the recorded handle dangles; consumers re-validate through their
+      // own FFI calls (winsnapshot's GetWindowRect, PostMessageW's BOOL) and
+      // fail with REMOTE_ERROR rather than acting on a dead handle. The
+      // alternatives — keeping the instance alive for the session's lifetime, or
+      // re-querying the window on every use — cannot be verified on this box
+      // (MsRdpEx is not installed), so the degradation is documented rather than
+      // papered over.
       st.hwnd = hwnd;
       st.lastError = 'control created with an input window, but no live RDP session: in-process hosting cannot connect (see README RDP section); use the axhost-on-target path for a real session.';
     } catch (err: unknown) {

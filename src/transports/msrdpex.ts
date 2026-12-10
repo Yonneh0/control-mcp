@@ -68,7 +68,9 @@ export function wrapCom(ptr: bigint): ComObject {
       const out = Buffer.alloc(8);
       const hrq = obj.slot(0, 'int32', ['void*', 'void**'])(riid, out);
       if (failed(hrq)) throw new Error(`QueryInterface ${iid} failed: ${hr(hrq)}`);
-      return wrapCom(out.readBigUInt64LE(0));
+      const ptr = out.readBigUInt64LE(0);
+      if (ptr === 0n) throw new Error(`QueryInterface ${iid} returned S_OK with a null pointer`);
+      return wrapCom(ptr);
     },
   };
   return obj;
@@ -76,6 +78,10 @@ export function wrapCom(ptr: bigint): ComObject {
 
 export interface Ole32 {
   CoInitializeEx: (reserved: null, model: number) => number;
+  // CoUninitialize is exported for symmetry but intentionally never called: the
+  // COM apartment is process-lifetime by design (see the RdpSessionManager.connect
+  // comment in registry.ts). Uninitializing per connection would tear COM down
+  // for any other work in flight on this thread.
   CoUninitialize: () => void;
 }
 
@@ -106,7 +112,9 @@ export function createInstanceViaFactory(factoryPtr: bigint, iid: string): ComOb
   const out = Buffer.alloc(8);
   const hrCreate = factory.slot(3, 'int32', ['void*', 'void*', 'void**'])(null, riid, out);
   if (failed(hrCreate)) throw new Error(`IClassFactory::CreateInstance failed: ${hr(hrCreate)}`);
-  return wrapCom(out.readBigUInt64LE(0));
+  const ptr = out.readBigUInt64LE(0);
+  if (ptr === 0n) throw new Error(`IClassFactory::CreateInstance(${iid}) returned S_OK with a null instance pointer`);
+  return wrapCom(ptr);
 }
 
 export interface MsRdpExLib {
