@@ -5,7 +5,16 @@
 // BEFORE any caller trusts it — proven, not assumed. If ssh2 ever ships
 // without it, this throws loudly rather than silently falling back: the
 // OpenSSH-format writer fallback would be untested dead weight.
-import { utils } from 'ssh2';
+// NOTE on the import shape: ssh2 is CommonJS, and its `utils` export is a
+// nested object literal (`utils: { parseKey, ...require('./keygen.js'), ... }`)
+// that Node's CJS named-export lexer cannot detect statically — `import { utils }
+// from 'ssh2'` type-checks but throws at runtime under plain Node ESM ("does not
+// provide an export named 'utils'"). Vitest masks this (its loader rewrites CJS),
+// so only the BUILT server smoke proves it. Default import + destructure is the
+// interop-safe shape here (esModuleInterop is on).
+import ssh2 from 'ssh2';
+
+const { utils } = ssh2;
 
 export interface GeneratedKeyPair {
   /** OpenSSH-format private key PEM (-----BEGIN OPENSSH PRIVATE KEY-----). */
