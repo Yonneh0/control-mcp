@@ -142,6 +142,19 @@ describe('sanitizeText policy', () => {
     expect(r3.crlfNormalized).toBe(0);
   });
 
+  it('escapes UNASSIGNED codepoints (\\p{Cn}): measured, not assumed', () => {
+    // Verified in this Node (v24.21.0): /\p{Cn}/u.test('\u0378') === true,
+    // and U+0377 (assigned) === false. An unassigned codepoint carries no
+    // agreed rendering — exactly the "cannot reason about it" case.
+    const r = sanitizeText('a\u0378b');
+    expect(r.text).toBe('a\\u0378b');
+    expect(r.summary).toContain('1×U+0378');
+    // Assigned neighbours are untouched (measured: U+0379 is itself unassigned,
+    // so the passing neighbour here is U+037A).
+    expect(sanitizeText('\u0377').text).toBe('\u0377');
+    expect(sanitizeText('\u037a').text).toBe('\u037a');
+  });
+
   it('no raw CR survives either path: paired normalises, lone escapes', () => {
     for (const s of ['a\r\nb', 'a\rb', 'a\r\r\nb', '\r', '\r\n\r\n', 'x\r\ry\r\nz']) {
       expect(findForbidden(sanitizeText(s).text), JSON.stringify(s)).toEqual([]);
@@ -224,6 +237,41 @@ describe('plumbing pin: toolText and toolError route through the sanitizer', () 
     expect(sc.hint).toContain('\\x1b');
     expect(findForbidden(sc.hint)).toEqual([]);
     expect(r.content[0].text).toContain('\\x1b');
+  });
+
+  it('S4: marks sanitized results programmatically for consumers', () => {
+    // Clean: no marker, structuredContent stays undefined (backward compatible).
+    expect(toolText('clean').structuredContent).toBeUndefined();
+    // Escaped counts ride along for programmatic consumers.
+    const d = toolText('bad\x1btext');
+    expect((d.structuredContent as { sanitized?: unknown }).sanitized).toEqual({
+      escaped: 1,
+      crlfNormalized: 0,
+    });
+    // CRLF normalisation counts too, even with zero escapes.
+    const c = toolText('a\r\nb');
+    expect((c.structuredContent as { sanitized?: unknown }).sanitized).toEqual({
+      escaped: 0,
+      crlfNormalized: 1,
+    });
+    // Caller extras survive alongside the marker.
+    const e = toolText('x\x01', { foo: 'bar' });
+    expect((e.structuredContent as Record<string, unknown>).foo).toBe('bar');
+    expect((e.structuredContent as { sanitized?: unknown }).sanitized).toEqual({
+      escaped: 1,
+      crlfNormalized: 0,
+    });
+    // The error path carries the marker as well.
+    const err = toolError('BAD_ARGS', 'oops\x1b');
+    expect((err.structuredContent as { sanitized?: unknown }).sanitized).toEqual({
+      escaped: 1,
+      crlfNormalized: 0,
+    });
+    // Clean error: no marker.
+    const errClean = toolError('BAD_ARGS', 'oops');
+    expect(
+      (errClean.structuredContent as Record<string, unknown> | undefined)?.sanitized,
+    ).toBeUndefined();
   });
 });
 

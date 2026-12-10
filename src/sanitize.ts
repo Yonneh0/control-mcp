@@ -19,8 +19,16 @@
 //   - ESCAPE everything else matching \p{Cc} (remaining C0/C1/DEL), \p{Cf}
 //     (format characters: zero-width space/joiner/non-joiner, word joiner,
 //     bidi embedding/override/isolate controls, soft hyphen, tag characters,
-//     ...), \p{Cs} (lone surrogates), \p{Zl}/\p{Zp} (U+2028/U+2029), and
-//     U+FFFD.
+//     ...), \p{Cs} (lone surrogates), \p{Zl}/\p{Zp} (U+2028/U+2029),
+//     \p{Cn} (UNASSIGNED codepoints — no agreed rendering exists for them;
+//     measured in Node 24: /\p{Cn}/u.test('\u0378') is true, false for the
+//     assigned U+0377. Zero false-positive risk: anything the Unicode
+//     Consortium later assigns simply stops matching), and U+FFFD.
+//   - KEEP \p{Zs} (NBSP U+00A0, IDEOGRAPHIC SPACE U+3000, ...) and \p{Mn}
+//     (variation selectors, combining marks): they RENDER — they do not move
+//     the cursor, reorder, or hide. Copy-fidelity caveat for Zs: NBSP copies
+//     as U+00A0, which some downstream systems mangle; keeping it is still
+//     the faithful choice versus rewriting visible text.
 //   - U+FFFD is reported as undecodable bytes, never passed off as content:
 //     it is almost always the residue of invalid input, and pretending it is
 //     text would launder exactly the corruption this module exists to surface.
@@ -49,15 +57,18 @@
 //     consumer reads the event, and escaped strings are self-evidently altered
 //     (the escapes are visible ASCII), but the disclosure is not repeated per
 //     nested string.
-//   - private-use areas (\p{Co}) and unassigned codepoints (\p{Cn}) are NOT
-//     escaped — they can carry hidden text in theory but cannot be enumerated
-//     without a generated range table, and valid UTF-8 simply does not produce
-//     them from decoding errors (those yield U+FFFD, which IS caught). Extend
-//     here if an operator ever needs belt-and-braces.
+//   - RULING (deliberate, recorded): private-use areas (\p{Co}) are NOT
+//     escaped. They render visibly (no cursor movement, no reordering) and
+//     fonts have legitimate PUA glyphs (emoji PUA, corporate fonts), so
+//     escaping them would corrupt real text. Unassigned codepoints (\p{Cn})
+//     ARE escaped — the earlier "cannot be enumerated without a range table"
+//     rationale was MEASURED FALSE: /\p{Cn}/u is a real property match
+//     (U+0378 true, U+0377 false in Node 24).
 
 /** Every codepoint class this module escapes. \t and \n are \p{Cc} members
- *  too, so the keep-check runs before this test per character. */
-const FORBIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\uFFFD]/u;
+ *  too, so the keep-check runs before this test per character. \p{Cn} (the
+ *  unassigned set) is included on purpose — see the policy header. */
+const FORBIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Cn}\p{Zl}\p{Zp}\uFFFD]/u;
 
 const KEEP_TAB = '\t';
 const KEEP_LF = '\n';
