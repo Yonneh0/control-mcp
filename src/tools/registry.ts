@@ -1612,7 +1612,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           'BAD_ARGS',
           'power_cycle refuses without confirm:"yes" — it powers a machine off and back on, so it must be requested intentionally.',
           { host: host ?? null },
-          're-issue with confirm:"yes"; for a plain reboot with no wake, use host_reboot',
+          're-issue with confirm:"yes"; for a plain reboot with no wake, use host_power(action:"reboot")',
         );
       }
       const h = p.requireHost(host);
@@ -2350,37 +2350,33 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   // ------------------------------------------------------------ power ops --
   const powerShape = {
+    action: z.enum(['reboot', 'shutdown']).describe('reboot = the box comes back up; shutdown = it stays off until reached on site or woken'),
     host: z.string().optional(),
     confirm: z.enum(['yes']).optional().describe('Must be exactly "yes" or the tool refuses'),
     timeoutMs: z.number().int().min(100).max(30000).default(15000),
   };
 
   p.define(
-    'host_reboot',
-    'Reboot a LAN host over its transport (windows: shutdown /r /t 5, linux: systemctl reboot); it refuses unless confirm is exactly "yes" and refuses any host whose address matches this machine, because these power ops are loud by design.',
+    'host_power',
+    'Power a LAN host: action "reboot" (windows: shutdown /r /t 5, linux: systemctl reboot - the box comes back up) or "shutdown" (windows: shutdown /s /t 5, linux: systemctl poweroff - it stays off). Refuses unless confirm is exactly "yes" and refuses any host whose address matches this machine, because these power ops are loud by design - powering the wrong box off is only reachable by rebooting it on site.',
     powerShape,
-    async ({ host, confirm, timeoutMs }) => {
-      if (confirm !== 'yes') return toolError('BAD_ARGS', 'host_reboot refuses without confirm:"yes" -- a reboot is a one-way transport event, so it must be requested intentionally.');
+    async ({ action, host, confirm, timeoutMs }) => {
+      if (confirm !== 'yes') {
+        return toolError(
+          'BAD_ARGS',
+          `host_power refuses without confirm:"yes" -- a ${action} is ${action === 'reboot' ? 'a one-way transport event' : 'only undone by rebooting on site or a wake packet'}, so it must be requested intentionally.`,
+          { action },
+        );
+      }
       const h = p.requireHost(host);
-      const pw = await p.power(h, 'reboot', timeoutMs);
+      const pw = await p.power(h, action, timeoutMs);
+      const tail =
+        action === 'reboot'
+          ? 'the box will come back up; re-probe with host_status.'
+          : 'the box powers off; reach it again only by rebooting it on site, unless it answers a wake packet (see wol_wake/power_cycle, and note the NIC must be armed).';
       return toolText(
-        `host_reboot ${h.name}: "${pw.command}" issued; ${exitLabel(pw.result)} -- the box will come back up; re-probe with host_status. ${pw.note} Classification: ${hostClassification(h)}.`,
-        { host: h.name, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note, classification: hostUsageOf(h) },
-      );
-    },
-  );
-
-  p.define(
-    'host_shutdown',
-    'Power a LAN host off over its transport (windows: shutdown /s /t 5, linux: systemctl poweroff); it refuses unless confirm is exactly "yes" and refuses any host whose address matches this machine, because powering the wrong box off is only reachable by rebooting it on site.',
-    powerShape,
-    async ({ host, confirm, timeoutMs }) => {
-      if (confirm !== 'yes') return toolError('BAD_ARGS', 'host_shutdown refuses without confirm:"yes" -- powering a LAN box off is only reachable by reboot or network setup, so confirm it intentionally.');
-      const h = p.requireHost(host);
-      const pw = await p.power(h, 'shutdown', timeoutMs);
-      return toolText(
-        `host_shutdown ${h.name}: "${pw.command}" issued; ${exitLabel(pw.result)} -- the box powers off; reach it again only by rebooting it on site, unless it answers a wake packet (see wol_wake/power_cycle, and note the NIC must be armed). ${pw.note} Classification: ${hostClassification(h)}.`,
-        { host: h.name, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note, classification: hostUsageOf(h) },
+        `host_power ${h.name} (${action}): "${pw.command}" issued; ${exitLabel(pw.result)} -- ${tail} ${pw.note} Classification: ${hostClassification(h)}.`,
+        { host: h.name, action, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note, classification: hostUsageOf(h) },
       );
     },
   );

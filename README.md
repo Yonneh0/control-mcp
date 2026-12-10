@@ -63,7 +63,7 @@ Nothing is asserted that was not observed:
   (`net_probe`, `wol_wake`, `arp_table`, `cdp_discover`) and the
   adb tools keep working with no config at all.
 
-## Tools (68)
+## Tools (67)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -237,10 +237,10 @@ pixels.
   shell is (Windows OpenSSH often defaults to `cmd.exe`).
 
 **Power** (loud by design)
-- `host_reboot` / `host_shutdown` — require `confirm: "yes"`, refuse any host that
-  is localhost/loopback or shares an address with the machine running control-mcp,
-  then issue `shutdown /r /t 5` / `shutdown /s /t 5` (Windows) or
-  `systemctl reboot` / `systemctl poweroff` (Linux).
+- `host_power` — `action: "reboot"` or `"shutdown"`; requires `confirm: "yes"`,
+  refuses any host that is localhost/loopback or shares an address with the machine
+  running control-mcp, then issues `shutdown /r /t 5` (reboot) / `shutdown /s /t 5`
+  (shutdown) on Windows or `systemctl reboot` / `systemctl poweroff` on Linux.
 - `power_cycle` — tracked reboot/shutdown with optional Wake-on-LAN: requires
   `confirm: "yes"`, issues the stop, watches the address go silent, sends one magic
   packet (a known MAC is required when wake is asked for and none is stored), and
@@ -267,7 +267,7 @@ pixels.
 
 ```
 src/index.ts            stdio MCP server (stdout is JSON-RPC only; stderr is the log)
-src/tools/registry.ts   the 68 tools + the audited pipeline: zod -> safety gate -> transport
+src/tools/registry.ts   the 67 tools + the audited pipeline: zod -> safety gate -> transport
 src/config/             TOML config: schema (zod, .strict()), loader, secret resolution
 src/transports/ssh.ts       ssh2 exec, persistent shell sessions (in-band sentinel), SFTP streaming
 src/transports/fileops.ts   pure file-management builders/parsers (find+grep, PowerShell, patch) — no transport
