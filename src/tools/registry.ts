@@ -173,10 +173,23 @@ interface RdpSessionState {
   updatedAt: number;
 }
 
-function hostMapOf(entries: readonly HostEntry[]): Record<string, ResolvedHost> {
+function hostMapOf(entries: readonly HostEntry[], cfg: ControlConfig | null): Record<string, ResolvedHost> {
   const map: Record<string, ResolvedHost> = {};
-  for (const e of entries) map[e.name] = toResolvedHost(e);
+  for (const e of entries) map[e.name] = withConfigPassword(cfg, toResolvedHost(e));
   return map;
+}
+
+/**
+ * An inline `password` credential lives in config.toml only — the store stays
+ * refs-only (see the store.ts header) — so it is re-attached to the resolved
+ * host at call time and never written to hosts.json. ssh.ts consumes
+ * host.ssh.password after the env lookup; without this, the schema accepts a
+ * credential the transport never sees. Runtime-created hosts have no config
+ * entry and are returned untouched.
+ */
+function withConfigPassword(cfg: ControlConfig | null, resolved: ResolvedHost): ResolvedHost {
+  const pw = cfg?.hosts.find((h) => h.name === resolved.name)?.ssh.password;
+  return pw ? { ...resolved, ssh: { ...resolved.ssh, password: pw } } : resolved;
 }
 
 // msrdpex.ts exports no session manager, so the manager lives here, on top of the
@@ -276,7 +289,7 @@ export function createPipeline(
     store.save();
   }
   const state: { events: EventMonitor; wake: WakeWatch; ops: PowerOps } = {
-    events: new EventMonitor(ssh, { hosts: hostMapOf(store.all()) }),
+    events: new EventMonitor(ssh, { hosts: hostMapOf(store.all(), cfg) }),
     // One wake-watch and one power-cycle tracker per server: both own timers that
     // must be cleared on dispose, and both hold the "already in flight" guard that
     // stops an operator re-firing a wake or a shutdown while one is being observed.
@@ -306,7 +319,7 @@ export function createPipeline(
       }
       throw err;
     }
-    return toResolvedHost(entry);
+    return withConfigPassword(cfg, toResolvedHost(entry));
   }
 
   /** Record observed reachability for a resolved entry (ssh calls and probes). */
@@ -1491,7 +1504,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'wol_wake',
-    'Send the Wake-on-LAN magic packet for a MAC address over the LAN and report per-target socket-send results — a successful send is NOT evidence the frame reached the NIC, and not evidence the machine woke. Pass address (the IP you expect it to answer on) and the server keeps a wake-watch on it: the call returns immediately with a watch id, wake_status reports watching / awake (+Ns) / timeout, and a second wol_wake for the same MAC while that watch runs sends NOTHING (it returns the running snapshot instead). Without an explicit broadcast target it fans out to every IPv4 interface\'s directed broadcast plus 255.255.255.255; malformed MACs fail with BAD_ARGS.',
+    'Send the Wake-on-LAN magic packet for a MAC address over the LAN and report per-target socket-send results — a successful send is NOT evidence the frame reached the NIC, and not evidence the machine woke. Pass address (the IP you expect it to answer on) and the server keeps a wake-watch on it: the call returns immediately with a watch id, power_status reports watching / awake (+Ns) / timeout, and a second wol_wake for the same MAC while that watch runs sends NOTHING (it returns the running snapshot instead). Without an explicit broadcast target it fans out to every IPv4 interface\'s directed broadcast plus 255.255.255.255; malformed MACs fail with BAD_ARGS.',
     {
       mac: z.string().min(1),
       broadcast: z.string().optional(),
@@ -1504,7 +1517,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       if (address === undefined) {
         const results = await sendWake(mac, { broadcast, port });
         return toolText(
-          `${wolSummary(mac, results)}\nNo address given, so nothing is observing the result. Pass address=<the IP it should answer on> and the server watches it, reports through wake_status, and refuses duplicate packets for you.`,
+          `${wolSummary(mac, results)}\nNo address given, so nothing is observing the result. Pass address=<the IP it should answer on> and the server watches it, reports through power_status, and refuses duplicate packets for you.`,
           { mac, results, observed: false },
         );
       }
@@ -1518,8 +1531,8 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       });
       if (duplicate) {
         return toolText(
-          `wake ${mac}: NOT RE-SENT — a wake-watch is already running. ${wakeWatchText(snapshot)}\n→ poll wake_status instead of sending more packets; a magic packet does not boot a machine faster.`,
-          { mac, duplicate: true, watch: snapshot, hint: 'poll wake_status; re-send only after a watch reports timeout, and then with address so it stays observed' },
+          `wake ${mac}: NOT RE-SENT — a wake-watch is already running. ${wakeWatchText(snapshot)}\n→ poll power_status instead of sending more packets; a magic packet does not boot a machine faster.`,
+          { mac, duplicate: true, watch: snapshot, hint: 'poll power_status; re-send only after a watch reports timeout, and then with address so it stays observed' },
         );
       }
       return toolText(
@@ -1786,7 +1799,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         // events. Say so rather than pretending the restart is free.
         const previous = p.events.listWatched();
         p.events.dispose();
-        p.setEvents(new EventMonitor(ssh, { intervalMs, hosts: hostMapOf(store.all()) }));
+        p.setEvents(new EventMonitor(ssh, { intervalMs, hosts: hostMapOf(store.all(), cfg) }));
         const ok: string[] = [];
         const failed: string[] = [];
         // Start the subject host FIRST so an unrelated host that is down cannot
@@ -2172,7 +2185,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     { serial: serialArg, url: z.string().min(4), browserPackage: z.string().min(1).optional(), timeoutMs: tm15 },
     async ({ serial, url, browserPackage, timeoutMs }) => {
       const r = await openUrl(serial, url, browserPackage, timeoutMs);
-      if (!r.ok) return toolError('REMOTE_ERROR', `open_url ${url.slice(0, 80)} did not confirm: ${r.output.slice(0, 200)}`, { url: url.slice(0, 80), output: r.output }, browserPackage ? 'the browserPackage may not handle VIEW — try without it or check adb_apps' : 'pass browserPackage (e.g. com.android.chrome) to pin a handler');
+      if (!r.ok) return toolError('REMOTE_ERROR', `adb_open_url ${url.slice(0, 80)} did not confirm: ${r.output.slice(0, 200)}`, { url: url.slice(0, 80), output: r.output }, browserPackage ? 'the browserPackage may not handle VIEW — try without it or check adb_apps' : 'pass browserPackage (e.g. com.android.chrome) to pin a handler');
       return toolText(`opened ${url.slice(0, 80)} on ${serial}${browserPackage ? ` via ${browserPackage}` : ''}`, { serial, url, browserPackage: browserPackage ?? null, output: r.output });
     },
   );

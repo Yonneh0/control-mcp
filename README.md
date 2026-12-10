@@ -63,7 +63,9 @@ Nothing is asserted that was not observed:
   (`net_ping`, `net_probe_tcp`, `wol_wake`, `arp_table`, `cdp_discover`) and the
   adb tools keep working with no config at all.
 
-## Tools (66)
+## Tools (69)
+
+*Count = the registered tool surface: `p.define` + `p.noArgs` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
 **Host discovery**
 - `host_list` — the sticky host registry (name, addresses, os, observed identity
@@ -238,6 +240,27 @@ pixels.
   is localhost/loopback or shares an address with the machine running control-mcp,
   then issue `shutdown /r /t 5` / `shutdown /s /t 5` (Windows) or
   `systemctl reboot` / `systemctl poweroff` (Linux).
+- `power_cycle` — tracked reboot/shutdown with optional Wake-on-LAN: requires
+  `confirm: "yes"`, issues the stop, watches the address go silent, sends one magic
+  packet (a known MAC is required when wake is asked for and none is stored), and
+  watches for an answer with a timestamped timeline. Verdicts read *silent /
+  answered*, never off/on — silence is equally consistent with powered off, asleep,
+  wedged mid-shutdown, or off-network. Re-issuing for a host with a cycle in flight
+  is refused; poll with `power_status` instead.
+- `power_status` — reads a tracked cycle's timeline back (phase, when the address
+  went silent, when the packet went out, when it answered, probe counts, verdict),
+  or lists every cycle and wake-watch when given no id. Poll-based, never push: this
+  is how you check a cycle instead of re-issuing it.
+
+**SSH keys**
+- `key_rotate` — inspect or drive control-mcp managed SSH key rotation for one host:
+  `status` (read-only lineage table, no connection is made), `rotate` (force a
+  rotation now — ignores the 7-day age gate, injects the new public key remotely, and
+  verifies with a real authentication attempt before any local commit), `purge`
+  (remove retired keys past their retention window from the remote authorized_keys
+  and the local lineage; the force variant is deliberately not exposed). Only
+  control-mcp-managed keys are touched, and a skipped, partial, or failed rotation is
+  reported as such — never as a completed one.
 
 ## Architecture
 
@@ -412,10 +435,9 @@ port = 22
 user = "kioskuser"
 privateKeyPath = "~/.ssh/id_ed25519"
 
-# Optional. Both keys have defaults, so [safety] may be omitted entirely.
+# Optional. The key has a default, so [safety] may be omitted entirely.
 [safety]
 refuseSelfSevering = true     # consulted by the exec/shell safety gate
-# firewallProfile = "Any"     # Any|Domain|Private|Public — accepted by the schema, not consulted by any tool
 ```
 
 Rules the loader enforces:
@@ -468,8 +490,10 @@ transport; set a password or change NLA from the console.
 - **RDP control** requires MsRdpEx installed on *the machine running control-mcp*
   (`DLL_PATH_DEFAULT` points at the default Devolutions install location). Without
   it `rdp_connect` reports the load failure and its HRESULT; the rest of the server
-  is unaffected. The koffi libraries load on first use, so importing these modules
-  never touches FFI.
+  is unaffected. The koffi target DLLs load on first use: importing these modules
+  registers koffi struct type descriptors for the bridge (e.g. `msrdpex.ts`), but no
+  target DLL is touched until a call needs one — that is what the lazy-FFI invariant
+  protects.
 - **adb is optional.** Absent, `adb_status` answers `available: false` with the
   reason and the adb tools answer `CAPABILITY_UNAVAILABLE`; nothing else is affected.
 - Local networking tools shell out to Windows built-ins (`ping.exe`, `arp.exe`,
@@ -544,7 +568,11 @@ genuinely dangerous — it is how you cut your own branch off the tree. Use it o
 when you already have another way back (console access, the other transport, a
 scheduled rescue); otherwise pick a command that does not stop sshd/TermService.
 Every use logs an `AUDIT control-mcp: <tool> on host=<host> ran with
-override=sever-transport: <command>` line to stderr. The gate is configurable:
+override=sever-transport: <command>` line to stderr. That full-command log is a
+deliberate exception to the "nothing secret is echoed into logs" rule: the command
+is operator-typed at the override call, the line is the only trail that an override
+was used, and a redacted audit trail defeats its own purpose — the redaction code
+itself becomes the thing that leaks in a future refactor. The gate is configurable:
 `safety.refuseSelfSevering = false` turns it off (and the guard stays on when there
 is no config at all).
 

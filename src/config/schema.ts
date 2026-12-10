@@ -62,7 +62,6 @@ export const HostSchema = z
 export const SafetySchema = z
   .object({
     refuseSelfSevering: z.boolean().default(true),
-    firewallProfile: z.enum(['Any', 'Domain', 'Private', 'Public']).default('Any'),
   })
   .strict()
   .prefault({});

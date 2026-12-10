@@ -265,4 +265,18 @@ describe('HostStore', () => {
       expect(host.usage).toBe('production');
     });
   });
+
+  it('round-trips the ssh passwordEnv reference through save/reload', () => {
+    // Regression (cycle-2 F-1): normalize() used to drop ssh.passwordEnv on
+    // load, so a custom env-var credential reference silently evaporated
+    // across restarts and the transport fell back to the CONTROL_MCP_PW_<HOST>
+    // convention alone. A reference is not a secret — only password VALUES are
+    // never stored (store.ts header) — so the reference must survive.
+    const a = new HostStore(path, { now });
+    a.upsert({ name: 'alpha', address: '192.0.2.1', ssh: { user: 'op', passwordEnv: 'MY_CUSTOM_PW_VAR' } });
+    a.save();
+    const b = new HostStore(path, { now });
+    expect(b.get('alpha')?.ssh?.passwordEnv).toBe('MY_CUSTOM_PW_VAR');
+    expect(toResolvedHost(b.get('alpha') as HostEntry).ssh.passwordEnv).toBe('MY_CUSTOM_PW_VAR');
+  });
 });

@@ -150,9 +150,9 @@ export class WakeWatch {
         this.drop(state);
         throw new ControlError(
           'BAD_ARGS',
-          `too many wake-watches (${MAX_WATCHES}) and none has finished; read wake_status and wait for one to settle`,
+          `too many wake-watches (${MAX_WATCHES}) and none has finished; read power_status and wait for one to settle`,
           { mac: hex, watches: this.list().length },
-          'wake_status lists every watch with its status; finished ones free a slot immediately',
+          'power_status lists every watch with its status; finished ones free a slot immediately',
         );
       }
     }

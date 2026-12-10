@@ -44,7 +44,7 @@ const MIN_PARSED: ControlConfig = {
       capabilities: { rdp: false },
     },
   ],
-  safety: { refuseSelfSevering: true, firewallProfile: 'Any' },
+  safety: { refuseSelfSevering: true },
 };
 
 const GOOD_PARSED: ControlConfig = {
@@ -75,7 +75,7 @@ const GOOD_PARSED: ControlConfig = {
       capabilities: { rdp: true },
     },
   ],
-  safety: { refuseSelfSevering: true, firewallProfile: 'Any' },
+  safety: { refuseSelfSevering: true },
 };
 
 const TWO_HOSTS_NO_DEFAULT = `[[hosts]]

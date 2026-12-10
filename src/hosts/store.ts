@@ -172,7 +172,9 @@ export class HostStore {
             port: num(ssh.port),
             user: str(ssh.user),
             privateKeyPath: str(ssh.privateKeyPath),
-            // password values are never stored, even if a hand-edited file has one.
+            // Secret VALUES are never stored, even if a hand-edited file has
+            // one; passwordEnv is only a reference (an env var name), like rdp's.
+            passwordEnv: str(ssh.passwordEnv),
           }
         : undefined,
       rdp: rdp

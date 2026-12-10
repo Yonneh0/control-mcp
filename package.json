@@ -11,9 +11,7 @@
   "scripts": {
     "build": "tsc && shx chmod +x build/*.js",
     "typecheck": "tsc --noEmit -p tsconfig.test.json",
-    "test": "cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run",
-    "test:unit": "cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run test/unit/",
-    "test:e2e": "cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run test/e2e/"
+    "test": "cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.31.0",

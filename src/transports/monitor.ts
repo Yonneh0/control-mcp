@@ -451,6 +451,9 @@ export class EventMonitor {
         if (state.watching) this.schedule(state);
       }
     }, this.intervalMs);
+    // A pending poll must never be the reason the server cannot exit — same
+    // precedent as the WakeWatch/PowerOps timers.
+    if (typeof state.timer.unref === 'function') state.timer.unref();
   }
 
   private clearTimer(state: WatchState): void {

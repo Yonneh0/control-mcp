@@ -21,7 +21,7 @@ const MIN_OUT: HostConfig = {
 
 const MIN_CFG: ControlConfig = {
   hosts: [MIN_OUT],
-  safety: { refuseSelfSevering: true, firewallProfile: 'Any' },
+  safety: { refuseSelfSevering: true },
 };
 
 const GHOST_DEFAULT_TOML = `defaultHost = "ghost"
@@ -216,8 +216,8 @@ describe('ConfigSchema', () => {
   });
 
   it('keeps safety values the operator chose', () => {
-    const cfg = ConfigSchema.parse({ hosts: [MIN_IN], safety: { refuseSelfSevering: false, firewallProfile: 'Domain' } });
-    expect(cfg.safety).toEqual({ refuseSelfSevering: false, firewallProfile: 'Domain' });
+    const cfg = ConfigSchema.parse({ hosts: [MIN_IN], safety: { refuseSelfSevering: false } });
+    expect(cfg.safety).toEqual({ refuseSelfSevering: false });
   });
 
   it('accepts a two-host config with an explicit defaultHost', () => {
@@ -235,7 +235,7 @@ describe('ConfigSchema', () => {
       capabilities: { rdp: false },
     });
     expect(cfg.defaultHost).toBe('press-room');
-    expect(cfg.safety).toEqual({ refuseSelfSevering: true, firewallProfile: 'Any' });
+    expect(cfg.safety).toEqual({ refuseSelfSevering: true });
   });
 
   const CFG_REJECTS: Array<{ label: string; payload: unknown; path: string }> = [
@@ -245,7 +245,6 @@ describe('ConfigSchema', () => {
     { label: 'the second host has os macos', payload: { hosts: [MIN_IN, { ...MIN_IN, os: 'macos' }] }, path: 'hosts.1.os' },
     { label: 'the first host has capabilities.rdp = 1', payload: { hosts: [{ ...MIN_IN, capabilities: { rdp: 1 } }] }, path: 'hosts.0.capabilities.rdp' },
     { label: 'the first host has an empty name', payload: { hosts: [{ ...MIN_IN, name: '' }] }, path: 'hosts.0.name' },
-    { label: 'firewallProfile is Network', payload: { hosts: [MIN_IN], safety: { firewallProfile: 'Network' } }, path: 'safety.firewallProfile' },
     { label: 'refuseSelfSevering is the string true', payload: { hosts: [MIN_IN], safety: { refuseSelfSevering: 'true' } }, path: 'safety.refuseSelfSevering' },
     { label: 'an unknown key sits inside safety', payload: { hosts: [MIN_IN], safety: { selfSevering: true } }, path: 'safety' },
     { label: 'the first host has an ssh block with no credential', payload: { hosts: [{ ...MIN_IN, ssh: { user: 'builder' } }] }, path: 'hosts.0.ssh.privateKeyPath' },
