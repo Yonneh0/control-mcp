@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,7 +23,16 @@ const EXE_CANDIDATES: string[] = [
   join(REPO_ROOT, 'src', 'ps-sshd', 'build', 'Release', 'ps-sshd.exe'),
   'C:\\Program Files\\ps-sshd\\ps-sshd.exe',
 ].filter((p): p is string => p !== undefined && p.length > 0);
-const EXE = EXE_CANDIDATES.find((p) => existsSync(p));
+// A candidate must be a real file: existsSync also accepts a leftover
+// directory or a dangling entry, and spawning one fails obscurely.
+const isRealFile = (p: string): boolean => {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+const EXE = EXE_CANDIDATES.find(isRealFile);
 const SERVER_AVAILABLE = EXE !== undefined;
 const PORT = 2225;
 // Reachable only when SERVER_AVAILABLE is true (the suite is skipped then);

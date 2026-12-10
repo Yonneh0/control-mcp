@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createServer, type AddressInfo, type Server } from 'node:net';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,16 @@ const EXE_CANDIDATES: string[] = [
   join(REPO_ROOT, 'src', 'ps-sshd', 'build', 'Release', 'ps-sshd.exe'),
   'C:\\Program Files\\ps-sshd\\ps-sshd.exe',
 ].filter((p): p is string => p !== undefined && p.length > 0);
-const EXE = EXE_CANDIDATES.find((p) => existsSync(p));
+// A candidate must be a real file: existsSync also accepts a leftover
+// directory or a dangling entry, and spawning one fails obscurely.
+const isRealFile = (p: string): boolean => {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+const EXE = EXE_CANDIDATES.find(isRealFile);
 const SERVER_AVAILABLE = EXE !== undefined;
 const EXE_PATH: string = EXE ?? EXE_CANDIDATES[0];
 if (!SERVER_AVAILABLE) {

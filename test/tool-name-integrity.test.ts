@@ -150,7 +150,12 @@ describe('tool-name integrity', () => {
     process.env.CONTROL_MCP_HOSTS_PATH = join(dir, 'hosts.json');
     names = new Set();
     const fakeServer = {
+      // Mirror the SDK: registering the same tool name twice throws
+      // ("Tool <name> is already registered" - verified against
+      // @modelcontextprotocol/sdk's mcp.js). A fake that accepted
+      // duplicates would let a real double-registration sail through.
       registerTool: (name: string) => {
+        if (names.has(name)) throw new Error(`Tool ${name} is already registered`);
         names.add(name);
       },
     };
@@ -178,8 +183,13 @@ describe('tool-name integrity', () => {
   });
 
   it('README "## Tools (N)" equals the live registered count', () => {
-    const m = /^## Tools \((\d+)\)/m.exec(readFileSync(README_PATH, 'utf8'));
-    expect(m, 'README has a "## Tools (N)" heading').not.toBeNull();
+    const readme = readFileSync(README_PATH, 'utf8');
+    const headings = readme.match(/^## Tools \((\d+)\)/gm) ?? [];
+    // Exactly one heading: a stale duplicate must not be able to satisfy -
+    // or drift from - the count while the live one goes unnoticed.
+    expect(headings.length, 'README has exactly one "## Tools (N)" heading').toBe(1);
+    const m = /## Tools \((\d+)\)/.exec(headings[0] ?? '');
+    expect(m, 'the heading parses').not.toBeNull();
     expect(Number(m?.[1])).toBe(names.size);
   });
 
