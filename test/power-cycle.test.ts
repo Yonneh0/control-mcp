@@ -199,3 +199,60 @@ describe('PowerOps guards', () => {
     expect(c.issued.length).toBe(0);
   });
 });
+
+describe('POWEROPS-2: fast-reboot honesty in the off-window verdict', () => {
+  it('reboot + address answering every poll: verdict claims nothing about the command', async () => {
+    // A reboot that completes inside offWindowMs answers again, the silence
+    // streak never fills, and the old verdict said "the command did not take
+    // effect" - an unmeasured causal claim for a box that plainly rebooted.
+    const { ops, req } = make(() => true);
+    await ops.start(req({ mode: 'reboot', wake: false, mac: undefined }));
+    const s = await settled(() => ops.snapshot('bench'));
+    expect(s.phase).toBe('failed');
+    expect(s.verdict).not.toMatch(/did not take effect/i);
+    expect(s.verdict).toMatch(/answered during the/i);
+    expect(s.verdict).toMatch(/NOT observed/i);
+  });
+
+  it('shutdown + address answering every poll: the measured verdict stands', async () => {
+    // Control: for a shutdown, an address that keeps answering really did not
+    // go down - "did not take effect" is a measured statement there, and the
+    // mode branch must not soften it.
+    const { ops, req } = make(() => true);
+    await ops.start(req({ mode: 'shutdown' }));
+    const s = await settled(() => ops.snapshot('bench'));
+    expect(s.verdict).toMatch(/did not take effect/i);
+  });
+
+  it('slow probes + short window: never claims "STILL ANSWERING" when nothing answered', async () => {
+    // Probe latency exceeds the off-window: the branch fires with zero answers
+    // and an unfilled streak. The old text claimed "probes answered, none
+    // missed", which would fabricate observations. The first probe answers so
+    // the cycle actually reaches the down-window (a silent pre-state skips the
+    // command entirely).
+    let probeCalls = 0;
+    const ops = new PowerOps({
+      probe: async () => {
+        probeCalls += 1;
+        if (probeCalls === 1) return true;
+        await sleep(1100);
+        return false;
+      },
+    });
+    await ops.start({
+      id: 'slow',
+      host: 'slow',
+      address: ADDR,
+      mode: 'reboot',
+      wake: false,
+      force: true,
+      intervalMs: 250,
+      offWindowMs: 1000,
+      onWindowMs: 1000,
+      issue: async () => {},
+    });
+    const s = await settled(() => ops.snapshot('slow'));
+    expect(s.verdict).not.toMatch(/STILL ANSWERING/i);
+    expect(s.verdict).toMatch(/never answered/i);
+  });
+});

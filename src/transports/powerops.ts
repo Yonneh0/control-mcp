@@ -147,6 +147,10 @@ interface CycleState {
   wakeSentAtMs: number | null;
   sendResults: WakeResult[];
   streak: number;
+  /** Set once the address answers ANY probe inside an off-window. A fast reboot
+   *  answers again before the silence streak fills, so this is what separates
+   *  "still up the whole time" from "never observed" - see the off-window verdict. */
+  answeredDuringWindow: boolean;
   neededSilence: number;
   offWindowMs: number;
   onWindowMs: number;
@@ -216,6 +220,7 @@ export class PowerOps {
       wakeSentAtMs: null,
       sendResults: [],
       streak: 0,
+      answeredDuringWindow: false,
       neededSilence: clamp(req.silentStreakNeeded ?? 2, 1, 10),
       offWindowMs: clamp(req.offWindowMs ?? DEFAULT_OFF_WINDOW_MS, MIN_WINDOW_MS, MAX_WINDOW_MS),
       onWindowMs: clamp(req.onWindowMs ?? DEFAULT_ON_WINDOW_MS, MIN_WINDOW_MS, MAX_WINDOW_MS),
@@ -287,6 +292,7 @@ export class PowerOps {
       state.phase = 'waiting_down';
       state.phaseStartedAtMs = this.now();
       state.streak = 0;
+      state.answeredDuringWindow = false;
       this.arm(state, state.intervalMs);
       return;
     }
@@ -294,10 +300,23 @@ export class PowerOps {
     if (state.phase === 'waiting_down') {
       if (at - state.phaseStartedAtMs >= state.offWindowMs) {
         state.phase = 'failed';
-        state.verdict =
-          `FAILED: ${state.address} is STILL ANSWERING ${fmtMs(state.offWindowMs)} after the ${state.mode} command ` +
-          `(probes answered, none missed). The command did not take effect — do not send a magic packet to a box ` +
-          `that is still answering.`;
+        if (state.answeredDuringWindow) {
+          // The address answered at least once inside the window. For a reboot
+          // that is consistent with a fast reboot answering again before the
+          // streak fills - but polling cannot tell that apart from a command
+          // that had no effect, so claim neither. The old text said "the
+          // command did not take effect": an unmeasured causal claim,
+          // forbidden by this module's measured-transolutions-only policy.
+          state.verdict =
+            state.mode === 'reboot'
+              ? `NOT CONFIRMED: ${state.address} answered during the ${fmtMs(state.offWindowMs)} window after the reboot command — consistent with the reboot having completed (a fast reboot answers again before the silence streak fills), but polling cannot tell that apart from a command that had no effect; the down transition was NOT observed, so no claim is made either way.`
+              : `FAILED: ${state.address} is STILL ANSWERING ${fmtMs(state.offWindowMs)} after the ${state.mode} command — the silence streak never filled within the window, so no down transition was observed: the command did not take effect; do not send a magic packet to a box that is still answering.`;
+        } else {
+          // No answer inside the window AND the streak never filled: the window
+          // is shorter than the probe cadence needs. Nothing was observed either
+          // way - do not claim the address was "still answering".
+          state.verdict = `NOT CONFIRMED: ${state.address} never answered during the ${fmtMs(state.offWindowMs)} window and the silence streak (needed ${state.neededSilence}) did not fill within it — the down transition was NOT observed; the window may be shorter than the probe cadence needs.`;
+        }
         this.event(state, state.verdict);
         return;
       }
@@ -305,6 +324,7 @@ export class PowerOps {
       const answered = await this.probe(state.address, PROBE_TIMEOUT_MS);
       if (answered) {
         state.streak = 0;
+        state.answeredDuringWindow = true;
         this.arm(state, state.intervalMs);
         return;
       }
