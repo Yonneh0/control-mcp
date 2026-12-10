@@ -90,6 +90,12 @@ export interface KeyOpRecord {
   matched: number;
   /** True when a post-write read-back byte-compared equal to the intended content. */
   verified: boolean;
+  /**
+   * Exit code the remote PowerShell script ended with (T3.3, lead suggestion #3).
+   * The sentinel's presence — not this code — decides success; 0 = clean,
+   * 1 = the script's own catch branch ran (status 'error'), null = unknown.
+   */
+  exit: number | null;
   reason?: string;
   /** Advisory, local-only note (e.g. the caller's comment text); never matched on, never sent. */
   note?: string;
@@ -241,7 +247,7 @@ export class RemoteAuthorizedKeys {
     readonly path: string,
   ) {}
 
-  private async execAndParse(op: KeyOpName, payload: string): Promise<Record<string, unknown>> {
+  private async execAndParse(op: KeyOpName, payload: string): Promise<{ parsed: Record<string, unknown>; exit: number | null }> {
     const command = buildCommand(op, b64(payload), b64(this.path));
     const res = await this.exec.exec(command);
     const parsed = parseResultLine(res.stdout);
@@ -251,10 +257,16 @@ export class RemoteAuthorizedKeys {
           `(exit ${res.exit ?? 'null'}; stderr ${res.stderr.slice(0, 200) || '<empty>'})`,
       );
     }
-    return parsed;
+    return { parsed, exit: res.exit };
   }
 
-  private static toRecord(op: KeyOpName, path: string, parsed: Record<string, unknown>, note?: string): KeyOpRecord {
+  private static toRecord(
+    op: KeyOpName,
+    path: string,
+    parsed: Record<string, unknown>,
+    exit: number | null,
+    note?: string,
+  ): KeyOpRecord {
     const status = str(parsed.status);
     if (status !== 'ok' && status !== 'refused' && status !== 'error') {
       throw new Error(`remote authorized_keys op "${op}": PS reported unknown status "${status}"`);
@@ -267,6 +279,7 @@ export class RemoteAuthorizedKeys {
       linesAfter: num(parsed.linesAfter),
       matched: num(parsed.matched),
       verified: parsed.verified === true,
+      exit,
       ...(str(parsed.reason) ? { reason: str(parsed.reason) } : {}),
       ...(note !== undefined ? { note } : {}),
     };
@@ -274,8 +287,8 @@ export class RemoteAuthorizedKeys {
 
   /** Fetch the file and return its lines in order (CRLF-tolerant). Refuses when the file is missing. */
   async readLines(): Promise<ReadLinesResult> {
-    const parsed = await this.execAndParse('read', '');
-    const record = RemoteAuthorizedKeys.toRecord('read', this.path, parsed);
+    const { parsed, exit } = await this.execAndParse('read', '');
+    const record = RemoteAuthorizedKeys.toRecord('read', this.path, parsed, exit);
     if (record.status !== 'ok') return { lines: [], record };
     if (!Array.isArray(parsed.lines)) {
       throw new Error('remote authorized_keys op "read": PS result carried no lines array');
@@ -295,8 +308,8 @@ export class RemoteAuthorizedKeys {
     if (!PUBLINE_RE.test(line)) {
       throw new Error('appendIfAbsent: pubLine must be "<key-type> <base64-blob>" (optionally followed by a comment)');
     }
-    const parsed = await this.execAndParse('append', line);
-    return RemoteAuthorizedKeys.toRecord('append', this.path, parsed);
+    const { parsed, exit } = await this.execAndParse('append', line);
+    return RemoteAuthorizedKeys.toRecord('append', this.path, parsed, exit);
   }
 
   /**
@@ -309,7 +322,7 @@ export class RemoteAuthorizedKeys {
     if (!B64_RE.test(pubBlob)) {
       throw new Error('removeExact: pubBlob must be a base64 wire blob ([A-Za-z0-9+/] with optional = padding)');
     }
-    const parsed = await this.execAndParse('remove', pubBlob);
-    return RemoteAuthorizedKeys.toRecord('remove', this.path, parsed, note);
+    const { parsed, exit } = await this.execAndParse('remove', pubBlob);
+    return RemoteAuthorizedKeys.toRecord('remove', this.path, parsed, exit, note);
   }
 }

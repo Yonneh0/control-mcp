@@ -141,6 +141,7 @@ describe('RemoteAuthorizedKeys (fake exec)', () => {
     expect(record.linesBefore).toBe(2);
     expect(record.matched).toBe(0);
     expect(record.verified).toBe(true);
+    expect(record.exit).toBe(0);
   });
 
   it('readLines refuses (and returns nothing) when the file is missing', async () => {
@@ -235,6 +236,7 @@ describe('RemoteAuthorizedKeys (fake exec)', () => {
     fake.fault = { exit: 1, stdout: `${AUTHZ_RESULT_PREFIX}${JSON.stringify({ status: 'error', reason: 'write-failed: disk on fire', linesBefore: 2, linesAfter: 2, matched: 0, verified: false })}\n`, stderr: '' };
     const r = await keys.appendIfAbsent(LINE_A);
     expect(r).toMatchObject({ status: 'error', reason: 'write-failed: disk on fire', verified: false });
+    expect(r.exit).toBe(1); // T3.3: the record carries the PS exit code
   });
 
   it('throws when the sentinel marker is missing (transport failure)', async () => {
