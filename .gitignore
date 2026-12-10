@@ -8,11 +8,3 @@ __pycache__/
 
 # local test artifacts (probe scripts, live-verification harnesses)
 test-runs/
-
-# A ps-sshd checkout lives here as a working copy of a SEPARATE project (it is the
-# server side of the control path; control-mcp's comments cite its sources). It is
-# NOT a submodule and has no .gitmodules — recording it as a gitlink gave clones an
-# empty directory with no way to obtain the content. Ignored on purpose: its own
-# repository owns it. Do not delete this directory; it is the only copy on this box
-# and has no remote. It was first mis-recorded as a gitlink in cdf5e99.
-ps-sshd/
