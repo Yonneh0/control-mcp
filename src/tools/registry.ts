@@ -523,9 +523,34 @@ function formatEvent(e: SystemEvent): string {
   return `${e.host} [${e.level}] ${e.category}: ${e.summary}`;
 }
 
+// Windows mandatory-integrity levels are ORDERED SIDs: Low 4096 < Medium
+// 8192 < High 12288 <= System 16384. High and System are both privileged;
+// an equality test against High alone misreports a ps-sshd SYSTEM session
+// (S-1-16-16384) as standard-integrity - inverted, in the dangerous
+// direction. Returns null when no S-1-16-* label is present; 'not measured'
+// stays the caller's decision.
+export function windowsIntegrityLabel(stdout: string): string | null {
+  let max = -1;
+  for (const m of stdout.matchAll(/S-1-16-(\d+)/g)) max = Math.max(max, Number.parseInt(m[1], 10));
+  if (max < 0) return null;
+  if (max >= 16384) return 'elevated-system-integrity';
+  if (max >= 12288) return 'elevated-high-integrity';
+  const level = max >= 8192 ? 'medium' : max >= 4096 ? 'low' : `integrity-${max}`;
+  return `${level}-integrity (NOT elevated; admin effect needs an elevated session token on the target)`;
+}
+
+// Single source of truth for "is this privilege string elevated?". The old
+// consumer check `includes('elevated')` matched the substring inside
+// "NOT elevated" and inverted the failure hint for standard-integrity
+// sessions (a working operation was told the token was elevated).
+export function isPrivileged(privilege: string): boolean {
+  return privilege.startsWith('elevated') || privilege === 'root';
+}
+
 // Measure the effective privilege of the SSH account so admin-style tools can
-// report what a command actually ran with (Windows: the High mandatory label
-// S-1-16-12288; Linux: uid 0). Read-only, and 'not measured' on any doubt.
+// report what a command actually ran with (Windows: the session's
+// mandatory-integrity label against the High/System thresholds; Linux:
+// uid 0). Read-only, and 'not measured' on any doubt.
 async function measurePrivilege(
   run: (h: ResolvedHost, toolName: string, command: string, timeoutMs: number) => Promise<ExecResult>,
   h: ResolvedHost,
@@ -535,8 +560,7 @@ async function measurePrivilege(
   try {
     const probe = await run(h, 'admin_exec_probe', probeCmd, 15000);
     if (h.os === 'windows') {
-      if (probe.stdout.includes('S-1-16-12288')) privilege = 'elevated-high-integrity';
-      else if (probe.stdout.includes('S-1-16-')) privilege = 'standard-integrity (NOT elevated; admin effect needs an elevated sshd token)';
+      privilege = windowsIntegrityLabel(probe.stdout) ?? 'not measured (introspection unavailable)';
     } else {
       const uid = probe.stdout.trim();
       if (uid === '0') privilege = 'root';
@@ -843,7 +867,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'admin_exec',
-    'Run a command over SSH expecting administrator effect. Elevation is NOT faked or added: control-mcp runs the command on the same SSH connection and first measures the effective privilege of that account (Windows: whether the sshd token carries the High mandatory label S-1-16-12288; Linux: whether uid is 0). If the account is not privileged the command still runs with whatever rights it has and access-denied comes back from the target. Same safety gate as exec; there is no runas/UAC wrapper.',
+    'Run a command over SSH expecting administrator effect. Elevation is NOT faked or added: control-mcp runs the command on the same SSH connection and first measures the effective privilege of that account (Windows: the session mandatory-integrity label - High S-1-16-12288 or System S-1-16-16384 both count as elevated; Linux: whether uid is 0). If the account is not privileged the command still runs with whatever rights it has and access-denied comes back from the target. Same safety gate as exec; there is no runas/UAC wrapper.',
     {
       host: z.string().optional().describe('Host name or address'),
       command: z.string().min(1).describe('Shell command for the host platform'),
@@ -927,7 +951,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'win_firewall',
-    'Windows Firewall control over SSH PowerShell. action: status (all profiles), set_profile (name + enabled, reads state back), add_allow_rule (inbound Allow for a port; reads the rule back), remove_rule (idempotent, verified). Mutations need the elevated sshd token; effective privilege and the measured read-back are always reported.',
+    'Windows Firewall control over SSH PowerShell. action: status (all profiles), set_profile (name + enabled, reads state back), add_allow_rule (inbound Allow for a port; reads the rule back), remove_rule (idempotent, verified). Mutations need an elevated session token; effective privilege and the measured read-back are always reported.',
     {
       host: z.string().optional(),
       action: z.enum(['status', 'set_profile', 'add_allow_rule', 'remove_rule']),
@@ -962,7 +986,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const privilege = await winPriv(h);
       const readBack = res.stdout.trim().slice(0, 300);
       if (res.code !== 0) {
-        return toolError('REMOTE_ERROR', `firewall ${action} failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, action, privilege }, privilege.includes('elevated') ? 'the token is elevated — check the arguments' : 'this mutation needs an elevated sshd token; a standard-integrity token cannot change the firewall, and the read-back above shows the unchanged state');
+        return toolError('REMOTE_ERROR', `firewall ${action} failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — check the arguments' : 'this mutation needs an elevated session token on the target; a standard-integrity token cannot change the firewall, and the read-back above shows the unchanged state');
       }
       if (action === 'remove_rule') {
         const rb = res.stdout.trim();
@@ -980,7 +1004,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'win_defender',
-    'Windows Defender control over SSH PowerShell. action: status (real-time / signature version / scan-overdue snapshot), realtime_set (on|off, reads the boolean back), signature_update (Update-MpSignature, reads the version back). Scans are intentionally NOT started here — they run for minutes and would outlive a tool timeout. Mutations need the elevated sshd token; privilege and read-back are always reported.',
+    'Windows Defender control over SSH PowerShell. action: status (real-time / signature version / scan-overdue snapshot), realtime_set (on|off, reads the boolean back), signature_update (Update-MpSignature, reads the version back). Scans are intentionally NOT started here — they run for minutes and would outlive a tool timeout. Mutations need an elevated session token; privilege and read-back are always reported.',
     {
       host: z.string().optional(),
       action: z.enum(['status', 'realtime_set', 'signature_update']),
@@ -1005,7 +1029,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const privilege = await winPriv(h);
       const readBack = res.stdout.trim().slice(0, 200);
       if (res.code !== 0) {
-        return toolError('REMOTE_ERROR', `defender ${action} failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, action, privilege }, privilege.includes('elevated') ? 'the token is elevated — check the arguments' : 'this mutation needs an elevated sshd token');
+        return toolError('REMOTE_ERROR', `defender ${action} failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — check the arguments' : 'this mutation needs an elevated session token on the target');
       }
       if (action === 'realtime_set') {
         // Only a literal true/false read-back proves the state. Coercing empty
@@ -1026,7 +1050,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'win_update',
-    'Windows Update over SSH. action: status (pending count + top titles + usoclient availability via the Update COM API) and the asynchronous triggers scan|download|install via usoclient — these kick the Update session and return immediately (usoclient\'s own exit code is unreliable, so verify progress with status). No automatic reboot. Reads work on any token; triggers need the elevated sshd token.',
+    'Windows Update over SSH. action: status (pending count + top titles + usoclient availability via the Update COM API) and the asynchronous triggers scan|download|install via usoclient — these kick the Update session and return immediately (usoclient\'s own exit code is unreliable, so verify progress with status). No automatic reboot. Reads work on any token; triggers need an elevated session token.',
     {
       host: z.string().optional(),
       action: z.enum(['status', 'scan', 'download', 'install']),
@@ -1045,7 +1069,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const res = await p.runChecked(h, 'win_update', updateTriggerCommand(action), timeoutMs);
       const privilege = await winPriv(h);
       if (res.code !== 0) {
-        return toolError('REMOTE_ERROR', `win_update ${action}: the command failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, privilege }, privilege.includes('elevated') ? 'the token is elevated — usoclient may still have failed to start the session; check win_update status' : 'this trigger needs the elevated sshd token');
+        return toolError('REMOTE_ERROR', `win_update ${action}: the command failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — usoclient may still have failed to start the session; check win_update status' : 'this trigger needs an elevated session token on the target');
       }
       const m = /USO_EXIT=(-?\d+)/.exec(res.stdout);
       if (!m) {
@@ -1104,7 +1128,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const rec = rb !== null && typeof rb === 'object' ? (Array.isArray(rb) ? (rb.length === 1 ? rb[0] : null) : rb) : null;
       const actual = rec && typeof (rec as Record<string, unknown>).Status === 'string' ? (rec as Record<string, unknown>).Status as string : null;
       if (res.code !== 0) {
-        return toolError('REMOTE_ERROR', `win_service ${action} "${service}" on ${h.name} failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, service, privilege }, privilege.includes('elevated') ? 'the token is elevated — the service may have dependents (stop/restart refuses without -Force), may be disabled, or the name may not match; run win_service status first' : 'this mutation typically needs the elevated sshd token; a standard-integrity token cannot start/stop most services');
+        return toolError('REMOTE_ERROR', `win_service ${action} "${service}" on ${h.name} failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, service, privilege }, isPrivileged(privilege) ? 'the token is elevated — the service may have dependents (stop/restart refuses without -Force), may be disabled, or the name may not match; run win_service status first' : 'this mutation typically needs an elevated session token on the target; a standard-integrity token cannot start/stop most services');
       }
       if (action === 'restart') {
         return toolText(`win_service restart "${service}" on ${h.name} [privilege: ${privilege}]: command completed (exit 0); read-back Status=${actual ?? '<unparsed>'} — verify this is the state you want (no match is claimed for restart)`, { host: h.name, action, service, actual, privilege });
@@ -1129,7 +1153,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const h = p.requireHost(host);
       requireWindows(h);
       const res = await p.runChecked(h, 'win_events_query', eventQueryCommand(logName, levels, count), timeoutMs);
-      if (res.code !== 0) return toolError('REMOTE_ERROR', `win_events_query ${logName} on ${h.name} failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, logName, levels, count }, 'check the log name and that the sshd token may read the event log; retry, or run the raw Get-WinEvent via exec');
+      if (res.code !== 0) return toolError('REMOTE_ERROR', `win_events_query ${logName} on ${h.name} failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, logName, levels, count }, 'check the log name and that the session token may read the event log; retry, or run the raw Get-WinEvent via exec');
       const events = decodeWinEventJson(res.stdout);
       if (events === null) return toolError('REMOTE_ERROR', 'win_events_query: could not decode the event payload', { host: h.name, logName, levels, count, stdoutPreview: res.stdout.trim().slice(0, 200) }, 'the command may have failed (check the log name/permissions); retry, or run the raw Get-WinEvent via exec');
       const n = events.length;
