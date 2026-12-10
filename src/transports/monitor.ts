@@ -319,6 +319,20 @@ export class EventMonitor {
     return this.intervalMs;
   }
 
+  /** Feed the monitor a freshly resolved host. The hosts map is a STARTUP
+   *  snapshot, but the sticky store grows at runtime (host_remember, or any
+   *  host-scoped reference registering the machine), so callers that resolve
+   *  a host right before start() must hand it over - otherwise a
+   *  runtime-registered host is refused with the misleading "no known OS"
+   *  even when the store knows its OS. Reachability bookkeeping lives in the
+   *  store, not here, so an updated entry simply replaces the snapshot.
+   *  NOTE: an ALREADY-watched host keeps its own session snapshot (host +
+   *  address captured at start()); re-pointing a live watch is a stop+start,
+   *  deliberately not silent. */
+  ensureHost(host: ResolvedHost): void {
+    this.hosts.set(host.name, host);
+  }
+
   async start(hostName: string): Promise<void> {
     const current = this.watched.get(hostName);
     if (current !== undefined && current.watching) return;

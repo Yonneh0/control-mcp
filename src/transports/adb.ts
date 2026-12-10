@@ -246,6 +246,18 @@ export async function adbAvailable(timeoutMs = 5000): Promise<AdbProbe> {
 
 export async function listDevices(timeoutMs = 15000): Promise<AdbDevice[]> {
   const { out } = await spawnAdb(['adb', 'devices', '-l'], timeoutMs);
+  // A failed or incomplete enumeration is not an empty device list: reporting
+  // "0 devices" when the query died (server error, kill, timeout, missing
+  // binary) would be fabricating a measured absence. `adb devices` exits 0
+  // even with zero devices, so any non-zero exit or missing exit code is a
+  // real failure and must surface as one.
+  if (out.code === null) {
+    throw noExitCodeError('adb devices', '', out);
+  }
+  if (out.code !== 0) {
+    const why = decodeText(out.stderr).trim();
+    throw new ControlError('REMOTE_ERROR', `adb devices failed: exit ${out.code}${why ? ` ${why}` : ''}`);
+  }
   const devices: AdbDevice[] = [];
   for (const rawLine of decodeText(out.stdout).split(/\r?\n/)) {
     const line = rawLine.trim();

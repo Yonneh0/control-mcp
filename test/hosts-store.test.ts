@@ -389,6 +389,73 @@ describe('HostStore', () => {
     expect(() => store.resolve('fd00::1')).toThrow(/IPv6 literals .* are not supported/);
   });
 
+  // STORE-1r: hostname/lanIp/mac are OBSERVED facts, measured against the
+  // machine that answered at the entry's address. An address change re-points
+  // the entry - possibly at a different machine - so those facts cannot ride
+  // along silently: a stale mac steers a WoL wake at the wrong NIC, and the
+  // status surfaces would present old-target measurements as current facts.
+  it('drops observed facts measured at the old address when the address changes', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({
+      name: 'box',
+      address: '192.0.2.10',
+      os: 'linux',
+      mac: 'AA:BB:CC:DD:EE:FF',
+      hostname: 'old-box',
+      lanIp: '192.0.2.10',
+      description: 'note',
+      usage: 'development',
+    });
+    const moved = store.upsert({ name: 'box', address: '192.0.2.11' });
+    expect(moved.address).toBe('192.0.2.11');
+    expect(moved.mac).toBeUndefined();
+    expect(moved.hostname).toBeUndefined();
+    expect(moved.lanIp).toBeUndefined();
+    // Operator-declared fields are not measured-at-an-address facts: they stay.
+    expect(moved.os).toBe('linux');
+    expect(moved.description).toBe('note');
+    expect(moved.usage).toBe('development');
+  });
+
+  it('keeps an observed fact the patch itself re-supplies across an address change', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'box', address: '192.0.2.10', mac: 'AA:BB:CC:DD:EE:FF' });
+    const moved = store.upsert({ name: 'box', address: '192.0.2.11', mac: '11:22:33:44:55:66' });
+    expect(moved.mac).toBe('11:22:33:44:55:66');
+  });
+
+  it('treats a same-address update (including a case-only rewrite) as no address change', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'box', address: 'box-1.local', mac: 'AA:BB:CC:DD:EE:FF', hostname: 'b' });
+    const same = store.upsert({ name: 'box', address: 'box-1.local', description: 'x' });
+    expect(same.mac).toBe('AA:BB:CC:DD:EE:FF');
+    expect(same.hostname).toBe('b');
+    const caseOnly = store.upsert({ name: 'box', address: 'BOX-1.LOCAL' });
+    expect(caseOnly.mac).toBe('AA:BB:CC:DD:EE:FF');
+  });
+
+  it('retires old-address facts through seedFromConfig too, and says so on stderr', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'n1', address: '192.0.2.10', mac: 'AA:BB:CC:DD:EE:FF', hostname: 'old' });
+    const errs: string[] = [];
+    const origErr = console.error;
+    console.error = (msg?: unknown) => {
+      errs.push(String(msg));
+    };
+    try {
+      store.seedFromConfig([cfgHost('n1', '192.0.2.11')]);
+    } finally {
+      console.error = origErr;
+    }
+    const e = store.get('n1') as HostEntry;
+    expect(e.address).toBe('192.0.2.11');
+    expect(e.mac).toBeUndefined();
+    expect(e.hostname).toBeUndefined();
+    // The seed path has no tool result to speak through, so the drop must be
+    // visible in the server log, naming both addresses.
+    expect(errs.some((m) => m.includes('n1') && m.includes('192.0.2.10') && m.includes('192.0.2.11'))).toBe(true);
+  });
+
   it('refuses addresses that a future CLI consumer could mistake for flags (defense-in-depth)', () => {
     // Cycle-8 #2: inert today (only the guarded net_probe ping consumes an
     // address as a CLI arg) but an address is free-form store data; refusing

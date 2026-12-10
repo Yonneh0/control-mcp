@@ -296,27 +296,50 @@ export class HostStore {
         firstSeen: this.now(),
         source: 'runtime',
       };
+    // STORE-1r: an address change re-points the entry - possibly at a DIFFERENT
+    // machine. hostname/lanIp/mac are observed facts measured against the
+    // machine that answered at the OLD address (see the field comments: "never
+    // asserted without measurement"), so carrying them across an identity
+    // change would report old-target measurements as current facts - and a
+    // stale mac steers a WoL wake at the wrong NIC (power_cycle's wake path
+    // reads h.mac). The "do not clobber with undefined" rule below protects
+    // facts across updates that say nothing about identity; an address change
+    // DOES say something about identity. So: drop the three observed facts
+    // unless the patch itself re-supplies them (the operator is re-recording
+    // them now), and say so on stderr - which also covers the config-seed
+    // path, where no tool result exists to carry the disclosure.
+    const nextAddress = (patch.address ?? '').trim() || base.address;
+    const addressChanged =
+      this.entries.has(this.key(name)) && patch.address !== undefined && nextAddress.toLowerCase() !== base.address.toLowerCase();
+    const observedFacts = ['hostname', 'lanIp', 'mac'] as const;
+    const droppedFacts = addressChanged ? observedFacts.filter((f) => patch[f] === undefined && base[f] !== undefined) : [];
     const merged: HostEntry = {
       ...base,
       ...patch,
       name,
-      address: patch.address?.trim() || base.address,
+      address: nextAddress,
       aliases: [...new Set([...base.aliases, ...(patch.aliases ?? [])])],
       alternateAddresses: [...new Set([...base.alternateAddresses, ...(patch.alternateAddresses ?? [])])],
       ssh: { ...base.ssh, ...patch.ssh },
       source: patch.source ?? base.source,
       // Explicit "do not clobber with undefined" for every optional field: an
-      // update that omits one must keep what was there before.
+      // update that omits one must keep what was there before - except the
+      // observed facts on an address change, handled above.
       os: patch.os !== undefined ? patch.os : base.os,
       rdp: patch.rdp !== undefined ? patch.rdp : base.rdp,
-      hostname: patch.hostname !== undefined ? patch.hostname : base.hostname,
-      lanIp: patch.lanIp !== undefined ? patch.lanIp : base.lanIp,
-      mac: patch.mac !== undefined ? patch.mac : base.mac,
+      hostname: patch.hostname !== undefined ? patch.hostname : addressChanged ? undefined : base.hostname,
+      lanIp: patch.lanIp !== undefined ? patch.lanIp : addressChanged ? undefined : base.lanIp,
+      mac: patch.mac !== undefined ? patch.mac : addressChanged ? undefined : base.mac,
       description: patch.description !== undefined ? patch.description : base.description,
       usage: patch.usage !== undefined ? patch.usage : base.usage,
       pinned: patch.pinned !== undefined ? patch.pinned : base.pinned,
       retentionDays: patch.retentionDays !== undefined ? patch.retentionDays : base.retentionDays,
     };
+    if (droppedFacts.length > 0) {
+      console.error(
+        `control-mcp: host "${name}" changed address (${base.address} -> ${merged.address}); observed fact(s) ${droppedFacts.join(', ')} were measured at the old address and dropped - re-record them if still accurate (host_remember on the tool path).`,
+      );
+    }
     if (!merged.firstSeen) merged.firstSeen = this.now();
     this.entries.set(this.key(name), merged);
     return merged;

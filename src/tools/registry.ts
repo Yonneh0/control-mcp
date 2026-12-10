@@ -784,12 +784,27 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         source: 'tool',
       });
       store.save();
+      // STORE-1r visibility: when the address changed, the store dropped the
+      // observed facts measured at the old address. Surface that in the result
+      // (the caller's window) rather than leaving it only in the server log.
+      const droppedObservedFacts = (['hostname', 'lanIp', 'mac'] as const).filter(
+        (f) => existing !== undefined && existing[f] !== undefined && entry[f] === undefined,
+      );
+      const addressChanged =
+        existing !== undefined && args.address !== undefined && entry.address.toLowerCase() !== existing.address.toLowerCase();
+      let changeNote = '';
+      if (addressChanged) {
+        changeNote =
+          droppedObservedFacts.length > 0
+            ? `; address changed ${existing.address} -> ${entry.address}: dropped observed fact(s) ${droppedObservedFacts.join(', ')} measured at the old address - re-record with host_remember if still accurate`
+            : `; address changed ${existing.address} -> ${entry.address}`;
+      }
       const policy = entry.pinned
         ? 'pinned (kept until host_forget)'
         : `decaying after ${entry.retentionDays ?? 'store-wide'} day(s) without contact`;
       return toolText(
-        `${existing ? 'updated' : 'remembered'} ${entry.name} -> ${entry.address} (user=${entry.ssh?.user ?? '-'}, port=${entry.ssh?.port ?? 22}, os=${entry.os ?? 'unknown'}); ${hostClassification(entry)}; ${policy}; ${store.all().length} known host(s)`,
-        { entry, classification: hostUsageOf(entry) },
+        `${existing ? 'updated' : 'remembered'} ${entry.name} -> ${entry.address} (user=${entry.ssh?.user ?? '-'}, port=${entry.ssh?.port ?? 22}, os=${entry.os ?? 'unknown'}); ${hostClassification(entry)}; ${policy}; ${store.all().length} known host(s)${changeNote}`,
+        { entry, classification: hostUsageOf(entry), addressChanged, droppedObservedFacts: [...droppedObservedFacts] },
       );
     },
   );
@@ -1870,6 +1885,11 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     },
     async ({ host, intervalMs }) => {
       const h = p.requireHost(host);
+      // The monitor's host map is a startup snapshot; the sticky store grows at
+      // runtime, so hand it the freshly resolved host before starting. Without
+      // this a host registered after boot (host_remember, or any host-scoped
+      // reference) is refused with a misleading "no known OS".
+      p.events.ensureHost(h);
       if (intervalMs !== undefined) {
         // The monitor holds one shared interval; recreating it at a new cadence
         // resets every watched host's baseline and drops queued-but-undrained
@@ -1953,7 +1973,24 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         const one = p.events.drainEvents(h.name);
         const dropped = p.events.getDroppedCount(h.name);
         const dropNote = dropped > 0 ? `\n(+${dropped} older event(s) dropped by the 500-deep queue cap since this host was watched)` : '';
-        return toolText((one.map(formatEvent).join('\n') || `no new events from ${h.name} since the last drain`) + dropNote, { count: one.length, dropped, events: one });
+        // MON-3: "no new events" is only a quiet-host claim once the baseline
+        // is taken. An UNPRIMED host cannot queue anything yet (its last poll
+        // was unusable and it re-baselines), so an empty drain there means
+        // "nothing CAN be queued yet", not "nothing happened". Say which one
+        // this is, in the text line (single-block clients see only that) and
+        // in structuredContent.
+        const watchedEntry = p.events.listWatched().find((w) => w.name === h.name);
+        const primed = watchedEntry?.primed === true;
+        const head = one.map(formatEvent).join('\n');
+        let body: string;
+        if (head !== '') {
+          body = head;
+        } else if (primed) {
+          body = `no new events from ${h.name} since the last drain`;
+        } else {
+          body = `no queued events from ${h.name} - but ${h.name} is watched and NOT YET PRIMED: its baseline poll was unusable (failed/timed-out/unparseable) and it re-baselines on the next tick, so until a poll succeeds no events can be queued at all. This empty drain is NOT evidence of a quiet host.`;
+        }
+        return toolText(body + dropNote, { count: one.length, dropped, primed, events: one });
       }
       const evs = p.events.drainEvents();
       const watched = p.events.listWatched();
@@ -1962,7 +1999,19 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       }
       const dropped = p.events.getDroppedCount();
       const dropNote = dropped > 0 ? `\n(+${dropped} older event(s) dropped by the 500-deep queue cap across watched hosts)` : '';
-      return toolText((evs.map(formatEvent).join('\n') || 'no new events since the last drain') + dropNote, { count: evs.length, dropped, events: evs, watched });
+      // MON-3 on the all-hosts path too: name the watched-but-unprimed hosts
+      // so an empty drain there cannot read as "every watched host is quiet".
+      const unprimed = watched.filter((w) => !w.primed).map((w) => w.name);
+      const primeNote =
+        unprimed.length > 0
+          ? `\nNOTE: not yet primed (re-baselining; no events can be queued until a usable poll): ${unprimed.join(', ')}`
+          : '';
+      return toolText((evs.map(formatEvent).join('\n') || 'no new events since the last drain') + primeNote + dropNote, {
+        count: evs.length,
+        dropped,
+        events: evs,
+        watched,
+      });
     },
   );
 

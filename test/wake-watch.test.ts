@@ -126,4 +126,25 @@ describe('WakeWatch', () => {
     await sleep(700);
     expect(c.probes).toBe(before);
   });
+
+  it('refuses a watch beyond the cap without leaving a zombie entry behind', async () => {
+    // The cap refusal used to leave the rejected state in the map (drop() clears
+    // the timer and flips the status but does not delete), so power_status listed
+    // a watch that never sent anything and a later start() for the same MAC saw
+    // a stale non-watching record. The refusal must remove what it refused.
+    const { w } = make({ probe: () => false });
+    for (let i = 0; i < 32; i++) {
+      const mac = `AA-BB-CC-DD-EE-${String(i).padStart(2, '0')}`;
+      await w.start({ mac, address: ADDR, intervalMs: 250, timeoutMs: 60000 });
+    }
+    expect(w.list()).toHaveLength(32);
+    await expect(w.start({ mac: 'AA-BB-CC-DD-EE-F0', address: ADDR, intervalMs: 250, timeoutMs: 60000 })).rejects.toMatchObject({
+      code: 'BAD_ARGS',
+    });
+    // Exactly the 32 running watches remain; the refused MAC has no record at
+    // all, so power_status does not list a phantom and a retry starts clean.
+    expect(w.list()).toHaveLength(32);
+    expect(w.snapshot('AA-BB-CC-DD-EE-F0')).toBeNull();
+    w.dispose();
+  });
 });

@@ -147,6 +147,11 @@ export class WakeWatch {
     if (this.watches.size > MAX_WATCHES) {
       this.pruneFinished();
       if (this.watches.size > MAX_WATCHES) {
+        // Remove the rejected watch entirely: drop() only clears its timer and
+        // flips the status, so leaving it in the map would list a phantom
+        // "stopped" watch that never sent anything, and a retry for this MAC
+        // would start from a stale record.
+        this.watches.delete(hex);
         this.drop(state);
         throw new ControlError(
           'BAD_ARGS',
