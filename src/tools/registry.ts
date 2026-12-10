@@ -24,6 +24,9 @@ import { EventMonitor, describeEventSinkPolicy, type SystemEvent } from '../tran
 import { adminRoot, adbAvailable, adbBinInfo, adbExec, currentApp, deviceState, dumpUi, findUiNodes, getSetting, inputKey, inputSwipe, inputTap, inputText, knownKeyNames, launchApp, listApps, listDevices, listDir, mediaControl, nowPlaying, openUrl, putSetting, pullFile, pushFile, recordScreen, resolveKeyCode, runUiPreset, screencapPng, setTextField, UI_PRESETS } from '../transports/adb.js';
 import type { AppsScope, SettingsNs, UiNode, UiPreset, UiTarget } from '../transports/adb.js';
 import { decodeWinEventJson, defenderRealtimeSetCommand, defenderSignatureUpdateCommand, defenderStatusCommand, eventQueryCommand, extractJson, firewallAddRuleCommand, firewallRemoveRuleCommand, firewallSetProfileCommand, firewallStatusCommand, isSelfSeverService, serviceChangeCommand, serviceStatusCommand, updateStatusCommand, updateTriggerCommand } from '../transports/windows.js';
+import { DAY_MS, loadRegistry } from '../keys/state.js';
+import { createSshAdapters, psSshdAuthKeysPath, rotateForce, type RotateOutcome } from '../keys/rotate.js';
+import { purgeDue, type PurgeOutcome } from '../keys/purge.js';
 
 // When a PowerShell command run over ssh fails, stderr can carry the echoed
 // script, the CLIXML framing a redirected Write-Error produces, and the real
@@ -86,6 +89,70 @@ export function outputPreview(res: { stdout: string; stderr: string; code: numbe
     parts.push(`stdout: ${take(so)}`);
   }
   return parts.length ? `\n${parts.join('\n')}` : '';
+}
+
+// key_rotate result shaping: every outcome is reported as measured, and the
+// structured payload carries the engine outcome verbatim — a skipped,
+// partial, or failed rotation is never presented as a completed one.
+function keyRotateResult(hostName: string, o: RotateOutcome): CallToolResult {
+  if (o.status === 'rotated') {
+    return toolText(
+      `key_rotate: rotated ${hostName} to ${o.keyId}; the previous active key is retired with a 30-day purge window`,
+      { host: hostName, action: 'rotate', performed: true, outcome: o },
+    );
+  }
+  if (o.status === 'skipped-young') {
+    return toolText(
+      `key_rotate: skipped ${hostName} — key ${o.keyId} is only ${o.ageDays}d old (rotate forces past the age gate, so this should not occur; reported honestly anyway)`,
+      { host: hostName, action: 'rotate', performed: false, outcome: o },
+    );
+  }
+  if (o.status === 'skipped-locked') {
+    return toolText(
+      `key_rotate: skipped ${hostName} — another rotation/purge holds ${o.lockPath}; nothing changed`,
+      { host: hostName, action: 'rotate', performed: false, outcome: o },
+    );
+  }
+  if (o.status === 'skipped-unmanaged') {
+    return toolText(`key_rotate: skipped ${hostName} — ${o.reason}`, { host: hostName, action: 'rotate', performed: false, outcome: o });
+  }
+  return toolText(
+    `key_rotate: FAILED ${hostName} at ${o.phase}: ${o.error}${o.orphanLineLeft ? ' — an orphan line may remain in the remote authorized_keys (flagged)' : ''}`,
+    { host: hostName, action: 'rotate', performed: false, outcome: o },
+  );
+}
+
+function keyPurgeResult(hostName: string, o: PurgeOutcome): CallToolResult {
+  if (o.status === 'purged') {
+    return toolText(
+      `key_rotate purge ${hostName}: ` + o.entries.map((e) => `${e.file} (${e.result})`).join(', '),
+      { host: hostName, action: 'purge', performed: true, outcome: o },
+    );
+  }
+  if (o.status === 'partial') {
+    const bad = o.entries.filter((e) => e.result === 'failed');
+    const good = o.entries.filter((e) => e.result !== 'failed');
+    return toolText(
+      `key_rotate purge ${hostName}: PARTIAL — failed: ${bad.map((e) => `${e.file}: ${e.phase}: ${e.detail}`).join('; ') || 'none'}; done: ${good.map((e) => `${e.file} (${e.result})`).join(', ') || 'none'}`,
+      { host: hostName, action: 'purge', performed: true, outcome: o },
+    );
+  }
+  if (o.status === 'nothing-due') {
+    return toolText(
+      `key_rotate purge ${hostName}: nothing due — retired keys stay authorized until their purgeAt passes`,
+      { host: hostName, action: 'purge', performed: false, outcome: o },
+    );
+  }
+  if (o.status === 'skipped-locked') {
+    return toolText(
+      `key_rotate purge ${hostName}: skipped — another rotation/purge holds ${o.lockPath}; nothing changed`,
+      { host: hostName, action: 'purge', performed: false, outcome: o },
+    );
+  }
+  if (o.status === 'skipped-unmanaged') {
+    return toolText(`key_rotate purge ${hostName}: skipped — ${o.reason}`, { host: hostName, action: 'purge', performed: false, outcome: o });
+  }
+  return toolText(`key_rotate purge ${hostName}: FAILED at ${o.phase}: ${o.error}`, { host: hostName, action: 'purge', performed: false, outcome: o });
 }
 
 interface RdpSessionState {
@@ -2024,6 +2091,67 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         `host_shutdown ${h.name}: "${pw.command}" issued; ${exitLabel(pw.result)} -- the box powers off; reach it again only by rebooting it on site. ${pw.note}`,
         { host: h.name, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note },
       );
+    },
+  );
+
+  // ------------------------------------------------------- key rotation ----
+  p.define(
+    'key_rotate',
+    'Inspect or drive control-mcp managed SSH key rotation for one host. status: read-only lineage table (no connection is made). rotate: force a rotation now — ignores the 7-day age gate, injects the new public key remotely, and verifies with a real authentication attempt before any local commit. purge: remove retired keys past their retention window from the remote authorized_keys and the local lineage (respects purgeAt; the force variant is deliberately not exposed). Results are reported as measured: a skipped, partial, or failed rotation is never presented as a completed one.',
+    {
+      host: z.string().describe('Host name / keys-registry id, e.g. "x1-sshd"'),
+      action: z.enum(['status', 'rotate', 'purge']).describe('status = lineage table (read-only); rotate = force rotation; purge = purge due retired keys'),
+    },
+    async ({ host, action }) => {
+      if (action === 'status') {
+        let reg;
+        try {
+          reg = loadRegistry(host);
+        } catch (err) {
+          const m = err instanceof Error ? err.message : String(err);
+          return toolText(`key_rotate status ${host}: registry unreadable (${m})`, { host, action, managed: false, error: m });
+        }
+        if (!reg) {
+          return toolText(`key_rotate status ${host}: no key registry — this host is not under rotation management`, { host, action, managed: false });
+        }
+        const nowMs = Date.now();
+        const rows = reg.lineage.map((e) => ({
+          file: e.file,
+          status: e.status,
+          active: e.file === reg.active,
+          createdAt: e.createdAt,
+          ageDays: Math.round(((nowMs - Date.parse(e.createdAt)) / DAY_MS) * 10) / 10,
+          comment: e.comment,
+          retiredAt: e.retiredAt === undefined ? null : new Date(e.retiredAt).toISOString(),
+          purgeAt: e.purgeAt === undefined ? null : new Date(e.purgeAt).toISOString(),
+          purgedAt: e.purgedAt === undefined ? null : new Date(e.purgedAt).toISOString(),
+          pubBlob: `${e.pubBlob.slice(0, 16)}…`,
+        }));
+        return toolText(
+          `key_rotate status ${host}: active=${reg.active}; ` +
+            rows.map((r) => `${r.file} [${r.status}${r.active ? '*' : ''}] age=${r.ageDays}d purgeAt=${r.purgeAt ?? '-'}`).join('; '),
+          { host, action, managed: true, active: reg.active, lineage: rows },
+        );
+      }
+      // rotate / purge need a live channel to the host: resolve it, then build
+      // one-shot adapters (never the pooled transport — see keys/rotate.ts).
+      const h = p.requireHost(host);
+      const ssh = h.ssh;
+      const pkp = ssh?.privateKeyPath;
+      const user = ssh?.user;
+      if (!pkp || !user) {
+        return toolText(
+          `key_rotate ${action} ${h.name}: not rotation-managed — the host needs ssh.user and ssh.privateKeyPath inside its keys dir (set via host_remember)`,
+          { host: h.name, action, performed: false },
+        );
+      }
+      const adapters = createSshAdapters({ address: h.address, port: ssh?.port ?? 22, username: user, privateKeyPath: pkp });
+      if (action === 'rotate') {
+        const outcome = await rotateForce({ hostName: host, privateKeyPath: pkp, remoteAuthKeysPath: psSshdAuthKeysPath() }, adapters);
+        return keyRotateResult(h.name, outcome);
+      }
+      const outcome = await purgeDue({ hostName: host, remoteAuthKeysPath: psSshdAuthKeysPath() }, adapters);
+      return keyPurgeResult(h.name, outcome);
     },
   );
 
