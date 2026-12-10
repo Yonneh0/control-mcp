@@ -149,6 +149,36 @@ describe('HostStore', () => {
     expect(store.get('from-config')?.source).toBe('config');
   });
 
+  it('never prunes pinned entries, however old', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'keeper', address: '192.0.2.1', pinned: true });
+    clock += 400 * 24 * 60 * 60 * 1000;
+    expect(store.prune()).toEqual([]);
+    expect(store.get('keeper')?.pinned).toBe(true);
+  });
+
+  it('honors a per-entry retention window over the store-wide one', () => {
+    const store = new HostStore(path, { now, pruneAfterDays: 30 });
+    store.upsert({ name: 'short', address: '192.0.2.1', retentionDays: 2 });
+    store.upsert({ name: 'long', address: '192.0.2.2' });
+    clock += 3 * 24 * 60 * 60 * 1000;
+    expect(store.prune()).toEqual(['short']);
+    expect(store.get('long')?.name).toBe('long');
+  });
+
+  it('keeps pinned/retention across updates that omit them, and across reloads', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'keep', address: '192.0.2.1', pinned: true, retentionDays: 7 });
+    store.upsert({ name: 'keep', address: '192.0.2.1', os: 'linux', hostname: 'keep-host' });
+    store.upsert({ name: 'keep', address: '192.0.2.1' });
+    expect(store.get('keep')).toMatchObject({ pinned: true, retentionDays: 7, os: 'linux', hostname: 'keep-host' });
+    store.upsert({ name: 'keep', pinned: false });
+    expect(store.get('keep')?.pinned).toBe(false);
+    store.save();
+    const reloaded = new HostStore(path, { now });
+    expect(reloaded.get('keep')).toMatchObject({ pinned: false, retentionDays: 7 });
+  });
+
   it('toResolvedHost fills transport defaults honestly', () => {
     const store = new HostStore(path, { now });
     store.upsert({ name: 'plain', address: '192.0.2.7' });

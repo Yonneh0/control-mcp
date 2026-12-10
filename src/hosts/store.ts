@@ -53,6 +53,10 @@ export interface HostEntry {
   /** Last reachability probe, whatever the outcome. */
   lastProbe?: number;
   lastReachable?: boolean;
+  /** Pinned entries are exempt from decay pruning; host_remember/host_forget manage them. */
+  pinned?: boolean;
+  /** Per-entry decay window in days; overrides the store-wide retention when set. */
+  retentionDays?: number;
   source: 'config' | 'runtime' | 'tool';
 }
 
@@ -80,7 +84,7 @@ export class HostStore {
   readonly path: string;
   private entries = new Map<string, HostEntry>();
   private now: () => number;
-  private pruneAfterDays: number;
+  readonly pruneAfterDays: number;
 
   constructor(path: string, opts: HostStoreOptions = {}) {
     this.path = path;
@@ -148,6 +152,11 @@ export class HostStore {
       lastSeen: num(o.lastSeen),
       lastProbe: num(o.lastProbe),
       lastReachable: typeof o.lastReachable === 'boolean' ? o.lastReachable : undefined,
+      pinned: typeof o.pinned === 'boolean' ? o.pinned : undefined,
+      retentionDays: (() => {
+        const r = num(o.retentionDays);
+        return r !== undefined && r > 0 ? Math.floor(r) : undefined;
+      })(),
       source: o.source === 'config' || o.source === 'runtime' || o.source === 'tool' ? o.source : 'tool',
     };
   }
@@ -202,6 +211,15 @@ export class HostStore {
       alternateAddresses: [...new Set([...base.alternateAddresses, ...(patch.alternateAddresses ?? [])])],
       ssh: { ...base.ssh, ...patch.ssh },
       source: patch.source ?? base.source,
+      // Explicit "do not clobber with undefined" for every optional field: an
+      // update that omits one must keep what was there before.
+      os: patch.os !== undefined ? patch.os : base.os,
+      rdp: patch.rdp !== undefined ? patch.rdp : base.rdp,
+      hostname: patch.hostname !== undefined ? patch.hostname : base.hostname,
+      lanIp: patch.lanIp !== undefined ? patch.lanIp : base.lanIp,
+      mac: patch.mac !== undefined ? patch.mac : base.mac,
+      pinned: patch.pinned !== undefined ? patch.pinned : base.pinned,
+      retentionDays: patch.retentionDays !== undefined ? patch.retentionDays : base.retentionDays,
     };
     if (!merged.firstSeen) merged.firstSeen = this.now();
     this.entries.set(this.key(name), merged);
@@ -224,11 +242,17 @@ export class HostStore {
     return true;
   }
 
-  /** Drop entries untouched for longer than the retention window. Returns names. */
+  /**
+   * Drop entries untouched for longer than their retention window. Pinned
+   * entries are exempt; an entry's own retentionDays overrides the store-wide
+   * window. Returns the removed names.
+   */
   prune(days: number = this.pruneAfterDays): string[] {
-    const cutoff = this.now() - days * DAY_MS;
     const removed: string[] = [];
     for (const [key, e] of this.entries) {
+      if (e.pinned) continue;
+      const window = e.retentionDays ?? days;
+      const cutoff = this.now() - window * DAY_MS;
       const last = e.lastSeen ?? e.lastProbe ?? e.firstSeen;
       if (last < cutoff) {
         this.entries.delete(key);

@@ -63,9 +63,13 @@ Nothing is asserted that was not observed:
   LAN IP/MAC plus a fresh short TCP probe of the ssh port, an honest power
   implication, and days-since-last-contact. Read-only; `host=` narrows to one entry.
 - `host_remember` / `host_forget` — register or drop a registry entry without
-  touching config.toml or restarting the server (address required; optional name,
-  aliases, os, ssh user/port/key-path/password-**env-name**, observed hostname/LAN
-  IP/MAC). Secret *values* are never stored, only references.
+  touching config.toml or restarting the server. New entries default to
+  **pinned** (kept until `host_forget`); pass `pinned=false` to put one on the
+  decay schedule, and `retentionDays` for a per-entry window. Updating an
+  existing entry needs only its name (or alias/address) plus the fields that
+  change — omitted fields are kept. Fields: address, name, aliases, os, ssh
+  user/port/key-path/password-**env-name** (never the secret), observed
+  hostname/LAN IP/MAC, pinned, retentionDays.
 - `host_status` — probes one host over every configured interface: ping on each
   address, SSH handshake, TCP/3389, and (for a declared Windows RDP account) the
   live policy probe. Returns a per-interface verdict plus the RDP verdict with its
@@ -342,7 +346,10 @@ config entries are merged in at startup without clobbering runtime-observed
 facts, and any host you simply *reference* (`host="user@address"` on any host
 tool, or `host_remember`) is added automatically, tracked with last-seen/
 reachability, and pruned after 30 days unseen — no config edit and no restart
-required. Missing or invalid config is no longer fatal: the server starts with
+required. Pinned entries (`host_remember` defaults new entries to pinned) are
+exempt from pruning; unpinned entries decay on the store-wide window
+(`CONTROL_MCP_HOST_RETENTION_DAYS`, default 30) or their own `retentionDays`.
+Missing or invalid config is no longer fatal: the server starts with
 the store alone. Secret values are never stored, only references (key paths,
 `passwordEnv` variable names).
 

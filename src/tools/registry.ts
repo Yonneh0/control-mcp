@@ -188,7 +188,13 @@ export function createPipeline(
   // Sticky host registry: config.toml is only a seed; membership and observed
   // facts live in the store so adding a machine needs no config edit and no
   // restart. Reachability bookkeeping rides on every ssh call and every probe.
-  const store = new HostStore(opts.hostsPath ?? defaultHostsPath(), { now: opts.now });
+  const store = new HostStore(opts.hostsPath ?? defaultHostsPath(), {
+    now: opts.now,
+    pruneAfterDays: (() => {
+      const env = Number.parseInt(process.env.CONTROL_MCP_HOST_RETENTION_DAYS ?? '', 10);
+      return Number.isFinite(env) && env > 0 ? env : undefined;
+    })(),
+  });
   if (cfg) {
     store.seedFromConfig(cfg.hosts);
     store.save();
@@ -435,26 +441,34 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           { hosts: [] },
         );
       }
-      const summary = entries.map((e) => ({
-        name: e.name,
-        address: e.address,
-        alternateAddresses: e.alternateAddresses,
-        aliases: e.aliases,
-        os: e.os ?? null,
-        hostname: e.hostname ?? null,
-        lanIp: e.lanIp ?? null,
-        mac: e.mac ?? null,
-        sshUser: e.ssh?.user ?? null,
-        sshPort: e.ssh?.port ?? 22,
-        sshCredentialRef: e.ssh?.privateKeyPath ?? (e.ssh?.passwordEnv ? `env:${e.ssh.passwordEnv}` : null),
-        rdpConfigured: Boolean(e.rdp),
-        source: e.source,
-        lastSeen: e.lastSeen ?? null,
-        lastReachable: e.lastReachable ?? null,
-      }));
+      const summary = entries.map((e) => {
+        const last = e.lastSeen ?? e.lastProbe ?? e.firstSeen;
+        const ageDays = (Date.now() - last) / 86400000;
+        const window = e.retentionDays ?? store.pruneAfterDays;
+        return {
+          name: e.name,
+          address: e.address,
+          alternateAddresses: e.alternateAddresses,
+          aliases: e.aliases,
+          os: e.os ?? null,
+          hostname: e.hostname ?? null,
+          lanIp: e.lanIp ?? null,
+          mac: e.mac ?? null,
+          sshUser: e.ssh?.user ?? null,
+          sshPort: e.ssh?.port ?? 22,
+          sshCredentialRef: e.ssh?.privateKeyPath ?? (e.ssh?.passwordEnv ? `env:${e.ssh.passwordEnv}` : null),
+          rdpConfigured: Boolean(e.rdp),
+          source: e.source,
+          pinned: e.pinned === true,
+          retentionDays: e.pinned === true ? null : (e.retentionDays ?? store.pruneAfterDays),
+          daysUntilDecay: e.pinned === true ? null : Math.max(0, Math.ceil(window - ageDays)),
+          lastSeen: e.lastSeen ?? null,
+          lastReachable: e.lastReachable ?? null,
+        };
+      });
       return toolText(
         summary
-          .map((h) => `${h.name} ${h.address} os=${h.os ?? '?'} ssh-user=${h.sshUser ?? '-'} source=${h.source} lastSeen=${h.lastSeen ? new Date(h.lastSeen).toISOString() : 'never'} reachable=${h.lastReachable ?? 'unknown'}`)
+          .map((h) => `${h.name} ${h.address} os=${h.os ?? '?'} ssh-user=${h.sshUser ?? '-'} source=${h.source} ${h.pinned ? 'pinned' : `decays in ${h.daysUntilDecay}d`} lastSeen=${h.lastSeen ? new Date(h.lastSeen).toISOString() : 'never'} reachable=${h.lastReachable ?? 'unknown'}`)
           .join('\n'),
         { hosts: summary },
       );
@@ -493,6 +507,8 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
             credsRecorded: Boolean(e.ssh?.privateKeyPath || e.ssh?.passwordEnv || e.ssh?.user),
             sshReachableNow: sshOpen,
             power: sshOpen ? 'reachable (ssh port answered; power on implied)' : 'unreachable (power state not measured)',
+            pinned: e.pinned === true,
+            retentionDays: e.pinned === true ? null : (e.retentionDays ?? store.pruneAfterDays),
             lastSeen: e.lastSeen ? new Date(e.lastSeen).toISOString() : null,
             daysSinceContact: Math.round((Date.now() - last) / 86400000),
             source: e.source,
@@ -511,10 +527,10 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'host_remember',
-    'Register or update a sticky host entry without touching config.toml or restarting: address (required), optional name/aliases, os, ssh user/port/key-path/password-ENV-NAME (never the secret), observed hostname/LAN IP/MAC. Later host-scoped calls resolve by name, address, or alias.',
+    'Register or update a sticky host entry without touching config.toml or restarting: address (required only when creating), optional name/aliases, os, ssh user/port/key-path/password-ENV-NAME (never the secret), observed hostname/LAN IP/MAC, and retention policy. NEW entries default to pinned=true (kept until host_forget); pass pinned=false to put them on the decay schedule (global 30 days unless retentionDays overrides). Updating an existing entry: omit address and pass name (or an alias/address) plus whichever fields change; omitted fields are kept. Later host-scoped calls resolve by name, address, or alias.',
     {
-      address: z.string().min(1).describe('IP or hostname of the machine'),
-      name: z.string().optional().describe('Canonical name (default: sanitized address)'),
+      address: z.string().min(1).optional().describe('IP or hostname; required to create a new entry'),
+      name: z.string().optional().describe('Canonical name (default: sanitized address when creating)'),
       aliases: z.array(z.string()).optional(),
       os: z.enum(['windows', 'linux']).optional(),
       user: z.string().optional().describe('ssh user'),
@@ -525,12 +541,23 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       lanIp: z.string().optional(),
       mac: z.string().optional(),
       alternateAddresses: z.array(z.string()).optional(),
+      pinned: z.boolean().optional().describe('true = exempt from decay pruning (default for new entries); false = decays per retentionDays/global window'),
+      retentionDays: z.number().int().min(1).max(3650).optional().describe('Per-entry decay window in days (default: store-wide window, 30)'),
     },
     (args) => {
-      const name = args.name?.trim() || sanitizeHostName(args.address);
+      const existing = (args.name ? store.get(args.name) : undefined) ?? (args.address ? store.get(args.address) : undefined);
+      if (!existing && !args.address) {
+        return toolError(
+          'BAD_ARGS',
+          'host_remember needs address= to create a new entry; to update an existing one pass name= (or an alias/address) instead',
+          { knownHosts: store.all().map((e) => e.name) },
+          'call host_list to see known entries, then host_remember(name=..., ...) to update one',
+        );
+      }
+      const name = args.name?.trim() || existing?.name || sanitizeHostName(args.address ?? '');
       const entry = store.upsert({
         name,
-        address: args.address.trim(),
+        ...(args.address ? { address: args.address.trim() } : {}),
         aliases: args.aliases,
         os: args.os,
         ssh: {
@@ -543,11 +570,16 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         lanIp: args.lanIp,
         mac: args.mac,
         alternateAddresses: args.alternateAddresses,
+        pinned: args.pinned !== undefined ? args.pinned : existing ? existing.pinned : true,
+        retentionDays: args.retentionDays,
         source: 'tool',
       });
       store.save();
+      const policy = entry.pinned
+        ? 'pinned (kept until host_forget)'
+        : `decaying after ${entry.retentionDays ?? 'store-wide'} day(s) without contact`;
       return toolText(
-        `remembered ${entry.name} -> ${entry.address} (user=${entry.ssh?.user ?? '-'}, port=${entry.ssh?.port ?? 22}, os=${entry.os ?? 'unknown'}); ${store.all().length} known host(s)`,
+        `${existing ? 'updated' : 'remembered'} ${entry.name} -> ${entry.address} (user=${entry.ssh?.user ?? '-'}, port=${entry.ssh?.port ?? 22}, os=${entry.os ?? 'unknown'}); ${policy}; ${store.all().length} known host(s)`,
         { entry },
       );
     },
