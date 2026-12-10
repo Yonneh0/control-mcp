@@ -365,7 +365,8 @@ address = "192.0.2.10"
 os = "linux"                 # windows | linux
 
 [hosts.ssh]
-port = 22
+port = 22                     # optional: omitting it means "transport default at use
+                              # time", so a seed never overwrites a port recorded at runtime
 user = "deploy"
 privateKeyPath = "~/.ssh/id_ed25519"
 

@@ -310,8 +310,10 @@ export class HostStore {
     for (const h of hosts) {
       const existing = this.get(h.name) ?? this.get(h.address);
       // Only declare keys that are actually present: merging an explicit
-      // `undefined` would erase a runtime-recorded value.
-      const sshPatch: HostEntrySsh = { port: h.ssh.port, user: h.ssh.user };
+      // `undefined` would erase a runtime-recorded value (and an imputed
+      // schema default would erase it even harder).
+      const sshPatch: HostEntrySsh = { user: h.ssh.user };
+      if (h.ssh.port !== undefined) sshPatch.port = h.ssh.port;
       if (h.ssh.privateKeyPath !== undefined) sshPatch.privateKeyPath = h.ssh.privateKeyPath;
       if (h.ssh.passwordEnv !== undefined) sshPatch.passwordEnv = h.ssh.passwordEnv;
       const patch: Partial<HostEntry> = {
@@ -322,7 +324,12 @@ export class HostStore {
         ssh: sshPatch,
       };
       if (h.rdp) {
-        patch.rdp = { user: h.rdp.user, port: h.rdp.port, credentialTarget: h.rdp.credentialTarget, passwordEnv: h.rdp.passwordEnv };
+        patch.rdp = {
+          user: h.rdp.user,
+          ...(h.rdp.port !== undefined ? { port: h.rdp.port } : {}),
+          ...(h.rdp.credentialTarget ? { credentialTarget: h.rdp.credentialTarget } : {}),
+          ...(h.rdp.passwordEnv ? { passwordEnv: h.rdp.passwordEnv } : {}),
+        };
       }
       const entry = this.upsert(patch);
       entry.source = existing && existing.source !== 'config' ? existing.source : 'config';

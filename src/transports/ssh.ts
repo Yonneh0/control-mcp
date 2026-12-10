@@ -212,7 +212,7 @@ export class SshTransport {
     }
     const cfg: ConnectConfig = {
       host: address,
-      port: host.ssh.port,
+      port: host.ssh.port ?? 22,
       username: host.ssh.user,
       readyTimeout: 15000,
       keepaliveInterval: 15000,
@@ -262,7 +262,7 @@ export class SshTransport {
     // as "service down" (see probeResultFromError / classifySshState). The
     // handshake budget matches the real connect (15s), not the old 5s, so a
     // slow-but-healthy service is not cut off.
-    const tcp = await rawTcpOpen(address, host.ssh.port, 4000);
+    const tcp = await rawTcpOpen(address, host.ssh.port ?? 22, 4000);
     if (!tcp.open) return { ok: false, error: tcp.error ?? 'connect ETIMEDOUT', tcpOpen: false };
 
     const client = new Client();
@@ -280,7 +280,7 @@ export class SshTransport {
         });
         const cfg: ConnectConfig = {
           host: address,
-          port: host.ssh.port,
+          port: host.ssh.port ?? 22,
           username: host.ssh.user,
           readyTimeout: 12000,
         };

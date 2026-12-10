@@ -14,7 +14,7 @@ const MIN_OUT: HostConfig = {
   name: 'um780',
   address: '10.0.0.7',
   os: 'linux',
-  ssh: { port: 22, user: 'builder', privateKeyPath: '/home/builder/.ssh/id_ed25519' },
+  ssh: { user: 'builder', privateKeyPath: '/home/builder/.ssh/id_ed25519' },
   alternateAddresses: [],
   capabilities: { rdp: false },
 };
@@ -54,7 +54,7 @@ function rejectedPath(fn: () => unknown): string {
 }
 
 describe('HostSchema', () => {
-  it('accepts a minimal host and fills the ssh port with 22', () => {
+  it('accepts a minimal host and leaves an omitted ssh port unspecified', () => {
     expect(HostSchema.parse(MIN_IN)).toEqual(MIN_OUT);
   });
 
@@ -64,9 +64,9 @@ describe('HostSchema', () => {
     expect(host.capabilities).toEqual({ rdp: false });
   });
 
-  it('applies the rdp defaults 3389 and 1920x1080 from a user-only rdp block', () => {
+  it('applies the rdp width/height defaults from a user-only rdp block and leaves the port unspecified', () => {
     const host = HostSchema.parse({ ...MIN_IN, rdp: { user: 'operator' } });
-    expect(host.rdp).toEqual({ port: 3389, user: 'operator', width: 1920, height: 1080 });
+    expect(host.rdp).toEqual({ user: 'operator', width: 1920, height: 1080 });
   });
 
   it('treats the whole rdp block as optional', () => {
@@ -76,7 +76,7 @@ describe('HostSchema', () => {
   it('accepts the optional ssh password next to a key', () => {
     const host = HostSchema.parse({ ...MIN_IN, ssh: { ...MIN_IN.ssh, password: 'rotate-monthly' } });
     expect(host.ssh.password).toBe('rotate-monthly');
-    expect(host.ssh.port).toBe(22);
+    expect(host.ssh.port).toBeUndefined();
   });
 
   // privateKeyPath is no longer the required credential: any one of the three
@@ -88,7 +88,7 @@ describe('HostSchema', () => {
     });
     expect(host.ssh.passwordEnv).toBe('CONTROL_MCP_PW_UM780');
     expect(host.ssh.privateKeyPath).toBeUndefined();
-    expect(host.ssh.port).toBe(22);
+    expect(host.ssh.port).toBeUndefined();
   });
 
   it('accepts an ssh block whose only credential is an inline password', () => {
@@ -230,7 +230,7 @@ describe('ConfigSchema', () => {
       name: 'press-room',
       address: '192.168.4.20',
       os: 'windows',
-      ssh: { port: 22, user: 'builder', privateKeyPath: '/home/builder/.ssh/id_ed25519' },
+      ssh: { user: 'builder', privateKeyPath: '/home/builder/.ssh/id_ed25519' },
       alternateAddresses: [],
       capabilities: { rdp: false },
     });

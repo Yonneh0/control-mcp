@@ -8,7 +8,10 @@ const PasswordEnvSchema = z
 
 export const SshSchema = z
   .object({
-    port: z.number().int().min(1).max(65535).default(22),
+    // Optional on purpose: "omitted" must stay meaning "unspecified" so the
+    // config seed never overwrites a port recorded at runtime. Consumers fall
+    // back to 22 at use time.
+    port: z.number().int().min(1).max(65535).optional(),
     user: z.string().min(1),
     privateKeyPath: z.string().min(1).optional(),
     password: z.string().min(1).optional(),
@@ -28,7 +31,8 @@ export const SshSchema = z
 
 export const RdpSchema = z
   .object({
-    port: z.number().int().min(1).max(65535).default(3389),
+    // Same reasoning as ssh.port: omitted means unspecified, not 3389-in-the-store.
+    port: z.number().int().min(1).max(65535).optional(),
     user: z.string().min(1),
     domain: z.string().min(1).optional(),
     credentialTarget: z.string().min(1).optional(),

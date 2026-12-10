@@ -617,11 +617,11 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           : st === 'auth'
             ? `ssh: LISTENING but not authenticated (user=${status.ssh.user}): the port is open and the daemon answered; fix the key/password, the host is up`
             : st === 'listening'
-              ? `ssh: LISTENING — :${h.ssh.port} is open and the daemon answered, but the SSH handshake did not complete (the service is still starting up, or a key-exchange/host-key algorithm mismatch). The box is UP and the service is answering — do NOT wake it; retry shortly, and treat it as a config problem only if it persists`
+              ? `ssh: LISTENING — :${h.ssh.port ?? 22} is open and the daemon answered, but the SSH handshake did not complete (the service is still starting up, or a key-exchange/host-key algorithm mismatch). The box is UP and the service is answering — do NOT wake it; retry shortly, and treat it as a config problem only if it persists`
               : st === 'refused'
-              ? `ssh: NOT LISTENING — the host is UP (it answered and refused the TCP connect on :${h.ssh.port}); the SSH service is stopped or not started yet (common seconds after boot). Do NOT try to wake this box`
+              ? `ssh: NOT LISTENING — the host is UP (it answered and refused the TCP connect on :${h.ssh.port ?? 22}); the SSH service is stopped or not started yet (common seconds after boot). Do NOT try to wake this box`
               : st === 'filtered'
-                ? `ssh: NO RESPONSE — the host answers ping but :${h.ssh.port} timed out/reset (service down or firewalled-to-drop). The box itself is reachable`
+                ? `ssh: NO RESPONSE — the host answers ping but :${h.ssh.port ?? 22} timed out/reset (service down or firewalled-to-drop). The box itself is reachable`
                 : st === 'down'
                   ? `ssh: host not reachable — no interface answered ping (likely powered off or off-network); this is the case WoL is for`
                   : `ssh: probe error: ${status.ssh.error ?? 'unknown'}`;

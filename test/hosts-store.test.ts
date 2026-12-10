@@ -179,6 +179,23 @@ describe('HostStore', () => {
     expect(reloaded.get('keep')).toMatchObject({ pinned: false, retentionDays: 7 });
   });
 
+  it('seeds config without clobbering a runtime-recorded ssh port, but honours a declared one', () => {
+    const store = new HostStore(path, { now });
+    store.upsert({ name: 'n1', address: '192.0.2.10', ssh: { port: 2202, user: 'ops' } });
+    const portless: HostConfig = {
+      name: 'n1',
+      address: '192.0.2.10',
+      os: 'linux',
+      ssh: { user: 'ops' },
+      alternateAddresses: [],
+      capabilities: { rdp: false },
+    } as HostConfig;
+    store.seedFromConfig([portless]);
+    expect(store.get('n1')?.ssh?.port).toBe(2202);
+    store.seedFromConfig([{ ...portless, ssh: { user: 'ops', port: 22 } }]);
+    expect(store.get('n1')?.ssh?.port).toBe(22);
+  });
+
   it('toResolvedHost fills transport defaults honestly', () => {
     const store = new HostStore(path, { now });
     store.upsert({ name: 'plain', address: '192.0.2.7' });

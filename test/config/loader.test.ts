@@ -39,7 +39,7 @@ const MIN_PARSED: ControlConfig = {
       name: 'um780',
       address: '10.0.0.7',
       os: 'linux',
-      ssh: { port: 22, user: 'builder', privateKeyPath: '/home/builder/.ssh/id_ed25519' },
+      ssh: { user: 'builder', privateKeyPath: '/home/builder/.ssh/id_ed25519' },
       alternateAddresses: [],
       capabilities: { rdp: false },
     },
@@ -54,7 +54,7 @@ const GOOD_PARSED: ControlConfig = {
       name: 'shop-floor',
       address: '10.0.0.7',
       os: 'linux',
-      ssh: { port: 22, user: 'builder', privateKeyPath: '/home/builder/.ssh/id_ed25519' },
+      ssh: { user: 'builder', privateKeyPath: '/home/builder/.ssh/id_ed25519' },
       alternateAddresses: ['10.0.0.9', '10.0.0.10'],
       capabilities: { rdp: false },
     },
@@ -62,9 +62,8 @@ const GOOD_PARSED: ControlConfig = {
       name: 'press-room',
       address: '192.168.4.20',
       os: 'windows',
-      ssh: { port: 22, user: 'operator', privateKeyPath: 'C:/Users/operator/.ssh/id_ed25519' },
+      ssh: { user: 'operator', privateKeyPath: 'C:/Users/operator/.ssh/id_ed25519' },
       rdp: {
-        port: 3389,
         user: 'operator',
         domain: 'CONTOSO',
         credentialTarget: 'TERMSRV/press-room',
@@ -150,7 +149,7 @@ passwordEnv = "CONTROL_MCP_PW_UM780"`),
     expect(rdp?.domain).toBe('CONTOSO');
     expect(rdp?.credentialTarget).toBe('TERMSRV/um780');
     expect(rdp?.passwordEnv).toBe('CONTROL_MCP_PW_UM780');
-    expect(rdp?.port).toBe(3389);
+    expect(rdp?.port).toBeUndefined();
     expect(rdp?.width).toBe(1920);
   });
 
@@ -171,7 +170,7 @@ passwordEnv = "CONTROL_MCP_PW_UM780"
     );
     expect(cfg.hosts[0].ssh.passwordEnv).toBe('CONTROL_MCP_PW_UM780');
     expect(cfg.hosts[0].ssh.privateKeyPath).toBeUndefined();
-    expect(cfg.hosts[0].ssh.port).toBe(22);
+    expect(cfg.hosts[0].ssh.port).toBeUndefined();
   });
 
   describe('refuses wrong shapes and names the offending key', () => {
