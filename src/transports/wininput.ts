@@ -11,7 +11,8 @@ export interface WindowInfo {
   height: number;
   visible: boolean;
   enabled: boolean;
-  pid: number;
+  /** null when GetWindowThreadProcessId reported failure — 0 would present an unmeasured value as a measured one. */
+  pid: number | null;
 }
 
 export const VK: Record<string, number> = {
@@ -143,7 +144,18 @@ let api: Record<string, any> | null = null;
 // user32 is loaded on first use so importing this module never touches the FFI layer.
 function ensureLoaded(): Record<string, any> {
   if (!api) {
-    const u = koffi.load('user32.dll');
+    let u: { func: (proto: string) => any };
+    try {
+      u = koffi.load('user32.dll');
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      throw new ControlError(
+        'CAPABILITY_UNAVAILABLE',
+        `user32.dll could not be loaded: ${why}`,
+        { cause: why },
+        'Window enumeration and injection bind user32.dll over FFI and need a machine that ships the Windows GUI libraries; from a host without them, use the SSH tools (exec, host_status), or the adb_* tools for Android devices.',
+      );
+    }
     api = {
       // EnumProc is registered before the EnumWindows prototype is parsed, so
       // the callback parameter resolves in the prototype string.
@@ -200,20 +212,27 @@ export function listWindows(opts: { includeInvisible?: boolean } = {}): WindowIn
     if (!a.GetWindowRect(hwnd, rect)) return true;
     const titleLen = a.GetWindowTextW(hwnd, titleBuf, 1024);
     const classLen = a.GetClassNameW(hwnd, classBuf, 256);
-    a.GetWindowThreadProcessId(hwnd, pidBuf);
+    // GetWindowThreadProcessId returns the thread id and 0 on failure; the pid
+    // out-param is only meaningful on success, so a failed lookup reports null
+    // rather than the 0 an untouched buffer would hold.
+    const tid = a.GetWindowThreadProcessId(hwnd, pidBuf);
     const x = rect.readInt32LE(0);
     const y = rect.readInt32LE(4);
     seen.push({
       hwnd,
-      title: titleLen > 1 ? titleBuf.toString('utf16le', 0, (titleLen - 1) * 2) : '',
-      className: classLen > 1 ? classBuf.toString('utf16le', 0, (classLen - 1) * 2) : '',
+      // GetWindowTextW/GetClassNameW return the number of characters copied
+      // excluding the NUL, so the UTF-16 payload is len*2 bytes. Reading
+      // (len-1)*2 dropped the final character of every name, and a >1 guard
+      // dropped single-character names entirely.
+      title: titleLen >= 1 ? titleBuf.toString('utf16le', 0, titleLen * 2) : '',
+      className: classLen >= 1 ? classBuf.toString('utf16le', 0, classLen * 2) : '',
       x,
       y,
       width: rect.readInt32LE(8) - x,
       height: rect.readInt32LE(12) - y,
       visible: visible === true,
       enabled: enabled === true,
-      pid: pidBuf.readUInt32LE(0),
+      pid: tid ? pidBuf.readUInt32LE(0) : null,
     });
     return true;
   }, a.EnumCb);

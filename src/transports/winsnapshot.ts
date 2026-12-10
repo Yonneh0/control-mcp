@@ -9,36 +9,55 @@ export interface WindowShot {
   bgra: Buffer;
 }
 
+export type FfiLoader = (dll: string) => { func: (proto: string) => any };
+
 let api: Record<string, any> | null = null;
 
 // user32 and gdi32 are loaded on first use so importing this module never touches the FFI layer.
-function ensureLoaded(): Record<string, any> {
-  if (!api) {
-    const u = koffi.load('user32.dll');
-    const g = koffi.load('gdi32.dll');
-    api = {
-      GetWindowRect: u.func('int32 GetWindowRect(void*, void*)'),
-      PrintWindow: u.func('bool PrintWindow(void*, void*, uint32_t)'),
-      // gdi32.dll on this build does NOT export GetDC/ReleaseDC — binding them throws
-      // "Cannot find function 'GetDC'". CreateCompatibleDC(NULL) is the verified path.
-      CreateCompatibleDC: g.func('void* CreateCompatibleDC(void*)'),
-      CreateCompatibleBitmap: g.func('void* CreateCompatibleBitmap(void*, int32_t, int32_t)'),
-      SelectObject: g.func('void* SelectObject(void*, void*)'),
-      DeleteObject: g.func('int32 DeleteObject(void*)'),
-      DeleteDC: g.func('int32 DeleteDC(void*)'),
-      // Real GDI signature has exactly 7 parameters (hdc, hbmp, uStartScan, cScanLines,
-      // lpvBits, lpbi, uUsage); an 8-parameter declaration makes koffi reject the call.
-      GetDIBits: g.func('int32 GetDIBits(void*, void*, uint32_t, uint32_t, void*, void*, uint32_t)'),
-    };
+// buildApi takes a loader so tests can inject a stubbed one; production passes koffi.load.
+function buildApi(load: FfiLoader): Record<string, any> {
+  let u: { func: (proto: string) => any };
+  let g: { func: (proto: string) => any };
+  try {
+    u = load('user32.dll');
+    g = load('gdi32.dll');
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    throw new ControlError(
+      'CAPABILITY_UNAVAILABLE',
+      `user32.dll/gdi32.dll could not be loaded: ${why}`,
+      { cause: why },
+      'These capture tools bind the Windows GUI libraries (user32.dll, gdi32.dll) over FFI and need a machine that ships them; on a host without the GUI subsystem, use the SSH tools (exec, host_status) instead.',
+    );
   }
+  return {
+    GetWindowRect: u.func('int32 GetWindowRect(void*, void*)'),
+    PrintWindow: u.func('bool PrintWindow(void*, void*, uint32_t)'),
+    // gdi32.dll on this build does NOT export GetDC/ReleaseDC — binding them throws
+    // "Cannot find function 'GetDC'". CreateCompatibleDC(NULL) is the verified path.
+    CreateCompatibleDC: g.func('void* CreateCompatibleDC(void*)'),
+    CreateCompatibleBitmap: g.func('void* CreateCompatibleBitmap(void*, int32_t, int32_t)'),
+    SelectObject: g.func('void* SelectObject(void*, void*)'),
+    DeleteObject: g.func('int32 DeleteObject(void*)'),
+    DeleteDC: g.func('int32 DeleteDC(void*)'),
+    // Real GDI signature has exactly 7 parameters (hdc, hbmp, uStartScan, cScanLines,
+    // lpvBits, lpbi, uUsage); an 8-parameter declaration makes koffi reject the call.
+    GetDIBits: g.func('int32 GetDIBits(void*, void*, uint32_t, uint32_t, void*, void*, uint32_t)'),
+  };
+}
+
+function ensureLoaded(): Record<string, any> {
+  if (!api) api = buildApi(koffi.load as unknown as FfiLoader);
   return api;
 }
 
-export function captureWindow(hwnd: number): WindowShot {
+export function captureWindow(hwnd: number, load?: FfiLoader): WindowShot {
   if (!Number.isInteger(hwnd) || hwnd < 1 || hwnd > 0xffffffff) {
     throw new ControlError('BAD_ARGS', 'invalid window handle: hwnd must be an integer in 1..0xffffffff', { hwnd }, 'Re-enumerate windows and pass a live handle.');
   }
-  const a = ensureLoaded();
+  // Injected loaders build a fresh api per call (test isolation); production
+  // uses the module-cached api.
+  const a = load ? buildApi(load) : ensureLoaded();
   const rect = Buffer.alloc(16);
   if (!a.GetWindowRect(hwnd, rect)) {
     throw new ControlError('REMOTE_ERROR', 'GetWindowRect failed: the window handle is stale or the window was destroyed', { hwnd }, 'Re-enumerate windows and retry with a current handle.');
@@ -76,8 +95,21 @@ export function captureWindow(hwnd: number): WindowShot {
     bmi.writeUInt16LE(32, 14);
     const bgra = Buffer.alloc(width * height * 4);
     // GDI signature: (hdc, hbmp, uStartScan, cScanLines, lpvBits, lpbi, uUsage).
-    if (!a.GetDIBits(memDc, bmp, 0, height, bgra, bmi, 0)) {
+    // GetDIBits returns the number of scanlines converted; fewer than height
+    // means the frame is partial. Refuse instead of trimming: a silently
+    // shortened image is exactly the optimistic outcome the honesty contract
+    // exists to stop, and a partial image is not evidence of what was on screen.
+    const scanned = a.GetDIBits(memDc, bmp, 0, height, bgra, bmi, 0);
+    if (!scanned) {
       throw new ControlError('REMOTE_ERROR', 'GetDIBits failed: GDI could not read the bitmap bits from the memory DC', { hwnd, width, height }, 'Check that the target window still exists and retry; if it persists, verify the 32bpp BITMAPINFOHEADER path.');
+    }
+    if (scanned < height) {
+      throw new ControlError(
+        'REMOTE_ERROR',
+        `GetDIBits converted only ${scanned} of ${height} scanlines: refusing the capture instead of returning a trimmed image — a partial screenshot is not evidence of what was on screen`,
+        { hwnd, width, height, scanned },
+        'Retry once the window has stopped animating or resizing; if it persists, the window may be rendering to a surface PrintWindow cannot fully read.',
+      );
     }
     return { width, height, step: 4, bgra };
   } finally {
