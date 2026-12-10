@@ -82,6 +82,96 @@ export function sentinelFor(sessionId: string, seq: number): string {
   return `CTL_MCP_${s}_${seq}_END`;
 }
 
+// SSH-1: outer deadline for the channel/shell/sftp open callback. The
+// client-death guards inside exec() only attach from INSIDE the open
+// callback, so a server that accepts TCP but never acks the open (wedged
+// sshd, post-establishment NAT blackhole) would leave the caller pending
+// forever. Same bound as the connect readyTimeout in openConnectionInner.
+const CHANNEL_OPEN_TIMEOUT_MS = 15000;
+
+/**
+ * SSH-1: run one open op (exec/shell/sftp) under an OUTER deadline plus
+ * client-death guards covering the open callback itself (see
+ * CHANNEL_OPEN_TIMEOUT_MS). Every exit is classified as a PRE-SPAWN
+ * transport failure — no remote process was ever started — and explicitly
+ * never a mid-command connection loss:
+ *   - deadline expiry -> ControlError TIMEOUT, client destroyed;
+ *   - client error/close inside the window -> ControlError HOST_UNREACHABLE;
+ *   - the open callback's own error keeps the existing mapAuthError mapping.
+ * Exported for tests: the deadline/death paths are driven with fake clients
+ * and an injected short timeout. Error paths pass `undefined as T` — then()
+ * branches on err first, and val is meaningless when err is set (the single
+ * cast is confined to fail()).
+ */
+export function openChannel<T>(
+  client: Client,
+  // cb accepts `Error | null | undefined`: ssh2's own callbacks pass
+  // `undefined` for "no error", and the widened parameter keeps this cb
+  // assignable to ssh2's ClientCallback/ClientSFTPCallback types while the
+  // settle/then side keeps the stricter `Error | null` convention.
+  open: (cb: (err: Error | null | undefined, val: T) => void) => void,
+  then: (err: Error | null, val: T) => void,
+  timeoutMs: number = CHANNEL_OPEN_TIMEOUT_MS,
+): void {
+  let done = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settle = (err: Error | null, val: T): void => {
+    if (done) return;
+    done = true;
+    if (timer !== undefined) clearTimeout(timer);
+    client.removeListener('error', onError);
+    client.removeListener('close', onClose);
+    then(err, val);
+  };
+  const fail = (err: Error): void => settle(err, undefined as T);
+  function onError(e?: Error): void {
+    fail(
+      new ControlError(
+        'HOST_UNREACHABLE',
+        `SSH connection died while the channel was opening${e?.message ? ` (${e.message})` : ''}, before any remote process was started — this is a pre-spawn transport failure, not a mid-command connection loss`,
+        { phase: 'channel-open' },
+        'Retry the call; the host or its sshd stopped answering mid-handshake. Check the host is up and sshd is running (host_status gives a per-interface verdict).',
+      ),
+    );
+  }
+  function onClose(): void {
+    fail(
+      new ControlError(
+        'HOST_UNREACHABLE',
+        'SSH connection closed while the channel was opening, before any remote process was started — this is a pre-spawn transport failure, not a mid-command connection loss',
+        { phase: 'channel-open' },
+        'Retry the call; the host or its sshd stopped answering mid-handshake. Check the host is up and sshd is running (host_status gives a per-interface verdict).',
+      ),
+    );
+  }
+  timer = setTimeout(() => {
+    if (done) return;
+    try {
+      client.destroy();
+    } catch {
+      /* already dead — the deadline stands either way */
+    }
+    fail(
+      new ControlError(
+        'TIMEOUT',
+        `SSH channel open timed out after ${timeoutMs}ms: the connection was established but the server never acknowledged the channel open. No remote process was started — this is a pre-spawn transport failure, not a mid-command timeout`,
+        { phase: 'channel-open-timeout', timeoutMs },
+        'Retry the call. If it reproduces, check the sshd service state on the host and any NAT/firewall path between them — the socket may be blackholed.',
+      ),
+    );
+  }, timeoutMs);
+  client.on('error', onError);
+  client.on('close', onClose);
+  try {
+    open((err, val) => {
+      if (err) fail(mapAuthError(err));
+      else settle(null, val);
+    });
+  } catch (e) {
+    fail(e instanceof Error ? e : new Error(String(e)));
+  }
+}
+
 // The shell family a session's remote login uses. Windows OpenSSH defaults to
 // cmd.exe (no printf/$?/{ … ; }), so the completion marker must be phrased per
 // shell — a marker the shell cannot produce is the difference between "command
@@ -259,6 +349,11 @@ export class SshTransport {
       username: host.ssh.user,
       readyTimeout: 15000,
       keepaliveInterval: 15000,
+      // SSH-1 companion: the interval alone never kills a blackholed socket —
+      // ssh2 only gives up after keepaliveCountMax unacked keepalives, so
+      // without a cap an established-then-dead peer hangs around forever.
+      // 3 x 15s ≈ 45s to declare a dead peer.
+      keepaliveCountMax: 3,
       algorithms: undefined,
     };
     if (keyPath) cfg.privateKey = readFileSync(keyPath);
@@ -358,8 +453,11 @@ export class SshTransport {
         cleanup();
         resolve(r);
       };
-      client.exec(command, { env: { AI_AGENT: 'control-mcp' } }, (err, channel: ClientChannel) => {
-        if (err) return reject(mapAuthError(err));
+      openChannel<ClientChannel>(
+        client,
+        (cb) => client.exec(command, { env: { AI_AGENT: 'control-mcp' } }, cb),
+        (err, channel) => {
+        if (err) return reject(err); // pre-mapped by openChannel: open error, deadline, or client death
         const outChunks: Buffer[] = [];
         const errChunks: Buffer[] = [];
         let outLen = 0;
@@ -501,10 +599,14 @@ export class SshTransport {
   async openShell(host: ResolvedHost, address: string, cols = 120, rows = 40): Promise<ShellSession> {
     const client = await this.getConnection(host, address);
     const channel = await new Promise<ClientChannel>((resolve, reject) => {
-      client.shell({ cols, rows, term: 'dumb' }, (err, ch) => {
-        if (err) return reject(mapAuthError(err));
-        resolve(ch);
-      });
+      openChannel<ClientChannel>(
+        client,
+        (cb) => client.shell({ cols, rows, term: 'dumb' }, cb),
+        (err, ch) => {
+          if (err) return reject(err); // pre-mapped by openChannel: open error, deadline, or client death
+          resolve(ch);
+        },
+      );
     });
     const id = `sh-${++this.seq}`;
     const session: ShellSession = {
@@ -677,7 +779,12 @@ export class SshTransport {
   private getSftp(host: ResolvedHost, address: string): Promise<SFTPWrapper> {
     return new Promise((resolve, reject) => {
       this.getConnection(host, address).then(
-        (client) => client.sftp((err, sftp) => (err ? reject(mapAuthError(err)) : resolve(sftp))),
+        (client) =>
+          openChannel<SFTPWrapper>(
+            client,
+            (cb) => client.sftp(cb),
+            (err, sftp) => (err ? reject(err) : resolve(sftp)), // pre-mapped by openChannel: open error, deadline, or client death
+          ),
         reject,
       );
     });
