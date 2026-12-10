@@ -295,6 +295,24 @@ describe('failure handling', () => {
     expect(existsSync(join(s.keysDir, 'k002.ed25519'))).toBe(false);
     expect(existsSync(join(s.keysDir, 'k002.ed25519.pub'))).toBe(false);
   });
+
+  it('unreadable previous active key: refuses before any mutation (G0/QW-01)', async () => {
+    const s = setup(30 * DAY_MS);
+    // Make the active lineage file unreadable: a directory with the same name
+    // makes readFileSync throw (EISDIR/EPERM), standing in for an I/O fault.
+    const activeFile = join(s.keysDir, 'k001.ed25519');
+    rmSync(activeFile);
+    mkdirSync(activeFile);
+    const outcome = await rotateForce(s.ctx, s.adapters);
+    expect(outcome).toMatchObject({ status: 'failed', phase: 'commit' });
+    expect(outcome.status === 'failed' && outcome.error).toContain('unreadable');
+    // Nothing was mutated: no remote calls, remote file untouched, no new
+    // lineage files, and `current` still holds the previous material.
+    expect(s.remote.calls).toHaveLength(0);
+    expect(s.remote.files.get(REMOTE_PATH)).toBe(`${OLD_LINE}\n`);
+    expect(existsSync(join(s.keysDir, 'k002.ed25519'))).toBe(false);
+    expect(readFileSync(join(s.keysDir, 'current'), 'utf8')).toBe('OLD-PRIVATE-PEM');
+  });
 });
 
 describe('lock', () => {

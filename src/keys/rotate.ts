@@ -349,6 +349,25 @@ async function rotate(
       }
     }
 
+    // -- 4b. snapshot previous active key material BEFORE any mutation ------
+    // (G0/QW-01): capture `prevPrivate` up front so the commit phase can always
+    // restore `current` if a later step fails. If the active key exists but its
+    // file is unreadable, refuse the rotation before touching anything — we
+    // could not guarantee rollback otherwise. A first rotation has no prior
+    // active key, so prevPrivate stays null and there is nothing to restore.
+    let prevPrivate: string | null = null;
+    if (active2) {
+      try {
+        prevPrivate = readFileSync(join(keysDir, active2.file), 'utf8');
+      } catch (e) {
+        return {
+          status: 'failed',
+          phase: 'commit',
+          error: `previous active key file "${active2.file}" unreadable — cannot guarantee rollback of \`current\`: ${msg(e)}`,
+        };
+      }
+    }
+
     // -- 5. generate (memory only) ------------------------------------------
     const keyId = nextKeyId(keysDir);
     const privFile = join(keysDir, `${keyId}.ed25519`);
@@ -413,16 +432,9 @@ async function rotate(
         ...(orphan ? { orphanLineLeft: true } : {}),
       };
     }
-    // 8b. swap `current` (same-dir tmp + rename = atomic on NTFS). Snapshot the
-    //     previous active key's material first so a later failure can restore.
-    let prevPrivate: string | null = null;
-    if (active2) {
-      try {
-        prevPrivate = readFileSync(join(keysDir, active2.file), 'utf8');
-      } catch {
-        log(`previous active key file "${active2.file}" unreadable — cannot restore \`current\` if the commit fails`);
-      }
-    }
+    // 8b. swap `current` (same-dir tmp + rename = atomic on NTFS). `prevPrivate`
+    //     was snapshotted in step 4b (before any mutation), so a registry-save
+    //     failure below can always restore the previous key here.
     const tmpCurrent = `${currentFile}.ctl-${process.pid}-${now()}`;
     try {
       writeFileSync(tmpCurrent, pair.privatePem, 'utf8');
