@@ -1,0 +1,13 @@
+# build outputs
+build/
+out/
+CMakeUserPresets.json
+
+# vendored dependency tree (recreate with fetch-deps.ps1; too big for git)
+vendor/
+
+# local test artifacts
+test-runs/
+*.log
+# diagnostic /Zi build tree (Task 7 crash symbolication)
+build-zi/
