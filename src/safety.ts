@@ -149,6 +149,12 @@ function refuseLinux(): GuardVerdict {
 }
 
 // The screen that runs over a given command string (already one nesting level).
+// Segmentation runs on the RAW string, one norm() per segment: norm() collapses
+// \s+ (newlines included) to single spaces, so normalising the WHOLE command
+// first would fuse a newline-chained payload ("echo hi\nnet stop sshd") into
+// one segment beginning "echo hi", and every ^-anchored rule would miss it.
+// Per-segment norm keeps each segment's whitespace normalisation without
+// letting a newline erase the boundary between segments.
 function scanCommand(cmd: string, opts: GuardOptions): GuardVerdict {
   const c = norm(cmd);
   // Loose "names a transport service anywhere" test, used only to enable the
@@ -163,7 +169,7 @@ function scanCommand(cmd: string, opts: GuardOptions): GuardVerdict {
     // RDP-driven session, and stopping sshd severs the exec path regardless of
     // which transport carried this call here.
     const patterns = [...sshPatterns, ...rdpPatterns];
-    const segs = segments(c);
+    const segs = segments(cmd).map((s) => norm(s));
     for (const seg of segs) {
       for (const re of patterns) {
         if (re.test(seg)) return refuseWindows(opts.transport);
@@ -180,7 +186,7 @@ function scanCommand(cmd: string, opts: GuardOptions): GuardVerdict {
 
   if (opts.platform !== 'windows' && opts.transport === 'ssh') {
     const patterns = linuxStopPatterns();
-    const segs = segments(c);
+    const segs = segments(cmd).map((s) => norm(s));
     for (const seg of segs) {
       for (const re of patterns) {
         if (re.test(seg)) return refuseLinux();

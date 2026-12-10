@@ -317,10 +317,14 @@ describe('buildGlobCommand — linux', () => {
     expect(buildGlobCommand('linux', { root: '/', pattern: '*.log', filesOnly: true, maxResults: 5 })).toContain("-path '/*.log'");
   });
 
-  it('collapses ** to * because find -path spans slashes with *', () => {
-    expect(buildGlobCommand('linux', { root: '/srv', pattern: 'src/**/*.ts', filesOnly: true, maxResults: 5 })).toContain("-path '/srv/src/*.ts'");
-    // '**/' must also match zero directories, which a literal '*' between slashes would not
-    expect(buildGlobCommand('linux', { root: '/srv', pattern: 'a/**/b', filesOnly: true, maxResults: 5 })).toContain("-path '/srv/a/*b'");
+  it('collapses a star run to one * and keeps the separator (find -path spans slashes with *)', () => {
+    // find -path matches with fnmatch and no FNM_PATHNAME, so '*' already
+    // crosses '/'; a run of stars is one wildcard and the separators between
+    // runs stay. The old '**/'->'*' collapse ate the slash and produced a
+    // strictly broader language ('a/**/b' as 'a/*b' also matches 'a/xb',
+    // which the caller's pattern never matches).
+    expect(buildGlobCommand('linux', { root: '/srv', pattern: 'src/**/*.ts', filesOnly: true, maxResults: 5 })).toContain("-path '/srv/src/*/*.ts'");
+    expect(buildGlobCommand('linux', { root: '/srv', pattern: 'a/**/b', filesOnly: true, maxResults: 5 })).toContain("-path '/srv/a/*/b'");
     expect(buildGlobCommand('linux', { root: '/srv', pattern: 'a/**', filesOnly: true, maxResults: 5 })).toContain("-path '/srv/a/*'");
   });
 

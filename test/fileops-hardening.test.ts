@@ -221,9 +221,9 @@ describe('buildGlobCommand linux: argv reconstruction', () => {
     }
   });
 
-  it('collapses ** to * and joins root and pattern with exactly one slash', () => {
-    expect(findArgv(linuxGlob('/srv', 'src/**/*.ts'))[5]).toBe('/srv/src/*.ts');
-    expect(findArgv(linuxGlob('/srv/', 'a/**/b'))[5]).toBe('/srv/a/*b');
+  it('collapses a star run to one * (separators survive) and joins root and pattern with exactly one slash', () => {
+    expect(findArgv(linuxGlob('/srv', 'src/**/*.ts'))[5]).toBe('/srv/src/*/*.ts');
+    expect(findArgv(linuxGlob('/srv/', 'a/**/b'))[5]).toBe('/srv/a/*/b');
     expect(findArgv(linuxGlob('/', '*.log'))[5]).toBe('/*.log');
   });
 

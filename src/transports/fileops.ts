@@ -136,8 +136,11 @@ export function buildGlobCommand(os: OS, o: { root: string; pattern: string; fil
     // FullName, so the root is prefixed and '/' is read as '\' — otherwise a
     // Linux-style 'src/**/*.ts' would never match a Windows full path and the
     // tool would report "no matches" for a pattern that works on Linux. In
-    // -like, '*' spans separators exactly like find's -path, so '**' collapses
-    // the same way.
+    // -like, '*' spans separators exactly like find's -path, so a run of stars
+    // collapses to one. NOTE: unlike the linux branch, this still collapses
+    // '**/' to '*' (eating the separator: 'a/**/b' -> 'a\b') — a known
+    // over-broad carry-over kept byte-identical pending its own measurement
+    // (-like's separator translation interacts with the fix).
     const patternW = pattern.replace(/\*\*\//g, '*').replace(/\//g, '\\').replace(/\*+/g, '*');
     return psCommand(
       winResolveRoot(root) +
@@ -149,11 +152,14 @@ export function buildGlobCommand(os: OS, o: { root: string; pattern: string; fil
     );
   }
 
-  // GNU find's -path matches the WHOLE path and its '*' spans '/', so '**' is
-  // equivalent to '*' here: 'a/**/b' collapses to 'a/*b' (zero or more
-  // directories) and any run of stars collapses to one. Exactly one slash joins
-  // root and pattern (a trailing '/' on root would make '//pattern', which -path
-  // would not match).
+  // GNU find's -path matches the WHOLE path with fnmatch (no FNM_PATHNAME), so
+  // its '*' already spans '/' and any RUN of stars collapses to one. The
+  // separator BETWEEN star runs must survive: 'x**/y' -> 'x*/y'. The earlier
+  // revision also collapsed '**/' to '*', which ate the slash and produced
+  // 'x*y' — a strictly broader language than find's own reading of the caller's
+  // pattern ('x*y' matches 'xxy', which 'x**/y' never matches). Exactly one
+  // slash joins root and pattern (a trailing '/' on root would make
+  // '//pattern', which -path would not match).
   // A starting point whose first character is '-' is not a path to find: find parses
   // it as an option or predicate. Measured with GNU findutils: `find '-data' -type f
   // -path '-data/*'` → "unknown predicate `-data'" exit 1 (the directory exists but
@@ -164,7 +170,7 @@ export function buildGlobCommand(os: OS, o: { root: string; pattern: string; fil
   // -path pattern too, because -path must match the paths find actually prints.
   const start = root.startsWith('-') ? `./${root}` : root;
   const base = start.replace(/\/+$/, '');
-  const fullPath = `${base}/${pattern.replace(/\*\*\//g, '*').replace(/\*+/g, '*')}`;
+  const fullPath = `${base}/${pattern.replace(/\*+/g, '*')}`;
   // %T@ prints epoch seconds (fractional); \t separates it from %p, \0 ends the
   // record so paths containing newlines survive.
   return `find ${shq(start)}${o.filesOnly ? ' -type f' : ''} -path ${shq(fullPath)} -printf ${shq('%T@\\t%p\\0')} 2>/dev/null`;

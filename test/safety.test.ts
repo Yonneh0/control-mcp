@@ -73,6 +73,24 @@ describe('checkCommand', () => {
     { why: 'net.exe is the same controller as net', cmd: 'net.exe stop sshd', ctx: WINDOWS_SSH },
     { why: 'a base64 -EncodedCommand is decoded and screened too', cmd: 'powershell -NoProfile -EncodedCommand ' + Buffer.from('Stop-Service sshd', 'utf16le').toString('base64'), ctx: WINDOWS_SSH },
     { why: 'an undecodable -EncodedCommand is refused (fail closed)', cmd: 'powershell -NoProfile -EncodedCommand ' + Buffer.from([1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0]).toString('base64'), ctx: WINDOWS_SSH },
+    // D1 regression class: a separator chain must not hide a ^-anchored
+    // severing segment behind a benign statement. norm() collapses \s+
+    // INCLUDING newlines, so the gate segments the RAW command and normalises
+    // each segment; before that fix "echo hi\nnet stop sshd" normalised to
+    // one segment beginning "echo hi" and every ^-anchored rule missed it
+    // (measured: ALLOWED). The &&/;/| rows pin the separators that already
+    // survived norm, so a future reordering cannot regress them silently.
+    { why: 'a newline chain hides net stop sshd behind a benign statement', cmd: 'echo hi\nnet stop sshd', ctx: WINDOWS_SSH },
+    { why: 'a CRLF chain hides it likewise', cmd: 'echo hi\r\nnet stop sshd', ctx: WINDOWS_SSH },
+    { why: 'a newline-plus-indent chain hides sc stop sshd likewise', cmd: 'echo hi\n\tsc stop sshd', ctx: WINDOWS_SSH },
+    { why: 'an && chain with a benign first half still refuses', cmd: 'echo hi && net stop sshd', ctx: WINDOWS_SSH },
+    { why: 'a ; chain with a benign first half still refuses', cmd: 'echo hi; Stop-Service sshd', ctx: WINDOWS_SSH },
+    { why: 'a newline-chained pipeline still reaches the sink rule', cmd: 'echo hi\nGet-Service sshd | Stop-Service', ctx: WINDOWS_SSH },
+    { why: 'a newline chain hides systemctl stop sshd on the linux side', cmd: 'echo hi\nsystemctl stop sshd', ctx: LINUX_SSH },
+    { why: 'a CRLF chain hides systemctl restart ssh likewise', cmd: 'echo hi\r\nsystemctl restart ssh', ctx: LINUX_SSH },
+    { why: 'a ; chain with a benign first half still refuses on linux', cmd: 'echo hi; systemctl disable sshd', ctx: LINUX_SSH },
+    { why: 'an && chain with a benign first half still refuses on linux', cmd: 'echo hi && pkill sshd', ctx: LINUX_SSH },
+    { why: 'a newline-chained bare sink trips the sink rule when the service is named', cmd: 'systemctl stop\necho sshd', ctx: LINUX_SSH },
   ];
 
   it.each(SEVERING)('$why: refuses $cmd with TRANSPORT_SEVERED_RISK', (row) => {
@@ -113,6 +131,12 @@ describe('checkCommand', () => {
     { why: 'the operator opted out of the guard', cmd: 'sc delete sshd', ctx: WINDOWS_PERMITTING },
     { why: 'a benign -EncodedCommand decodes and passes', cmd: 'powershell -NoProfile -EncodedCommand ' + Buffer.from('Get-Process | Select-Object Name', 'utf16le').toString('base64'), ctx: WINDOWS_SSH },
     { why: 'a nameless stop sink is allowed when nothing names the transport service', cmd: 'Get-Process chrome | Stop-Process', ctx: WINDOWS_SSH },
+    // Over-refusal checks for the D1 reordering: a newline must not by itself
+    // turn a benign multi-line command into a refusal.
+    { why: 'a multi-line benign script stays allowed (windows)', cmd: 'cd C:\\srv\ndir\nwhoami', ctx: WINDOWS_SSH },
+    { why: 'a multi-line benign script stays allowed (linux)', cmd: 'cd /var/log\nls -la\nwhoami', ctx: LINUX_SSH },
+    { why: 'a newline before a benign service query stays allowed', cmd: 'echo hi\nGet-Service sshd', ctx: WINDOWS_SSH },
+    { why: 'a newline before a benign systemctl query stays allowed', cmd: 'echo hi\nsystemctl status sshd', ctx: LINUX_SSH },
   ];
 
   it.each(HARMLESS)('$why: allows $cmd', (row) => {
