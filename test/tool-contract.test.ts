@@ -416,14 +416,16 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // 7 adb + 2 file action tools (file_find, file_transfer) + 5 stragglers
     // (exec, admin_exec, file_write, file_patch, key_rotate) + 2 win action
     // tools (win_security, win_maintenance) + 1 shell action tool (shell)
-    // + 1 rdp action tool (rdp_input) + 1 monitor action tool (monitor).
-    // Ratchet UP as each merge unit lands.
-    expect(descriptionFirst).toBe(19);
+    // + 1 rdp action tool (rdp_input) + 1 monitor action tool (monitor)
+    // + 1 power action tool (power). Ratchet UP as each merge unit lands.
+    expect(descriptionFirst).toBe(20);
     // Not-yet-merged tools awaiting their unit's description field. The shell
     // merge removed 3 pending tools; the rdp merge removed 4 more; the monitor
     // merge removed 3 (monitor_start/monitor_stop/monitor_events — monitor_list
-    // sat in the noSchema bucket, not here): 16 - 3 = 13.
-    expect(pendingDescription).toBe(13);
+    // sat in the noSchema bucket, not here); the power merge removed 2 more
+    // (the flat host_power and power_cycle schemas joined the merged `power`
+    // tool, which carries description first): 16 - 3 - 2 = 11.
+    expect(pendingDescription).toBe(11);
     // noArgs tools (no inputSchema at all): host_list, arp_table — merged in
     // later units. monitor_list LEFT this bucket in the monitor merge (the
     // merged monitor tool carries an inputSchema): 3 - 1 = 2.

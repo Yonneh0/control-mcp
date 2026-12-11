@@ -613,6 +613,14 @@ describe('wolSummary', () => {
 //   * POST-MERGE it must pass on the new registry (pass-after), including the
 //     registered-name assertions proving host_reboot / host_shutdown are
 //     genuinely gone - no aliases, no shims.
+//   * Both tools were then merged again into one `power` action tool
+//     (shutdown/reboot fire-and-forget + cycle tracked; lead ruling: uniform
+//     confirm:"yes" with an action-specific hint, timeoutMs per-member). This
+//     describe now locks THAT contract; the per-action detail (duplicate
+//     refusal, mac-ignored early return, production caution, phantom-cycle
+//     regression) lives in test/power-tools-characterization.test.ts, which
+//     was written fail-before against the pre-merge registry (16 green pins
+//     + 1 red regression) and retargeted green after the merge.
 //
 // The success path (the actual reboot/shutdown commands) is pinned by the
 // PowerOps suites; this file locks the TOOL surface: names, schemas, and the
@@ -621,7 +629,7 @@ describe('wolSummary', () => {
 
 type Tool = { description: string; inputSchema: Record<string, any>; cb: (args: any) => Promise<any> };
 
-describe('power tool surface (merged host_power)', () => {
+describe('power tool surface (merged power)', () => {
   let tools: Map<string, Tool>;
   let dir: string;
   let prevHosts: string | undefined;
@@ -648,37 +656,66 @@ describe('power tool surface (merged host_power)', () => {
     else process.env.CONTROL_MCP_HOSTS_PATH = prevHosts;
   });
 
-  it('registers host_power and NOT the pre-merge names (no aliases, no shims)', () => {
-    expect(tools.has('host_power')).toBe(true);
+  it('registers power and NOT the pre-merge names (no aliases, no shims)', () => {
+    expect(tools.has('power')).toBe(true);
+    expect(tools.has('power_cycle')).toBe(false);
+    expect(tools.has('host_power')).toBe(false);
     expect(tools.has('host_reboot')).toBe(false);
     expect(tools.has('host_shutdown')).toBe(false);
-    const desc = tools.get('host_power')!.description;
+    const desc = tools.get('power')!.description;
     expect(desc).toContain('reboot');
     expect(desc).toContain('shutdown');
+    expect(desc).toContain('cycle');
   });
 
-  it('pins the merged schema: host/action/confirm/timeoutMs', () => {
-    const shape = tools.get('host_power')!.inputSchema;
-    expect(Object.keys(shape).sort()).toEqual(['action', 'confirm', 'host', 'timeoutMs']);
-    // action: required, exactly the two known directions - no default
-    // direction for a power operation.
-    expect(shape.action.parse('reboot')).toBe('reboot');
-    expect(shape.action.parse('shutdown')).toBe('shutdown');
-    expect(() => shape.action.parse(undefined)).toThrow();
-    expect(() => shape.action.parse('restart')).toThrow();
-    // confirm + timeoutMs carry the old shared shape over verbatim.
-    expect(shape.confirm.parse(undefined)).toBeUndefined();
-    expect(shape.confirm.parse('yes')).toBe('yes');
-    expect(() => shape.confirm.parse('no')).toThrow();
-    expect(shape.timeoutMs.parse(undefined)).toBe(15000);
+  it('pins the merged schema: action union with per-member fields', () => {
+    // zod v4 unwrap: the registered schema is a ZodEffects (superRefine) around
+    // z.object({ description?, args }); each union member is a ZodObject.
+    const unwrap = (s: any): Record<string, any> =>
+      typeof s?.safeParse === 'function' ? s._zod?.def?.shape : s;
+    const shape = unwrap(tools.get('power')!.inputSchema);
+    // registerActionTool shape: { description?, args: discriminatedUnion }.
+    expect(Object.keys(shape).sort()).toEqual(['args', 'description']);
+    const args = shape.args as any;
+    const options = (args.options ?? args._zod?.def?.options) as any[];
+    expect(options.length).toBe(2);
+    const find = (action: string) => {
+      const opt = options.find((o) => {
+        try {
+          unwrap(o).action.parse(action);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (!opt) throw new Error(`no member registered for action '${action}'`);
+      return unwrap(opt) as Record<string, any>;
+    };
+    // Fire-and-forget member: the old host_power shape over verbatim.
+    const untracked = find('reboot');
+    expect(Object.keys(untracked).sort()).toEqual(['action', 'confirm', 'host', 'timeoutMs']);
+    expect(untracked.action.parse('reboot')).toBe('reboot');
+    expect(untracked.action.parse('shutdown')).toBe('shutdown');
+    expect(() => untracked.action.parse(undefined)).toThrow();
+    expect(() => untracked.action.parse('restart')).toThrow();
+    expect(untracked.confirm.parse(undefined)).toBeUndefined();
+    expect(untracked.confirm.parse('yes')).toBe('yes');
+    expect(() => untracked.confirm.parse('no')).toThrow();
+    expect(untracked.timeoutMs.parse(undefined)).toBe(15000);
+    // Tracked member: the old power_cycle shape, minus timeoutMs (ruling:
+    // timeoutMs stays per-member; the cycle keeps its internal 30000).
+    const cycle = find('cycle');
+    expect(() => cycle.action.parse('reboot')).toThrow();
+    expect('timeoutMs' in cycle).toBe(false);
   });
 
-  it('refuses without confirm:"yes", naming the action', async () => {
-    for (const action of ['reboot', 'shutdown']) {
-      const res = await tools.get('host_power')!.cb({ action });
+  it('refuses without confirm:"yes", naming the action, with an action-specific hint', async () => {
+    for (const action of ['reboot', 'shutdown', 'cycle']) {
+      const res = await tools.get('power')!.cb({ args: { action } });
       expect(res.isError).toBe(true);
       expect(res.structuredContent.code).toBe('BAD_ARGS');
       expect(res.structuredContent.message).toContain(action);
+      expect(res.structuredContent.hint).toContain('confirm:"yes"');
     }
   });
 });

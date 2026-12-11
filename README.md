@@ -101,7 +101,7 @@ Nothing is asserted that was not observed:
   (`net_probe`, `wol_wake`, `arp_table`, `cdp_discover`) and the
   adb tools keep working with no config at all.
 
-## Tools (35)
+## Tools (34)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -306,17 +306,19 @@ action keeps its former parameters, description substance, and result shape.
   shell is (Windows OpenSSH often defaults to `cmd.exe`).
 
 **Power** (loud by design)
-- `host_power` — `action: "reboot"` or `"shutdown"`; requires `confirm: "yes"`,
-  refuses any host that is localhost/loopback or shares an address with the machine
-  running control-mcp, then issues `shutdown /r /t 5` (reboot) / `shutdown /s /t 5`
-  (shutdown) on Windows or `systemctl reboot` / `systemctl poweroff` on Linux.
-- `power_cycle` — tracked reboot/shutdown with optional Wake-on-LAN: requires
-  `confirm: "yes"`, issues the stop, watches the address go silent, sends one magic
-  packet (a known MAC is required when wake is asked for and none is stored), and
-  watches for an answer with a timestamped timeline. Verdicts read *silent /
-  answered*, never off/on — silence is equally consistent with powered off, asleep,
-  wedged mid-shutdown, or off-network. Re-issuing for a host with a cycle in flight
-  is refused; poll with `power_status` instead.
+- `power` — one action enum for every loud operation, all requiring
+  `confirm: "yes"`: `shutdown` / `reboot` issue the command fire-and-forget
+  (`shutdown /s /t 5` / `shutdown /r /t 5` on Windows, `systemctl poweroff` /
+  `systemctl reboot` on Linux — the box stays off until reached on site or
+  woken, or comes back up), while `cycle` runs a tracked cycle: issue the
+  stop, watch the address go silent, send one magic packet (a known MAC is
+  required when wake is asked for and none is stored), and watch for an
+  answer with a timestamped timeline. Verdicts read *silent / answered*,
+  never off/on — silence is equally consistent with powered off, asleep,
+  wedged mid-shutdown, or off-network. All three actions refuse any host
+  that is localhost/loopback or shares an address with the machine running
+  control-mcp. Re-issuing a cycle for a host with one in flight is refused;
+  poll with `power_status` instead.
 - `power_status` — reads a tracked cycle's timeline back (phase, when the address
   went silent, when the packet went out, when it answered, probe counts, verdict),
   or lists every cycle and wake-watch when given no id. Poll-based, never push: this

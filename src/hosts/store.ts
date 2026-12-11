@@ -301,8 +301,8 @@ export class HostStore {
     // machine that answered at the OLD address (see the field comments: "never
     // asserted without measurement"), so carrying them across an identity
     // change would report old-target measurements as current facts - and a
-    // stale mac steers a WoL wake at the wrong NIC (power_cycle's wake path
-    // reads h.mac). The "do not clobber with undefined" rule below protects
+    // stale mac steers a WoL wake at the wrong NIC (the power tool's cycle
+    // wake path reads h.mac). The "do not clobber with undefined" rule below protects
     // facts across updates that say nothing about identity; an address change
     // DOES say something about identity. So: drop the three observed facts
     // unless the patch itself re-supplies them (the operator is re-recording

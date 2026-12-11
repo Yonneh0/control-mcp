@@ -87,6 +87,39 @@ function exitLabel(res: ExecResult): string {
   return res.code === null ? 'exit code not reported' : `exit ${res.code}`;
 }
 
+// The self-target refusal, shared by power() and the power tool's boundary
+// checks: a host that IS this machine (loopback forms, or any address the
+// control machine answers on) must never be powered — the server and every
+// transport die with it. It lives at module scope so the power tool can refuse
+// at its boundary (before registering a tracked cycle) as well: before this
+// hoist, a self-targeted tracked cycle registered synchronously and
+// only failed inside power() asynchronously, leaving a phantom in the tracked
+// list that power_status then reported as a running cycle.
+function selfTargetRefusal(host: ResolvedHost): ControlError | null {
+  const me = localInfo();
+  const localAddrs = new Set<string>(me.addresses.map((a) => a.address.toLowerCase()));
+  localAddrs.add(me.hostname.toLowerCase());
+  // localhost/loopback resolve to this machine even when the config names them
+  // differently, so refuse those forms before comparing addresses.
+  const loopbackish = /^(localhost|loopback|\[?::1\]?|127(\.\d+){3})$/i;
+  const candidates = [host.address, ...host.alternateAddresses];
+  if (candidates.some((c) => loopbackish.test(c))) {
+    return new ControlError(
+      'TRANSPORT_SEVERED_RISK',
+      `Refused: "${host.name}" targets localhost/loopback — the machine running control-mcp. This tool is for LAN boxes, not the control origin.`,
+      { host: host.name, localHostname: me.hostname },
+    );
+  }
+  if (candidates.some((c) => localAddrs.has(c.toLowerCase()))) {
+    return new ControlError(
+      'TRANSPORT_SEVERED_RISK',
+      `Refused: "${host.name}" shares an address with the machine running control-mcp (${me.hostname}); powering it takes the server and every transport with it. This tool is for LAN boxes, not the control origin.`,
+      { host: host.name, localHostname: me.hostname, localAddresses: me.addresses.map((a) => a.address) },
+    );
+  }
+  return null;
+}
+
 // A bounded preview of the command's output appended to the tool-result TEXT line.
 // structuredContent always carries the full stdout/stderr, but many clients show
 // only the text, so without a preview a failed command teaches the caller nothing
@@ -489,29 +522,15 @@ export function createPipeline(
     }
   }
 
+  // The self-target refusal logic lives at module scope (selfTargetRefusal):
+  // power() and the power tool's boundary checks share one source of truth.
+
   async function power(host: ResolvedHost, kind: 'reboot' | 'shutdown', timeoutMs: number, force = false): Promise<{ command: string; result: ExecResult; note: string }> {
     const os = requireOs(host, `host_${kind}`);
-    const me = localInfo();
-    const localAddrs = new Set<string>(me.addresses.map((a) => a.address.toLowerCase()));
-    localAddrs.add(me.hostname.toLowerCase());
-    // localhost/loopback resolve to this machine even when the config names them
-    // differently, so refuse those forms before comparing addresses.
-    const loopbackish = /^(localhost|loopback|\[?::1\]?|127(\.\d+){3})$/i;
-    const candidates = [host.address, ...host.alternateAddresses];
-    if (candidates.some((c) => loopbackish.test(c))) {
-      throw new ControlError(
-        'TRANSPORT_SEVERED_RISK',
-        `Refused: "${host.name}" targets localhost/loopback — the machine running control-mcp. This tool is for LAN boxes, not the control origin.`,
-        { host: host.name, localHostname: me.hostname },
-      );
-    }
-    if (candidates.some((c) => localAddrs.has(c.toLowerCase()))) {
-      throw new ControlError(
-        'TRANSPORT_SEVERED_RISK',
-        `Refused: "${host.name}" shares an address with the machine running control-mcp (${me.hostname}); powering it takes the server and every transport with it. This tool is for LAN boxes, not the control origin.`,
-        { host: host.name, localHostname: me.hostname, localAddresses: me.addresses.map((a) => a.address) },
-      );
-    }
+    // Belt-and-braces: the power tool checks at its boundary too; this guard
+    // protects every other caller of power().
+    const refusal = selfTargetRefusal(host);
+    if (refusal !== null) throw refusal;
     // force maps per OS, and only where the platform has the concept: Windows /f
     // closes apps that would otherwise hold the transition open forever (measured:
     // an unforced shutdown on a laptop sat pending indefinitely, refusing even
@@ -1857,89 +1876,147 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     },
   );
 
-  p.define(
-    'power_cycle',
-    'Run a TRACKED power cycle on a host and return immediately: issue shutdown (or reboot), watch the address go silent, send one magic packet for a shutdown (a reboot sends none - the host is expected to answer on its own), watch it answer again, and keep a timestamped timeline. Destructive — requires confirm:"yes". Read the outcome with power_status; do not re-issue it to check progress, because a second call for the same host is refused while one is running. Remotely observable silence is NOT power state, so the timeline says silent / answered and never off / on: silence is equally consistent with powered off, asleep, wedged mid-shutdown, or off-network.',
-    {
-      host: z.string().optional(),
-      mode: z.enum(['shutdown', 'reboot']).default('shutdown'),
-      mac: z.string().optional(),
-      wake: z.boolean().default(true),
-      force: z.boolean().default(true),
-      confirm: z.enum(['yes']).optional().describe('Must be exactly "yes" or the tool refuses'),
-      offWindowMs: z.number().int().min(5000).max(3600000).default(120000),
-      onWindowMs: z.number().int().min(5000).max(3600000).default(300000),
-      probeIntervalMs: z.number().int().min(1000).max(60000).default(5000),
-    },
-    async ({ host, mode, mac, wake, force, confirm, offWindowMs, onWindowMs, probeIntervalMs }) => {
-      // Refuse before touching the store: an unconfirmed call must not even
-      // register the machine it was aimed at.
-      if (confirm !== 'yes') {
-        return toolError(
-          'BAD_ARGS',
-          'power_cycle refuses without confirm:"yes" — it powers a machine off and back on, so it must be requested intentionally.',
-          { host: host ?? null },
-          're-issue with confirm:"yes"; for a plain reboot with no wake, use host_power(action:"reboot")',
-        );
-      }
-      const h = p.requireHost(host);
-      p.requireOs(h, 'power_cycle');
-      if (mac !== undefined && mac !== '' && !wake) {
-        return toolText(
-          `power_cycle ${h.name}: mac given with wake=false — the MAC is ignored, the cycle will wait for the box to answer again on its own`,
-          { host: h.name, ignored: 'mac' },
-        );
-      }
-      const useMac = wake ? (mac ?? h.mac ?? undefined) : undefined;
-      if (wake && useMac === undefined) {
-        throw new ControlError(
-          'BAD_ARGS',
-          `power_cycle ${h.name}: wake=true but no MAC is known for this host — pass mac, or register it with host_remember(mac:...).`,
-          { host: h.name },
-          'get the MAC from the box itself (ip link / Get-NetAdapter) or from arp_table while it is up, then host_remember to store it',
-        );
-      }
-      const { snapshot, duplicate } = await p.powerOps.start({
-        id: h.name,
-        host: h.name,
-        address: h.address,
-        mac: useMac,
-        mode,
-        wake,
-        force,
-        offWindowMs,
-        onWindowMs,
-        intervalMs: probeIntervalMs,
-        issue: async (kind, forced) => {
-          const r = await p.power(h, kind, 30000, forced);
-          // A dead channel (code null) is what powering off looks like from here, so
-          // it is not a failure. A definite nonzero exit IS: the command was refused.
-          if (r.result.code !== null && r.result.code !== 0) {
-            throw new ControlError(
-              'REMOTE_ERROR',
-              `${r.command} on ${h.name} exited ${r.result.code}: ${(r.result.stderr || r.result.stdout || '').trim().slice(0, 200) || 'no output'}`,
-              { host: h.name, command: r.command, code: r.result.code },
-              'a nonzero shutdown exit usually means the transition was refused or already pending (Windows 1115 = a shutdown is already in progress and may be wedged); read the host event log rather than repeating the command',
+  // The old tracked-cycle tool and the old fire-and-forget power tool merged
+  // into one `power` tool (lead ruling): one
+  // action enum — shutdown/reboot are the fire-and-forget path, cycle is the
+  // tracked superset. confirm:"yes" is uniform across all three, and every
+  // refusal carries an action-specific hint (the old fire-and-forget refusal
+  // fell back to the generic BAD_ARGS table entry — fixed here as its own
+  // correction, not a by-product of the merge). timeoutMs stays per-member:
+  // the untracked member keeps 15000/30000, the cycle member keeps its
+  // internal 30000 — deliberately not unified (each member keeps the timeout
+  // its own state machine needs; see also the win_security/win_maintenance
+  // per-action timeout pattern).
+  const powerRefusal = (action: 'shutdown' | 'reboot' | 'cycle', host?: string) =>
+    toolError(
+      'BAD_ARGS',
+      `power refuses without confirm:"yes" — ${
+        action === 'cycle'
+          ? 'a cycle powers a machine off and back on'
+          : action === 'reboot'
+            ? 'a reboot is a one-way transport event'
+            : 'a shutdown is only undone by rebooting on site or a wake packet'
+      }, so it must be requested intentionally.`,
+      { action, host: host ?? null },
+      `re-issue with confirm:"yes"${action === 'cycle' ? '; read the result with power_status' : ''}`,
+    );
+
+  p.registerActionTool(
+    'power',
+    'Power a LAN host — one action enum for every loud operation. shutdown/reboot are fire-and-forget: issue the stop command (windows: shutdown /s /t 5 or /r /t 5, linux: systemctl poweroff or reboot) and report the exit; the box stays off until reached on site or woken (shutdown), or comes back up (reboot). cycle is a TRACKED power cycle: issue the stop, watch the address go silent, send one magic packet for a shutdown (a reboot sends none - the host is expected to answer on its own), watch it answer again, and keep a timestamped timeline; read it with power_status, never re-issue it to check progress. All three actions are destructive and require confirm:"yes". All refuse any host whose address is localhost/loopback or matches the machine running control-mcp. Remotely observable silence is NOT power state, so the tracked timeline says silent / answered and never off / on: silence is equally consistent with powered off, asleep, wedged mid-shutdown, or off-network.',
+    [
+      p.actionMember({
+        actions: ['shutdown', 'reboot'],
+        fields: {
+          host: z.string().optional(),
+          confirm: z.enum(['yes']).optional().describe('Must be exactly "yes" or the tool refuses'),
+          timeoutMs: z.number().int().min(100).max(30000).default(15000),
+        },
+        run: async ({ action, host, confirm, timeoutMs }) => {
+          if (confirm !== 'yes') return powerRefusal(action === 'reboot' ? 'reboot' : 'shutdown', host);
+          const h = p.requireHost(host);
+          p.requireOs(h, 'power');
+          // Boundary self-check (phantom-cycle fix family): refuse a self-target
+          // before anything is issued. power() keeps the same guard as
+          // belt-and-braces for every other caller.
+          const refusal = selfTargetRefusal(h);
+          if (refusal !== null) throw refusal;
+          const pw = await p.power(h, action as 'reboot' | 'shutdown', timeoutMs);
+          const tail =
+            action === 'reboot'
+              ? 'the box will come back up; re-probe with host_status.'
+              : 'the box powers off; reach it again only by rebooting it on site, unless it answers a wake packet (see wol_wake or power action "cycle", and note the NIC must be armed).';
+          return toolText(
+            `power ${h.name} (${action}): "${pw.command}" issued; ${exitLabel(pw.result)} -- ${tail} ${pw.note} Classification: ${hostClassification(h)}.`,
+            { host: h.name, action, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note, classification: usageOfResolvedHost(h) },
+          );
+        },
+      }),
+      p.actionMember({
+        actions: ['cycle'],
+        fields: {
+          host: z.string().optional(),
+          mode: z.enum(['shutdown', 'reboot']).default('shutdown'),
+          mac: z.string().optional(),
+          wake: z.boolean().default(true),
+          force: z.boolean().default(true),
+          confirm: z.enum(['yes']).optional().describe('Must be exactly "yes" or the tool refuses'),
+          offWindowMs: z.number().int().min(5000).max(3600000).default(120000),
+          onWindowMs: z.number().int().min(5000).max(3600000).default(300000),
+          probeIntervalMs: z.number().int().min(1000).max(60000).default(5000),
+        },
+        run: async ({ host, mode, mac, wake, force, confirm, offWindowMs, onWindowMs, probeIntervalMs }) => {
+          // Refuse before touching the store: an unconfirmed call must not even
+          // register the machine it was aimed at.
+          if (confirm !== 'yes') return powerRefusal('cycle', host);
+          const h = p.requireHost(host);
+          p.requireOs(h, 'power');
+          // Boundary self-check (the phantom-cycle fix): the loopback/
+          // shared-address guard used to live only inside power(), which the
+          // cycle reaches asynchronously from issue() — by then start() had
+          // already registered the cycle, so a refused self-target left a
+          // phantom in power_status. Refuse here, before anything is
+          // registered; power() keeps the same guard as belt-and-braces.
+          const refusal = selfTargetRefusal(h);
+          if (refusal !== null) throw refusal;
+          if (mac !== undefined && mac !== '' && !wake) {
+            return toolText(
+              `power cycle ${h.name}: mac given with wake=false — the MAC is ignored, the cycle will wait for the box to answer again on its own`,
+              { host: h.name, ignored: 'mac' },
             );
           }
+          const useMac = wake ? (mac ?? h.mac ?? undefined) : undefined;
+          if (wake && useMac === undefined) {
+            throw new ControlError(
+              'BAD_ARGS',
+              `power cycle ${h.name}: wake=true but no MAC is known for this host — pass mac, or register it with host_remember(mac:...).`,
+              { host: h.name },
+              'get the MAC from the box itself (ip link / Get-NetAdapter) or from arp_table while it is up, then host_remember to store it',
+            );
+          }
+          const { snapshot, duplicate } = await p.powerOps.start({
+            id: h.name,
+            host: h.name,
+            address: h.address,
+            mac: useMac,
+            mode,
+            wake,
+            force,
+            offWindowMs,
+            onWindowMs,
+            intervalMs: probeIntervalMs,
+            issue: async (kind, forced) => {
+              const r = await p.power(h, kind, 30000, forced);
+              // A dead channel (code null) is what powering off looks like from here, so
+              // it is not a failure. A definite nonzero exit IS: the command was refused.
+              if (r.result.code !== null && r.result.code !== 0) {
+                throw new ControlError(
+                  'REMOTE_ERROR',
+                  `${r.command} on ${h.name} exited ${r.result.code}: ${(r.result.stderr || r.result.stdout || '').trim().slice(0, 200) || 'no output'}`,
+                  { host: h.name, command: r.command, code: r.result.code },
+                  'a nonzero shutdown exit usually means the transition was refused or already pending (Windows 1115 = a shutdown is already in progress and may be wedged); read the host event log rather than repeating the command',
+                );
+              }
+            },
+          });
+          if (duplicate) {
+            return toolText(
+              `power cycle ${h.name}: NOT RE-ISSUED — a cycle is already running. ${snapshot.verdict}\n→ read power_status ${h.name}; issuing another shutdown into a running cycle changes nothing except the risk.`,
+              { host: h.name, duplicate: true, cycle: snapshot, hint: `power_status ${h.name}` },
+            );
+          }
+          const usage = usageOfResolvedHost(h);
+          const caution =
+            usage.usage === 'production'
+              ? `\nCAUTION: ${h.name} is classified production${usage.explicit ? '' : ' by default (never classified)'} — anything served on it stopped for the duration of this cycle.`
+              : '';
+          return toolText(
+            `power cycle ${h.name} started (${mode}${force ? ', forced' : ''}${mode === 'reboot' ? ', no wake (reboot mode)' : useMac ? `, wake via ${useMac}` : ', no wake'}): observing ${h.address} every ${probeIntervalMs}ms.\nclassification: ${hostClassification(h)}${caution}\n${describePowerCyclePolicy()}\nRead it with power_status ${h.name}.`,
+            { host: h.name, cycle: snapshot, duplicate: false, classification: usage, description: h.description ?? null },
+          );
         },
-      });
-      if (duplicate) {
-        return toolText(
-          `power_cycle ${h.name}: NOT RE-ISSUED — a cycle is already running. ${snapshot.verdict}\n→ read power_status ${h.name}; issuing another shutdown into a running cycle changes nothing except the risk.`,
-          { host: h.name, duplicate: true, cycle: snapshot, hint: `power_status ${h.name}` },
-        );
-      }
-      const usage = usageOfResolvedHost(h);
-      const caution =
-        usage.usage === 'production'
-          ? `\nCAUTION: ${h.name} is classified production${usage.explicit ? '' : ' by default (never classified)'} — anything served on it stopped for the duration of this cycle.`
-          : '';
-      return toolText(
-        `power_cycle ${h.name} started (${mode}${force ? ', forced' : ''}${mode === 'reboot' ? ', no wake (reboot mode)' : useMac ? `, wake via ${useMac}` : ', no wake'}): observing ${h.address} every ${probeIntervalMs}ms.\nclassification: ${hostClassification(h)}${caution}\n${describePowerCyclePolicy()}\nRead it with power_status ${h.name}.`,
-        { host: h.name, cycle: snapshot, duplicate: false, classification: usage, description: h.description ?? null },
-      );
-    },
+      }),
+    ],
   );
 
   p.define(
@@ -2674,37 +2751,6 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         },
       }),
     ],
-  );  // ------------------------------------------------------------ power ops --
-  const powerShape = {
-    action: z.enum(['reboot', 'shutdown']).describe('reboot = the box comes back up; shutdown = it stays off until reached on site or woken'),
-    host: z.string().optional(),
-    confirm: z.enum(['yes']).optional().describe('Must be exactly "yes" or the tool refuses'),
-    timeoutMs: z.number().int().min(100).max(30000).default(15000),
-  };
-
-  p.define(
-    'host_power',
-    'Power a LAN host: action "reboot" (windows: shutdown /r /t 5, linux: systemctl reboot - the box comes back up) or "shutdown" (windows: shutdown /s /t 5, linux: systemctl poweroff - it stays off). Refuses unless confirm is exactly "yes" and refuses any host whose address matches this machine, because these power ops are loud by design - powering the wrong box off is only reachable by rebooting it on site.',
-    powerShape,
-    async ({ action, host, confirm, timeoutMs }) => {
-      if (confirm !== 'yes') {
-        return toolError(
-          'BAD_ARGS',
-          `host_power refuses without confirm:"yes" -- a ${action} is ${action === 'reboot' ? 'a one-way transport event' : 'only undone by rebooting on site or a wake packet'}, so it must be requested intentionally.`,
-          { action },
-        );
-      }
-      const h = p.requireHost(host);
-      const pw = await p.power(h, action, timeoutMs);
-      const tail =
-        action === 'reboot'
-          ? 'the box will come back up; re-probe with host_status.'
-          : 'the box powers off; reach it again only by rebooting it on site, unless it answers a wake packet (see wol_wake/power_cycle, and note the NIC must be armed).';
-      return toolText(
-        `host_power ${h.name} (${action}): "${pw.command}" issued; ${exitLabel(pw.result)} -- ${tail} ${pw.note} Classification: ${hostClassification(h)}.`,
-        { host: h.name, action, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note, classification: usageOfResolvedHost(h) },
-      );
-    },
   );
 
   // ------------------------------------------------------- key rotation ----
