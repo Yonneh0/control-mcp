@@ -1113,8 +1113,19 @@ static void sftp_dispatch(Chan& c, sftp_client_message msg) {
         if (!ok || written != len) {
             // Vendor parity: short/failed write -> SSH_FX_FAILURE "Write
             // error" (sftpserver.c:1293-1296).
-            const DWORD err = ok ? ERROR_WRITE_FAULT : GetLastError();
-            audit_sftp_op(*c.owner, "write", sh->path, SSH_FX_FAILURE, err);
+            if (ok) {
+                // WriteFile returned TRUE but wrote fewer bytes than
+                // requested: the OS reported NO error, so there is nothing
+                // to capture. Do NOT synthesise ERROR_WRITE_FAULT (29) —
+                // it would read as a measured code in the trail. State
+                // what was observed instead.
+                audit_sftp_op(*c.owner, "write", sh->path, SSH_FX_FAILURE, 0,
+                              -1, "short_write=" + std::to_string(written) +
+                                      "/" + std::to_string(len));
+            } else {
+                audit_sftp_op(*c.owner, "write", sh->path, SSH_FX_FAILURE,
+                              GetLastError());
+            }
             sftp_reply_status(msg, SSH_FX_FAILURE, "Write error");
             break;
         }

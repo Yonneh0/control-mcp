@@ -22,8 +22,10 @@ bool audit_append(const std::string& path, const std::string& event, const Audit
 // UNCOMPILED, and what an unregistered source / unregistered message file
 // do on a clean machine is a first-real-build question (see the ps-sshd
 // README's "First real build must exercise" list).
-// The message should be complete (include GetLastError() text where
-// relevant); the process prefix and event metadata are added here.
+// The message should be complete (where relevant, include the last error
+// captured at report time, labelled as such — 0 may mean "nothing was
+// captured", not "no error occurred"); the process prefix and event
+// metadata are added here.
 void report_startup_failure(const std::string& message);
 
 // Exposed for tests: builds the JSON line without touching the filesystem.
