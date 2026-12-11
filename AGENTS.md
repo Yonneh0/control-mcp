@@ -94,12 +94,13 @@ matter how else it looks:
   body on the host without ever passing through the gate. A clean gate result is
   never an approval of what a script does inside.
 - **Secrets:** never commit a secret, private key, password, token, real host
-   address, username, MAC, SID, or credential path. Tests use the RFC 5737
-   documentation range (`192.0.2.0/24`) or other plainly fake fixture addresses
-   (`10.0.0.x`, `192.168.x`); no live address appears in the suite.
+  address, username, MAC, SID, or credential path. Tests use the RFC 5737
+  documentation range (`192.0.2.0/24`) or other plainly fake fixture addresses
+  (`10.0.0.x`, `192.168.x`); no live address appears in the suite. Secrets are
   resolved from the environment; nothing secret is echoed into tool results or
   logs.
-  lazily loaded: `koffi.struct` descriptors register at module load (metadata only), and
+- **No new required runtime deps** without justification in the PR. koffi FFI
+  stays lazily loaded: `koffi.struct` descriptors register at module load (metadata only), and
   `koffi.load()` happens on first use, so importing a module never touches a **target**
   DLL (`user32`, `gdi32`, `ole32`, MsRdpEx). koffi's own binding does load at import
   (`koffi/index.js`: `loadStatic(pkg) ?? loadDynamic(...)`) - measured - so the invariant
