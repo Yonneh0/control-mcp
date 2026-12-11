@@ -595,9 +595,19 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
 // no processes beyond `git ls-files`.
 
 
+// The d1e5866 mechanisms below are read-only against the repo (stated again at
+// their header), so identical ls-files argument vectors yield identical output
+// for the whole run. Memoizing them keeps every assertion intact while cutting
+// ~5 git subprocess spawns per run. Keyed by the exact argv tail.
+const gitLsCache = new Map<string, string[]>();
 function gitLsFiles(args: string[]): string[] {
+  const key = args.join('\0');
+  const hit = gitLsCache.get(key);
+  if (hit) return hit;
   const out = execFileSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8' });
-  return out.split('\0').filter((f) => f.length > 0).map((f) => f.replaceAll('\\', '/'));
+  const files = out.split('\0').filter((f) => f.length > 0).map((f) => f.replaceAll('\\', '/'));
+  gitLsCache.set(key, files);
+  return files;
 }
 
 describe('d1e5866 mechanism 1: tracked-file scope via a single git pathspec', () => {

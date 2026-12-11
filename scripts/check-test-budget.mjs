@@ -2,13 +2,13 @@
 //
 // Runs the default vitest project exactly once (both reporters: the human
 // table AND the JSON file this script parses), then fails if the measured run
-// exceeded BUDGET_MS (default 2000; override with VITEST_BUDGET_MS). The
+// exceeded BUDGET_MS (default 1200; override with VITEST_BUDGET_MS). The
 // budget exists because the inner loop is the product: a suite nobody wants to
-// run gets run never. Measured floor on the reference box is ~1.5s (vitest
-// startup + the heaviest fixture-churn files), so 2000 leaves headroom for
-// noise without letting a regression slide. Tests that need real processes or
-// real clocks belong in test-integration/ (`pnpm test:integration`), which this
-// guard deliberately does not measure.
+// run gets run never. Measured floor on the reference box is ~0.95-1.0s
+// (vitest startup + the heaviest fixture-churn files), so 1200 leaves ~20%
+// headroom for noise without letting a regression slide. Tests that need real
+// processes or real clocks belong in test-integration/ (`pnpm test:integration`),
+// which this guard deliberately does not measure.
 //
 // Wall time is measured from the JSON reporter's per-file startTime/endTime
 // span (the same quantity vitest's own Duration line reports, minus CLI
@@ -17,7 +17,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 
-const BUDGET_MS = Number(process.env.VITEST_BUDGET_MS ?? 2000);
+const BUDGET_MS = Number(process.env.VITEST_BUDGET_MS ?? 1200);
 const JSON_OUT = '.vitest-budget.json';
 
 rmSync(JSON_OUT, { force: true });
