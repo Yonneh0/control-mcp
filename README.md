@@ -156,7 +156,9 @@ clumsily)
 - `file_glob` — files by name under a directory, newest-first, bounded by
   `maxResults`. The glob dialect differs by OS and is not interchangeable: GNU
   `find -path` on Linux (where `**` behaves like `*`, because `-path` matches the
-  whole path and `*` spans `/`), PowerShell `-like` (`* ? [ ]`) on Windows. A
+  whole path and `*` spans `/`), PowerShell `-like` (`* ? [ ]`) on Windows —
+  and `-like` compares case-insensitively by default, unlike `find -path`, so
+  `*.LOG` also matches `file.log` on Windows. A
   capped answer says so, and says whether more matches may exist (Windows caps in
   the remote query; Linux counts what arrived, unless the transport's 2 MiB output
   ceiling truncated it).
