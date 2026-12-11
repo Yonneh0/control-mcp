@@ -496,7 +496,7 @@ describe('HostStore', () => {
 // STORE-1r at the tool boundary: an address change must drop the observed
 // facts measured at the old address AND say so in the result. The store-level
 // drop alone would leave the operator with a silently thinner entry; the tool
-// result is where host_remember callers look.
+// result is where remember callers look.
 
 interface Captured {
   description: string;
@@ -526,7 +526,7 @@ beforeEach(() => {
   };
   const sshStub = {
     exec: async () => {
-      throw new Error('stub ssh must not be called by host_remember/host_list');
+      throw new Error('stub ssh must not be called by host_registry');
     },
   } as unknown as SshTransport;
   dispose = registerTools(fakeServer as unknown as McpServer, null, sshStub);
@@ -539,19 +539,19 @@ afterEach(() => {
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-describe('host_remember address change (STORE-1r)', () => {
+describe('remember address change (STORE-1r)', () => {
   it('drops observed facts from the old address and reports the drop in the result', async () => {
     await tools
-      .get('host_remember')!
-      .cb({ name: 'box', address: '192.0.2.10', mac: 'AA:BB:CC:DD:EE:FF', hostname: 'old-box', lanIp: '192.0.2.10' });
-    const r = await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.11' });
+      .get('host_registry')!
+      .cb({ args: { action: 'remember', name: 'box', address: '192.0.2.10', mac: 'AA:BB:CC:DD:EE:FF', hostname: 'old-box', lanIp: '192.0.2.10' } });
+    const r = await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'box', address: '192.0.2.11'  } });
     expect(r.isError).toBeUndefined();
     expect(text(r)).toMatch(/address changed 192\.0\.2\.10 -> 192\.0\.2\.11/);
     expect(text(r)).toMatch(/dropped/);
     expect(text(r)).toMatch(/hostname, lanIp, mac/);
     expect(r.structuredContent?.droppedObservedFacts).toEqual(['hostname', 'lanIp', 'mac']);
     // The dropped facts are gone from the registry surface too, not just the result.
-    const list = await tools.get('host_list')!.cb({});
+    const list = await tools.get('host_registry')!.cb({ args: { action: 'list' } });
     const hosts = list.structuredContent?.hosts as Array<Record<string, unknown>> | undefined;
     expect(hosts?.[0]?.mac).toBeNull();
     expect(hosts?.[0]?.hostname).toBeNull();
@@ -559,18 +559,18 @@ describe('host_remember address change (STORE-1r)', () => {
   });
 
   it('keeps observed facts on an update that does not change the address', async () => {
-    await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.10', mac: 'AA:BB:CC:DD:EE:FF' });
-    const r = await tools.get('host_remember')!.cb({ name: 'box', description: 'still here' });
+    await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'box', address: '192.0.2.10', mac: 'AA:BB:CC:DD:EE:FF'  } });
+    const r = await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'box', description: 'still here'  } });
     expect(text(r)).not.toMatch(/address changed/);
     expect(r.structuredContent?.droppedObservedFacts).toEqual([]);
-    const list = await tools.get('host_list')!.cb({});
+    const list = await tools.get('host_registry')!.cb({ args: { action: 'list' } });
     const hosts = list.structuredContent?.hosts as Array<Record<string, unknown>> | undefined;
     expect(hosts?.[0]?.mac).toBe('AA:BB:CC:DD:EE:FF');
   });
 
   it('reports an address change even when no observed facts existed to drop', async () => {
-    await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.10' });
-    const r = await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.11' });
+    await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'box', address: '192.0.2.10'  } });
+    const r = await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'box', address: '192.0.2.11'  } });
     expect(text(r)).toMatch(/address changed 192\.0\.2\.10 -> 192\.0\.2\.11/);
     expect(r.structuredContent?.droppedObservedFacts).toEqual([]);
   });
@@ -580,7 +580,7 @@ describe('host_remember address change (STORE-1r)', () => {
 // Tool-level proof that the operator classification (description + usage) reaches
 // the surfaces an assistant reads before it acts. registerTools is driven against a
 // fake server that captures callbacks, with the host store pointed at a temp file;
-// the ssh stub throws if anything dials, which also proves host_list stays offline.
+// the ssh stub throws if anything dials, which also proves the registry stays offline.
 
 
 
@@ -598,7 +598,7 @@ describe('host classification through the tools', () => {
     };
     const sshStub = {
       exec: async () => {
-        throw new Error('stub ssh must not be called by host_list/host_remember');
+        throw new Error('stub ssh must not be called by host_registry');
       },
     } as unknown as SshTransport;
     dispose = registerTools(fakeServer as unknown as McpServer, null, sshStub);
@@ -611,13 +611,16 @@ describe('host classification through the tools', () => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  it('host_remember stores the description and usage and echoes both', async () => {
-    const r = await tools.get('host_remember')!.cb({
-      name: 'devbox',
-      address: '192.0.2.30',
-      os: 'linux',
-      description: 'Development Linux Server (Vulkan)',
-      usage: 'development',
+  it('remember stores the description and usage and echoes both', async () => {
+    const r = await tools.get('host_registry')!.cb({
+      args: {
+        action: 'remember',
+        name: 'devbox',
+        address: '192.0.2.30',
+        os: 'linux',
+        description: 'Development Linux Server (Vulkan)',
+        usage: 'development',
+      },
     });
     expect(text(r)).toContain('Development Linux Server (Vulkan)');
     expect(text(r)).toContain('usage=development');
@@ -625,9 +628,9 @@ describe('host classification through the tools', () => {
   });
 
   it('lists the classification, and marks the assumed default instead of hiding it', async () => {
-    await tools.get('host_remember')!.cb({ name: 'devbox', address: '192.0.2.30', usage: 'development', description: 'Development Linux Inference Server (CUDA)' });
-    await tools.get('host_remember')!.cb({ name: 'mystery', address: '192.0.2.31' });
-    const r = await tools.get('host_list')!.cb({});
+    await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'devbox', address: '192.0.2.30', usage: 'development', description: 'Development Linux Inference Server (CUDA)'  } });
+    await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'mystery', address: '192.0.2.31'  } });
+    const r = await tools.get('host_registry')!.cb({ args: { action: 'list' } });
     const out = text(r);
     expect(out).toMatch(/devbox .*usage=development "Development Linux Inference Server \(CUDA\)"/);
     // The unclassified box reads as production AND is flagged as never classified.
@@ -637,8 +640,8 @@ describe('host classification through the tools', () => {
   });
 
   it('keeps the classification through an unrelated update', async () => {
-    await tools.get('host_remember')!.cb({ name: 'laptop', address: '192.0.2.32', description: 'Development Windows Test Workstation', usage: 'development' });
-    const r = await tools.get('host_remember')!.cb({ name: 'laptop', mac: 'AA-BB-CC-DD-EE-FF' });
+    await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'laptop', address: '192.0.2.32', description: 'Development Windows Test Workstation', usage: 'development'  } });
+    const r = await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'laptop', mac: 'AA-BB-CC-DD-EE-FF'  } });
     expect(text(r)).toContain('usage=development');
     expect(text(r)).toContain('Development Windows Test Workstation');
   });
@@ -647,18 +650,18 @@ describe('host classification through the tools', () => {
     // Direct-cb note: this bypasses the SDK zod layer on purpose — it is the
     // handler's own guard that decides what can be STORED, and a half-classified
     // box is more dangerous than an unclassified one.
-    const r = await tools.get('host_remember')!.cb({ name: 'oops', address: '192.0.2.33', usage: 'prod-ish' });
+    const r = await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'oops', address: '192.0.2.33', usage: 'prod-ish'  } });
     expect(r.isError).toBe(true);
     expect(text(r)).toMatch(/usage must be one of production, development, workstation/);
     expect(r.structuredContent?.hint).toContain('does not guess');
-    expect(text(await tools.get('host_list')!.cb({}))).toContain('no hosts known yet');
+    expect(text(await tools.get('host_registry')!.cb({ args: { action: 'list' } }))).toContain('no hosts known yet');
   });
 
   it('refuses an over-cap description instead of silently truncating the operator’s words', async () => {
-    const r = await tools.get('host_remember')!.cb({ name: 'long', address: '192.0.2.34', description: 'x'.repeat(300) });
+    const r = await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'long', address: '192.0.2.34', description: 'x'.repeat(300)  } });
     expect(r.isError).toBe(true);
     expect(text(r)).toMatch(/at most 240 characters \(got 300\)/);
-    expect(text(await tools.get('host_list')!.cb({}))).toContain('no hosts known yet');
+    expect(text(await tools.get('host_registry')!.cb({ args: { action: 'list' } }))).toContain('no hosts known yet');
   });
 });
 
@@ -760,7 +763,7 @@ describe('config inline password reaches the transport without touching the stor
 //  * F5 - rdp_input screenshot / adb_screen screencap / adb_files pull must
 //    refuse an existing local destination unless overwrite:true (file_transfer
 //    download's contract), and the refusal must leave the existing bytes untouched.
-//  * F6 - net_probe and host_remember must reject a leading-dash address as
+//  * F6 - net_probe and host_registry (remember) must reject a leading-dash address as
 //    BAD_ARGS before anything spawns or stores it.
 // Pattern follows test/net-probe-shape.test.ts: a fake MCP server captures
 // registerTool(name, {description, inputSchema}, cb) so handlers are invoked
@@ -866,8 +869,8 @@ describe('D6 refusal guards', () => {
       expect(netprobe.ping).not.toHaveBeenCalled();
     });
 
-    it('host_remember refuses a leading-dash address and stores nothing', async () => {
-      const res = await tools.get('host_remember')!.cb({ name: 'dashbox', address: '-flag' });
+    it('remember refuses a leading-dash address and stores nothing', async () => {
+      const res = await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'dashbox', address: '-flag'  } });
       expect(res.isError).toBe(true);
       expect(res.structuredContent.code).toBe('BAD_ARGS');
       const after = new HostStore(join(dir, 'hosts.json'));

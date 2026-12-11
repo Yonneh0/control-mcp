@@ -61,7 +61,7 @@ describe('power/WoL tool surfaces (characterization)', () => {
   });
 
   const seed = (name: string, address: string, over: Record<string, unknown> = {}) =>
-    tools.get('host_remember')!.cb({ name, address, os: 'linux', ...over });
+    tools.get('host_registry')!.cb({ args: { action: 'remember',  name, address, os: 'linux', ...over  } });
 
   // The merged tool's schema is { description?, args: discriminatedUnion }.
   // zod v4 unwrap: the registered schema is a ZodEffects (superRefine) around
@@ -247,7 +247,7 @@ describe('power/WoL tool surfaces (characterization)', () => {
     expect(res.isError).toBe(true);
     expect(res.structuredContent.code).toBe('BAD_ARGS');
     expect(res.structuredContent.message).toContain('no MAC is known');
-    expect(res.structuredContent.hint).toContain('host_remember');
+    expect(res.structuredContent.hint).toContain('host_registry');
   });
 
   it('the started text carries the production caution exactly when the host is production', async () => {
@@ -262,7 +262,7 @@ describe('power/WoL tool surfaces (characterization)', () => {
     const dev = await tools.get('power')!.cb(call('devbox'));
     expect(dev.isError).toBeUndefined();
     expect(dev.content[0].text).not.toContain('CAUTION');
-    // Unclassified hosts are treated as production everywhere (host_remember's
+    // Unclassified hosts are treated as production everywhere (host_registry's
     // own contract), so the caution must appear — flagged as never-classified.
     const unc = await tools.get('power')!.cb(call('unclassified'));
     expect(unc.isError).toBeUndefined();

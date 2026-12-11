@@ -86,7 +86,7 @@ export function getHost(cfg: ControlConfig, name?: string): HostConfig {
     return def;
   }
   // Resolve by name, primary address, or any alternate; a caller may pass any of
-  // the addresses host_list/host_status advertise. Gather every match rather than
+  // the addresses host_registry/host_probe advertise. Gather every match rather than
   // taking the first, so a key that belongs to two hosts is refused, not guessed.
   const matches = cfg.hosts.filter(
     (h) => h.name === name || h.address === name || h.alternateAddresses.includes(name),

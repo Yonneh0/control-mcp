@@ -132,7 +132,7 @@ export function openChannel<T>(
         'HOST_UNREACHABLE',
         `SSH connection died while the channel was opening${e?.message ? ` (${e.message})` : ''}, before any remote process was started — this is a pre-spawn transport failure, not a mid-command connection loss`,
         { phase: 'channel-open' },
-        'Retry the call; the host or its sshd stopped answering mid-handshake. Check the host is up and sshd is running (host_status gives a per-interface verdict).',
+        'Retry the call; the host or its sshd stopped answering mid-handshake. Check the host is up and sshd is running (host_probe gives a per-interface verdict).',
       ),
     );
   }
@@ -142,7 +142,7 @@ export function openChannel<T>(
         'HOST_UNREACHABLE',
         'SSH connection closed while the channel was opening, before any remote process was started — this is a pre-spawn transport failure, not a mid-command connection loss',
         { phase: 'channel-open' },
-        'Retry the call; the host or its sshd stopped answering mid-handshake. Check the host is up and sshd is running (host_status gives a per-interface verdict).',
+        'Retry the call; the host or its sshd stopped answering mid-handshake. Check the host is up and sshd is running (host_probe gives a per-interface verdict).',
       ),
     );
   }

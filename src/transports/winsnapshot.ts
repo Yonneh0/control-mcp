@@ -27,7 +27,7 @@ function buildApi(load: FfiLoader): Record<string, any> {
       'CAPABILITY_UNAVAILABLE',
       `user32.dll/gdi32.dll could not be loaded: ${why}`,
       { cause: why },
-      'These capture tools bind the Windows GUI libraries (user32.dll, gdi32.dll) over FFI and need a machine that ships them; on a host without the GUI subsystem, use the SSH tools (exec, host_status) instead.',
+      'These capture tools bind the Windows GUI libraries (user32.dll, gdi32.dll) over FFI and need a machine that ships them; on a host without the GUI subsystem, use the SSH tools (exec, host_probe) instead.',
     );
   }
   return {

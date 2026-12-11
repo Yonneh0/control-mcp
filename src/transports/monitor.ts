@@ -320,7 +320,7 @@ export class EventMonitor {
   }
 
   /** Feed the monitor a freshly resolved host. The hosts map is a STARTUP
-   *  snapshot, but the sticky store grows at runtime (host_remember, or any
+   *  snapshot, but the sticky store grows at runtime (host_registry, or any
    *  host-scoped reference registering the machine), so callers that resolve
    *  a host right before start() must hand it over - otherwise a
    *  runtime-registered host is refused with the misleading "no known OS"

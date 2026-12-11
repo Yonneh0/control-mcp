@@ -268,7 +268,7 @@ describe('tool-name integrity', () => {
     // see single-word tool names (`status`, `exec`, `shell`), so this pins the
     // registered -> documented direction for EVERY name with identifier
     // boundaries — `exec` is not "covered" by `admin_exec`, `status` not by
-    // `host_status`. Catches typos and any future merge that forgets the
+    // `host_probe`. Catches typos and any future merge that forgets the
     // README entry.
     const readme = readFileSync(README_PATH, 'utf8');
     const missing = [...names]
@@ -379,22 +379,20 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
   };
 
   // Lead ruling: `description` is the operator-facing intent line and the
-  // FIRST schema key of every tool — with ONE exemption: host_remember's
-  // `description` is a PERSISTED operator note on the host record
-  // (registry.ts), not the call-intent field. It must not be renamed,
-  // reordered, or given a second field (renaming forges the on-disk host
-  // store to buy a nicer UI row); its describe() carries the guard instead.
-  // Bucket ratchet: descriptionFirst grows and pendingDescription shrinks
-  // with every consolidation unit; exact counts so a NEW tool missing the
-  // field fails here too.
-  const FIRST_KEY_EXEMPT = new Set(['host_remember']);
-
-  it('every registered tool puts description first (host_remember exempt); bucket ratchet exact', () => {
+  // FIRST schema key of every tool. There is no longer an exemption: the one
+  // case that needed it (host_remember's PERSISTED operator note colliding
+  // with the intent line) resolved through nesting in the host merge — the
+  // note became args.description on the `remember` member of `host_registry`
+  // and maps to the SAME store field, so the on-disk record is unchanged and
+  // the top-level description is free to be the intent line like everywhere
+  // else. Bucket ratchet: descriptionFirst grows and pendingDescription
+  // shrinks with every consolidation unit; exact counts so a NEW tool missing
+  // the field fails here too.
+  it('every registered tool puts description first; bucket ratchet exact', () => {
     let descriptionFirst = 0;
     let pendingDescription = 0;
     let noSchema = 0;
     for (const [name, t] of tools) {
-      if (FIRST_KEY_EXEMPT.has(name)) continue;
       if (t.inputSchema === undefined) {
         noSchema++;
         continue;
@@ -417,20 +415,24 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // (exec, admin_exec, file_write, file_patch, key_rotate) + 2 win action
     // tools (win_security, win_maintenance) + 1 shell action tool (shell)
     // + 1 rdp action tool (rdp_input) + 1 monitor action tool (monitor)
-    // + 1 power action tool (power). Ratchet UP as each merge unit lands.
-    expect(descriptionFirst).toBe(20);
+    // + 1 power action tool (power) + 2 host action tools (host_probe,
+    // host_registry). Ratchet UP as each merge unit lands.
+    expect(descriptionFirst).toBe(22);
     // Not-yet-merged tools awaiting their unit's description field. The shell
     // merge removed 3 pending tools; the rdp merge removed 4 more; the monitor
     // merge removed 3 (monitor_start/monitor_stop/monitor_events — monitor_list
     // sat in the noSchema bucket, not here); the power merge removed 2 more
     // (the flat host_power and power_cycle schemas joined the merged `power`
-    // tool, which carries description first): 16 - 3 - 2 = 11.
-    expect(pendingDescription).toBe(11);
-    // noArgs tools (no inputSchema at all): host_list, arp_table — merged in
-    // later units. monitor_list LEFT this bucket in the monitor merge (the
-    // merged monitor tool carries an inputSchema): 3 - 1 = 2.
-    expect(noSchema).toBe(2);
-    expect(descriptionFirst + pendingDescription + noSchema).toBe(tools.size - FIRST_KEY_EXEMPT.size);
+    // tool, which carries description first); the host merge removed 3 more
+    // (host_status and host_metrics joined host_probe, host_forget joined
+    // host_registry — host_remember was the exempt one, host_list the noArgs
+    // one): 11 - 3 = 8.
+    expect(pendingDescription).toBe(8);
+    // noArgs tools (no inputSchema at all): arp_table. host_list LEFT this
+    // bucket in the host merge (host_registry carries an inputSchema);
+    // monitor_list left earlier: 2 - 1 = 1.
+    expect(noSchema).toBe(1);
+    expect(descriptionFirst + pendingDescription + noSchema).toBe(tools.size);
   });
 
   it('no action tool advertises more than 8 union branches (lead cap)', () => {
@@ -711,7 +713,7 @@ describe('d1e5866 mechanism 2 (characterization): existsSync cannot tell a binar
 describe('d1e5866 mechanism 4 (characterization): the phantom-token regex boundary behavior', () => {
   it('a trailing DIGIT does not let a phantom slip; a trailing uppercase char does (measured)', () => {
     // Local copy of the integrity suite's documented SNAKE_RE. The earlier
-    // draft claimed 'host_status2' slips past the trailing \b because 'c' and
+    // draft claimed 'host_probe2' slips past the trailing \b because 'e' and
     // '2' are both word chars. MEASURED: it does not — [a-z0-9]+ backtracks
     // over the digit and the final \b lands at end-of-string, so the phantom
     // IS matched (flagged, the safe direction for a scanner). The slip is
@@ -719,7 +721,7 @@ describe('d1e5866 mechanism 4 (characterization): the phantom-token regex bounda
     // because \b cannot sit between 'c' and 'X' and the regex cannot extend
     // past 'X'.
     const SNAKE_RE = /[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g;
-    expect('host_status2'.match(SNAKE_RE)).toEqual(['host_status2']);
+    expect('host_probe2'.match(SNAKE_RE)).toEqual(['host_probe2']);
     expect('adb_execX'.match(SNAKE_RE)).toBeNull();
   });
   it('no leading \\b: a fragment inside a larger token still matches (over-flags)', () => {

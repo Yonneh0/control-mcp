@@ -3,7 +3,7 @@
 // config.toml remains a *seed*: on startup its hosts are merged into the store,
 // but after that the store owns membership. Machines enter it by being referenced
 // (any host-scoped tool call, including `user@address:port` forms), by
-// host_remember, or by the config seed; machines that answer drop out again
+// host_registry, or by the config seed; machines that answer drop out again
 // 30 days after their last observed contact so the registry cannot rot into a
 // phone book of dead boxes.
 //
@@ -67,7 +67,7 @@ export function hostClassification(e: { usage?: HostUsage; usageDeclared?: boole
   const explicit = e.usageDeclared !== undefined ? e.usageDeclared : e.usage !== undefined;
   const usage = e.usage ?? DEFAULT_HOST_USAGE;
   const desc = e.description !== undefined && e.description !== '' ? e.description : 'no description recorded';
-  return `${desc} — usage=${usage}${explicit ? '' : ` (UNSET: assumed ${DEFAULT_HOST_USAGE}; classify with host_remember)`}`;
+  return `${desc} — usage=${usage}${explicit ? '' : ` (UNSET: assumed ${DEFAULT_HOST_USAGE}; classify with host_registry)`}`;
 }
 
 export interface HostEntry {
@@ -84,7 +84,7 @@ export interface HostEntry {
   hostname?: string;
   lanIp?: string;
   mac?: string;
-  /** Operator's own words about the machine. Mutable via host_remember. */
+  /** Operator's own words about the machine. Mutable via host_registry. */
   description?: string;
   /** Operator's classification. Absent means DEFAULT_HOST_USAGE, never a guess. */
   usage?: HostUsage;
@@ -94,7 +94,7 @@ export interface HostEntry {
   /** Last reachability probe, whatever the outcome. */
   lastProbe?: number;
   lastReachable?: boolean;
-  /** Pinned entries are exempt from decay pruning; host_remember/host_forget manage them. */
+  /** Pinned entries are exempt from decay pruning; host_registry (remember/forget) manages them. */
   pinned?: boolean;
   /** Per-entry decay window in days; overrides the store-wide retention when set. */
   retentionDays?: number;
@@ -337,7 +337,7 @@ export class HostStore {
     };
     if (droppedFacts.length > 0) {
       console.error(
-        `control-mcp: host "${name}" changed address (${base.address} -> ${merged.address}); observed fact(s) ${droppedFacts.join(', ')} were measured at the old address and dropped - re-record them if still accurate (host_remember on the tool path).`,
+        `control-mcp: host "${name}" changed address (${base.address} -> ${merged.address}); observed fact(s) ${droppedFacts.join(', ')} were measured at the old address and dropped - re-record them if still accurate (host_registry action "remember" on the tool path).`,
       );
     }
     if (!merged.firstSeen) merged.firstSeen = this.now();
@@ -399,7 +399,7 @@ export class HostStore {
       throw new HostResolveError(
         'BAD_ARGS',
         all.length === 0
-          ? 'no hosts are known: reference one by address (host="user@192.0.2.10" or host_remember), or seed config.toml'
+          ? 'no hosts are known: reference one by address (host="user@192.0.2.10" or host_registry), or seed config.toml'
           : `host is ambiguous: ${all.length} known entries (${all.map((e) => e.name).join(', ')}); pass host= or set defaultHost in config`,
         { knownHosts: all.map((e) => e.name) },
       );
@@ -538,7 +538,7 @@ export function toResolvedHost(e: HostEntry): ResolvedHost {
     // (production), and a consumer testing `h.usage === 'production'` must see
     // that default, not undefined - failing open for an unclassified machine is
     // how a production box loses its protection. Unset-ness stays visible via
-    // usageDeclared where it is phrased (hostClassification, host_remember).
+    // usageDeclared where it is phrased (hostClassification, host_registry).
     usage: hostUsageOf(e).usage,
     usageDeclared: e.usage !== undefined,
   };

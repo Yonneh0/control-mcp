@@ -400,7 +400,7 @@ describe('ratchet: no tool result carries a forbidden codepoint', () => {
   });
 
   async function seedHost(): Promise<void> {
-    await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.10', os: 'linux' });
+    await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'box', address: '192.0.2.10', os: 'linux'  } });
   }
 
   it('exec: hostile stdout is escaped everywhere it lands (text + structured)', async () => {

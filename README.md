@@ -101,36 +101,47 @@ Nothing is asserted that was not observed:
   (`net_probe`, `wol_wake`, `arp_table`, `cdp_discover`) and the
   adb tools keep working with no config at all.
 
-## Tools (34)
+## Tools (31)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
 **Host discovery**
-- `host_list` — the sticky host registry (name, addresses, os, observed identity
-  facts, ssh user/credential refs, provenance, last seen); never any secrets.
+- `host_registry` — the sticky host store's operations (actions `list` /
+  `remember` / `forget`), without touching config.toml or restarting the server.
+  `list` returns the registry (name, addresses, os, observed identity facts, ssh
+  user/credential refs, provenance, last seen); never any secrets. `remember`
+  registers or updates an entry. New entries default to **pinned** (kept until
+  removed with `forget`); pass `pinned=false` to put one on the decay schedule,
+  and `retentionDays` for a per-entry window. Updating an existing entry needs
+  only its name (or alias/address) plus the fields that change — omitted fields
+  are kept. Fields: address, name, aliases, os, ssh user/port/key-path/password-
+  **env-name** (never the secret), observed hostname/LAN IP/MAC, pinned,
+  retentionDays.
 - `status` — overview of every known (or recently seen) machine: cached hostname/OS/
   LAN IP/MAC plus a fresh short TCP probe of the ssh port, an honest power
   implication, and days-since-last-contact. Read-only; `host=` narrows to one entry.
-- `host_remember` / `host_forget` — register or drop a registry entry without
-  touching config.toml or restarting the server. New entries default to
-  **pinned** (kept until `host_forget`); pass `pinned=false` to put one on the
-  decay schedule, and `retentionDays` for a per-entry window. Updating an
-  existing entry needs only its name (or alias/address) plus the fields that
-  change — omitted fields are kept. Fields: address, name, aliases, os, ssh
-  user/port/key-path/password-**env-name** (never the secret), observed
-  hostname/LAN IP/MAC, pinned, retentionDays.
-- `host_status` — probes one host over every configured interface: ping on each
-  address, SSH handshake, TCP/3389, and (for a declared Windows RDP account) the
-  live policy probe. Returns a per-interface verdict plus the RDP verdict with its
-  reason. It also separates **host** reachability (ping/ARP) from **SSH-service** reachability across an explicit state (`ready`, `auth`, `listening`, `refused`, `filtered`, `down`, `error`): a host that pings but whose port is refused, filtered, `listening` (open and a daemon answered but the handshake hasn't completed) or `auth` (open but the credential rejected) is UP and only the SSH service is down or misconfigured — it says so and tells you *not* to wake it. The probe proves the TCP port opens before negotiating, so a service that is answering is never reported as down, and an unauthenticated port is never reported as ready. An RDP `prerequisites present` verdict means port + policy + credential are in place, not that a session is proven. Run it before any RDP tool, or whenever a box is unclear.
+- `host_probe` — actions `status` / `metrics`. `status` probes one host over every
+  configured interface: ping on each address, SSH handshake, TCP/3389, and (for a
+  declared Windows RDP account) the live policy probe. Returns a per-interface
+  verdict plus the RDP verdict with its reason. It also separates **host**
+  reachability (ping/ARP) from **SSH-service** reachability across an explicit
+  state (`ready`, `auth`, `listening`, `refused`, `filtered`, `down`, `error`): a
+  host that pings but whose port is refused, filtered, `listening` (open and a
+  daemon answered but the handshake hasn't completed) or `auth` (open but the
+  credential rejected) is UP and only the SSH service is down or misconfigured — it
+  says so and tells you *not* to wake it. The probe proves the TCP port opens
+  before negotiating, so a service that is answering is never reported as down, and
+  an unauthenticated port is never reported as ready. An RDP `prerequisites
+  present` verdict means port + policy + credential are in place, not that a
+  session is proven. Run it before any RDP tool, or whenever a box is unclear.
 
 **System metrics** (one SSH exec → a normalized snapshot; sizes are DECIMAL MB/GB; a
 field that can't be measured is `null` + a warning, never a guess)
-- `host_metrics` — hostname, uptime, load average (Linux only), CPU count, memory and
-  swap, per-mount disk usage, and the top processes by memory — for any SSH host (Linux
-  `/proc` + `df -P` + `ps`; Windows one `Get-CimInstance`). `loadAvg` is always `null`
-  on Windows (no such measure) and Windows per-process CPU% is `null` (the cheap
-  snapshot does not measure it).
+- `host_probe` (action `metrics`) — hostname, uptime, load average (Linux only), CPU
+  count, memory and swap, per-mount disk usage, and the top processes by memory — for
+  any SSH host (Linux `/proc` + `df -P` + `ps`; Windows one `Get-CimInstance`).
+  `loadAvg` is always `null` on Windows (no such measure) and Windows per-process
+  CPU% is `null` (the cheap snapshot does not measure it).
 
 **Commands**
 - `exec` — one shell command over SSH; stdout/stderr/exit code/signal/truncation/
@@ -384,7 +395,7 @@ line resolves, the echoed wrapper is cut out, and the exit code is appended as
 
 **RDP** — declared per host by `capabilities.rdp = true` or a full `[hosts.rdp]`
 block (either counts, and the gate and the verdict agree). When declared,
-`host_status` measures the target instead of assuming: TCP/3389,
+`host_probe` (action `status`) measures the target instead of assuming: TCP/3389,
 `LimitBlankPasswordUse`, NLA (`UserAuthentication`), and a live network-logon probe.
 A stored Windows Credential Manager entry (`cmdkey`, target `TERMSRV/<address>`)
 counts as a credential path, as do `credentialTarget` / `passwordEnv`.
@@ -413,13 +424,13 @@ its exported `DllGetClassObject` (`MsRdpEx.MsRdpClientNotSafeForScripting` has n
 ProgID). So control **creation**, not the session hook, is the first blocker here:
 scripted RDP on that box needs a matching MsRdpEx registered for the runtime. This was
 measured, not assumed — the tool reported the failure verbatim rather than faking a
-session. `host_status` still measures the target's real RDP policy over SSH
+session. `host_probe` still measures the target's real RDP policy over SSH
 (listeners, `LimitBlankPasswordUse`, NLA, a live logon probe) independent of the local
 MsRdpEx control, and reported an accurate "refused — blank password + NLA" verdict on
 a second box. A `prerequisites present` verdict there means only that the target is
 reachable on 3389 with an acceptable policy and a configured credential; it is **not**
 proof this server can open a session — as above that path is not implemented, so
-`host_status` is a network/policy report, never a "RDP works" claim.
+`host_probe` is a network/policy report, never a "RDP works" claim.
 
 **ADB** — `adb` is invoked as argv arrays, never through `cmd.exe`. A missing binary
 is `adb_device status → available: false` and `CAPABILITY_UNAVAILABLE` on the operations
@@ -454,9 +465,9 @@ The config is a **seed, not the registry**. Hosts live in a sticky store at
 `%APPDATA%\control-mcp\hosts.json` (override with `CONTROL_MCP_HOSTS_PATH`):
 config entries are merged in at startup without clobbering runtime-observed
 facts, and any host you simply *reference* (`host="user@address"` on any host
-tool, or `host_remember`) is added automatically, tracked with last-seen/
+tool, or `host_registry`) is added automatically, tracked with last-seen/
 reachability, and pruned after 30 days unseen — no config edit and no restart
-required. Pinned entries (`host_remember` defaults new entries to pinned) are
+required. Pinned entries (`host_registry`'s remember action defaults new entries to pinned) are
 exempt from pruning; unpinned entries decay on the store-wide window
 (`CONTROL_MCP_HOST_RETENTION_DAYS`, default 30) or their own `retentionDays`.
 Missing or invalid config is no longer fatal: the server starts with
@@ -536,7 +547,7 @@ Rules the loader enforces:
   alternate).
 - Secrets: prefer env (`passwordEnv`, or the `CONTROL_MCP_PW_<HOST>` naming
   convention) or Windows Credential Manager. An inline `password` is supported and
-  never appears in tool results or logs; `host_list` reports only whether RDP is
+  never appears in tool results or logs; `host_registry` reports only whether RDP is
   configured.
 
 Environment variables control-mcp reads: `CONTROL_MCP_CONFIG_PATH` (config
@@ -555,7 +566,7 @@ Windows' `LimitBlankPasswordUse` (the default) rejects blank-password network lo
 so RDP for that account cannot authenticate no matter how the transport is
 configured, and NLA (`UserAuthentication=1`) then demands exactly the credential
 policy forbids. control-mcp derives this from measurement, not assumption: when
-`[hosts.rdp]` is declared for such a host, `host_status` probes network logon and
+`[hosts.rdp]` is declared for such a host, `host_probe` probes network logon and
 reports the refusal with the evidence. When no `[hosts.rdp]` block is present it
 short-circuits to `not-declared` first. Either verdict is correct and expected —
 **not** a bug and **not** a transport problem: do not retry with a different
@@ -626,7 +637,7 @@ and asserts a clean `initialize` handshake, tool-schema integrity, real tool res
 JSON-only stdout, and a clean exit on stdin EOF:
 
 ```bash
-python harness/mcp_stdio_harness.py node build/index.js --call host_list '{}'
+python harness/mcp_stdio_harness.py node build/index.js --call host_registry '{"args": {"action": "list"}}'
 ```
 
 ## Safety

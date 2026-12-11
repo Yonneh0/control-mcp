@@ -100,7 +100,7 @@ afterEach(() => {
 });
 
 async function seed(): Promise<void> {
-  await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.10', os: 'linux' });
+  await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'box', address: '192.0.2.10', os: 'linux'  } });
 }
 
 describe('file_read: UTF-8 validity gate', () => {

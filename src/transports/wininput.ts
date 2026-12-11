@@ -153,7 +153,7 @@ function ensureLoaded(): Record<string, any> {
         'CAPABILITY_UNAVAILABLE',
         `user32.dll could not be loaded: ${why}`,
         { cause: why },
-        'Window enumeration and injection bind user32.dll over FFI and need a machine that ships the Windows GUI libraries; from a host without them, use the SSH tools (exec, host_status), or the adb_* tools for Android devices.',
+        'Window enumeration and injection bind user32.dll over FFI and need a machine that ships the Windows GUI libraries; from a host without them, use the SSH tools (exec, host_probe), or the adb_* tools for Android devices.',
       );
     }
     api = {

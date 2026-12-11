@@ -102,8 +102,8 @@ const HINT_CODES: Array<{ code: ErrCode }> = CODE_NAMES.map((code) => ({ code })
 // once on an internal one). Deliberately not exact wording — the table may be
 // reworded, the anchor must stay.
 const RECOVERY_CONCEPTS = [
-  'host_status',
-  'host_list',
+  'host_probe',
+  'host_registry',
   'shell',
   'tools/list',
   'wol_wake',

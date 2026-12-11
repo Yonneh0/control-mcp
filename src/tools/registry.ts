@@ -379,7 +379,7 @@ export function createPipeline(
       entry = store.resolve(name, cfg?.defaultHost);
     } catch (err: unknown) {
       if (err instanceof HostResolveError) {
-        throw new ControlError(err.code, err.message, err.detail, err.code === 'BAD_ARGS' ? 'Call host_remember with an address (and ssh user/credential refs) to register a machine, or reference it as user@address.' : undefined);
+        throw new ControlError(err.code, err.message, err.detail, err.code === 'BAD_ARGS' ? 'Call host_registry (action "remember") with an address (and ssh user/credential refs) to register a machine, or reference it as user@address.' : undefined);
       }
       throw err;
     }
@@ -399,9 +399,9 @@ export function createPipeline(
     if (host.os === 'unknown') {
       throw new ControlError(
         'CAPABILITY_UNAVAILABLE',
-        `host "${host.name}" has no recorded OS; ${toolName} must not guess the shell dialect. Record it with host_remember(name="${host.name}", os="windows" or "linux").`,
+        `host "${host.name}" has no recorded OS; ${toolName} must not guess the shell dialect. Record it with host_registry (action "remember", name="${host.name}", os="windows" or "linux").`,
         { host: host.name },
-        `call host_remember with name="${host.name}" and os="windows" or os="linux"`,
+        `call host_registry (action "remember") with name="${host.name}" and os="windows" or os="linux"`,
       );
     }
     return host.os;
@@ -554,14 +554,14 @@ export function createPipeline(
     if (st.hwnd) return st.hwnd;
     const host = cfg?.hosts.find((h) => h.name === hostName);
     if (!host || (!host.rdp && !host.capabilities.rdp)) {
-      throw new ControlError('BAD_ARGS', `no RDP window for host "${hostName}": it has no rdp configured and rdp_connect recorded nothing. Run host_status to see whether RDP is refused by policy.`, { host: hostName });
+      throw new ControlError('BAD_ARGS', `no RDP window for host "${hostName}": it has no rdp configured and rdp_connect recorded nothing. Run host_probe (action "status") to see whether RDP is refused by policy.`, { host: hostName });
     }
     const matches = findAllWindows({ className: 'AxHostWindow' });
     if (matches.length === 1) return matches[0];
     if (matches.length > 1) {
       throw new ControlError('BAD_ARGS', `${matches.length} RDP windows are open and none is recorded for host "${hostName}"; rdp_* tools refuse to guess which session to drive. Connect through this server (rdp_connect) so the window handle is tracked per host.`, { host: hostName, candidates: matches });
     }
-    throw new ControlError('BAD_ARGS', 'no RDP window to act on: no "AxHostWindow" window is open and rdp_connect has not recorded an hwnd for this host. Run rdp_connect first, and host_status to see whether RDP is refused by policy.', { host: hostName });
+    throw new ControlError('BAD_ARGS', 'no RDP window to act on: no "AxHostWindow" window is open and rdp_connect has not recorded an hwnd for this host. Run rdp_connect first, and host_probe (action "status") to see whether RDP is refused by policy.', { host: hostName });
   }
 
   async function listenCdpGuarded(ifaceIndex: number, timeoutMs: number): Promise<CdpNeighbor[] | null> {
@@ -677,59 +677,199 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   const store = p.store;
 
   // ---------------------------------------------------------------- hosts --
-  p.noArgs(
-    'host_list',
-    'List the sticky host registry (name, addresses, os, observed identity facts, ssh user/credential refs, source config|runtime|tool, last seen) and never any secrets. The registry is seeded from config.toml at startup and grows by use; entries untouched for 30 days are pruned.',
-    () => {
-      const entries = store.all();
-      if (entries.length === 0) {
-        return toolText(
-          'no hosts known yet: reference a machine (host="user@address" on any host tool) or call host_remember; config.toml hosts are seeded at startup',
-          { hosts: [] },
-        );
-      }
-      const summary = entries.map((e) => {
-        const last = e.lastSeen ?? e.lastProbe ?? e.firstSeen;
-        const ageDays = (Date.now() - last) / 86400000;
-        const window = e.retentionDays ?? store.pruneAfterDays;
-        return {
-          name: e.name,
-          address: e.address,
-          alternateAddresses: e.alternateAddresses,
-          aliases: e.aliases,
-          os: e.os ?? null,
-          hostname: e.hostname ?? null,
-          lanIp: e.lanIp ?? null,
-          mac: e.mac ?? null,
-          description: e.description ?? null,
-          usage: hostUsageOf(e).usage,
-          usageDeclared: hostUsageOf(e).explicit,
-          sshUser: e.ssh?.user ?? null,
-          sshPort: e.ssh?.port ?? 22,
-          sshCredentialRef: e.ssh?.privateKeyPath ?? (e.ssh?.passwordEnv ? `env:${e.ssh.passwordEnv}` : null),
-          rdpConfigured: Boolean(e.rdp),
-          source: e.source,
-          pinned: e.pinned === true,
-          retentionDays: e.pinned === true ? null : (e.retentionDays ?? store.pruneAfterDays),
-          daysUntilDecay: e.pinned === true ? null : Math.max(0, Math.ceil(window - ageDays)),
-          lastSeen: e.lastSeen ?? null,
-          lastReachable: e.lastReachable ?? null,
-        };
-      });
-      const undeclared = summary.filter((h) => !h.usageDeclared).map((h) => h.name);
-      return toolText(
-        summary
-          .map(
-            (h) =>
-              `${h.name} ${h.address} os=${h.os ?? '?'} usage=${h.usage}${h.usageDeclared ? '' : '*'}${h.description ? ` "${h.description}"` : ''} ssh-user=${h.sshUser ?? '-'} source=${h.source} ${h.pinned ? 'pinned' : `decays in ${h.daysUntilDecay}d`} lastSeen=${h.lastSeen ? new Date(h.lastSeen).toISOString() : 'never'} reachable=${h.lastReachable ?? 'unknown'}`,
-          )
-          .join('\n') +
-          (undeclared.length > 0
-            ? `\n* usage UNSET for: ${undeclared.join(', ')} — assumed production (the restrictive reading). Classify with host_remember(name=..., usage=development|workstation) so an assistant knows what it may touch.`
-            : ''),
-        { hosts: summary, usageUndeclared: undeclared },
-      );
-    },
+  // host_registry: the registry-SCOPED store operations (list / remember /
+  // forget) — no host resolution happens here. The persisted operator note
+  // lives at args.description on the `remember` member — the same
+  // HostEntry.description field as before the merge, so the on-disk record
+  // format is unchanged; the tool-level description above is the intent line,
+  // like every other tool. `forget` stays confirm-free on purpose: it removes
+  // metadata, and a config.toml seed re-adds the entry on next startup.
+  p.registerActionTool(
+    'host_registry',
+    'Registry operations for the sticky host store — no host resolution; these act on the store itself. list: the registry (name, addresses, os, observed identity facts, ssh user/credential refs, source config|runtime|tool, last seen) and never any secrets; seeded from config.toml at startup, entries untouched for 30 days are pruned. remember: register or update one entry without touching config.toml or restarting — address (required only when creating), optional name/aliases, os, ssh user/port/key-path/password-ENV-NAME (never the secret), observed hostname/LAN IP/MAC, the operator classification (the args.description free text is the note persisted on the host record — not a call-purpose label — plus usage=production|development|workstation; an UNCLASSIFIED host is listed and treated as production everywhere), and retention policy; NEW entries default to pinned=true (pass pinned=false for the decay schedule, global 30 days unless retentionDays overrides); updating an existing entry: omit address and pass name (or an alias/address) plus whichever fields change — omitted fields are kept. forget: removes an entry WITHOUT confirmation — it is metadata, recoverable by restart while the machine is still declared in config.toml seeds (a seed re-adds it on next startup). Later host-scoped calls resolve by name, address, or alias.',
+    [
+      p.actionMember({
+        actions: ['list'],
+        fields: {},
+        run: () => {
+          const entries = store.all();
+          if (entries.length === 0) {
+            return toolText(
+              'no hosts known yet: reference a machine (host="user@address" on any host tool) or call host_registry (action "remember"); config.toml hosts are seeded at startup',
+              { hosts: [] },
+            );
+          }
+          const summary = entries.map((e) => {
+            const last = e.lastSeen ?? e.lastProbe ?? e.firstSeen;
+            const ageDays = (Date.now() - last) / 86400000;
+            const window = e.retentionDays ?? store.pruneAfterDays;
+            return {
+              name: e.name,
+              address: e.address,
+              alternateAddresses: e.alternateAddresses,
+              aliases: e.aliases,
+              os: e.os ?? null,
+              hostname: e.hostname ?? null,
+              lanIp: e.lanIp ?? null,
+              mac: e.mac ?? null,
+              description: e.description ?? null,
+              usage: hostUsageOf(e).usage,
+              usageDeclared: hostUsageOf(e).explicit,
+              sshUser: e.ssh?.user ?? null,
+              sshPort: e.ssh?.port ?? 22,
+              sshCredentialRef: e.ssh?.privateKeyPath ?? (e.ssh?.passwordEnv ? `env:${e.ssh.passwordEnv}` : null),
+              rdpConfigured: Boolean(e.rdp),
+              source: e.source,
+              pinned: e.pinned === true,
+              retentionDays: e.pinned === true ? null : (e.retentionDays ?? store.pruneAfterDays),
+              daysUntilDecay: e.pinned === true ? null : Math.max(0, Math.ceil(window - ageDays)),
+              lastSeen: e.lastSeen ?? null,
+              lastReachable: e.lastReachable ?? null,
+            };
+          });
+          const undeclared = summary.filter((h) => !h.usageDeclared).map((h) => h.name);
+          return toolText(
+            summary
+              .map(
+                (h) =>
+                  `${h.name} ${h.address} os=${h.os ?? '?'} usage=${h.usage}${h.usageDeclared ? '' : '*'}${h.description ? ` "${h.description}"` : ''} ssh-user=${h.sshUser ?? '-'} source=${h.source} ${h.pinned ? 'pinned' : `decays in ${h.daysUntilDecay}d`} lastSeen=${h.lastSeen ? new Date(h.lastSeen).toISOString() : 'never'} reachable=${h.lastReachable ?? 'unknown'}`,
+              )
+              .join('\n') +
+              (undeclared.length > 0
+                ? `\n* usage UNSET for: ${undeclared.join(', ')} — assumed production (the restrictive reading). Classify with host_registry (action "remember", name=..., usage=development|workstation) so an assistant knows what it may touch.`
+                : ''),
+            { hosts: summary, usageUndeclared: undeclared },
+          );
+        },
+      }),
+      p.actionMember({
+        actions: ['remember'],
+        fields: {
+          address: z.string().min(1).optional().describe('IP or hostname; required to create a new entry'),
+          name: z.string().optional().describe('Canonical name (default: sanitized address when creating)'),
+          aliases: z.array(z.string()).optional(),
+          os: z.enum(['windows', 'linux']).optional(),
+          user: z.string().optional().describe('ssh user'),
+          port: z.number().int().min(1).max(65535).optional(),
+          privateKeyPath: z.string().optional(),
+          passwordEnv: z.string().regex(/^[A-Z0-9_]+$/, 'passwordEnv must be an UPPER_SNAKE_CASE environment variable name').optional(),
+          hostname: z.string().optional(),
+          lanIp: z.string().optional(),
+          mac: z.string().optional(),
+          description: z
+            .string()
+            .max(HOST_DESCRIPTION_MAX)
+            .optional()
+            .describe(`Free-text note persisted on the host record and shown on every status surface, e.g. "Development Linux Inference Server (CUDA)" (max ${HOST_DESCRIPTION_MAX} chars). Describes WHAT THIS HOST IS for operators — not what a call or session is doing: call-purpose text does not belong here; it is stored verbatim and read by every later status query.`),
+          usage: z
+            .enum(HOST_USAGES)
+            .optional()
+            .describe('What this machine is for. An UNSET host is treated as production, so classify the boxes you want an assistant to test on freely'),
+          alternateAddresses: z.array(z.string()).optional(),
+          pinned: z.boolean().optional().describe('true = exempt from decay pruning (default for new entries); false = decays per retentionDays/global window'),
+          retentionDays: z.number().int().min(1).max(3650).optional().describe('Per-entry decay window in days (default: store-wide window, 30)'),
+        },
+        run: (args) => {
+          // F6: a leading dash in the address would later be parsed as a flag by
+          // anything that feeds it to a command line; refuse at the door.
+          if (args.address !== undefined && args.address.startsWith('-')) {
+            throw new ControlError(
+              'BAD_ARGS',
+              `address must not start with "-": ${args.address}`,
+              { address: args.address },
+              'pass a bare IP or hostname; a leading dash can be parsed as a command-line flag by later probes',
+            );
+          }
+          const existing = (args.name ? store.get(args.name) : undefined) ?? (args.address ? store.get(args.address) : undefined);
+          if (!existing && !args.address) {
+            return toolError(
+              'BAD_ARGS',
+              'host_registry (action "remember") needs address= to create a new entry; to update an existing one pass name= (or an alias/address) instead',
+              { knownHosts: store.all().map((e) => e.name) },
+              'call host_registry (action "list") to see known entries, then host_registry (action "remember", name=..., ...) to update one',
+            );
+          }
+          const name = args.name?.trim() || existing?.name || sanitizeHostName(args.address ?? '');
+          // The zod enum is the client-facing boundary; this is the one that matters
+          // for what gets STORED. A half-classified machine is worse than an
+          // unclassified one: the reader of a bogus value cannot tell it was a typo,
+          // and a reload silently demotes it to the default. Refuse with the list.
+          if (args.usage !== undefined && !HOST_USAGES.includes(args.usage)) {
+            throw new ControlError(
+              'BAD_ARGS',
+              `usage must be one of ${HOST_USAGES.join(', ')}; got ${JSON.stringify(args.usage)}`,
+              { name, usage: args.usage, allowed: [...HOST_USAGES] },
+              'host_registry does not guess a classification. An unclassified host is read as production, so name the one that applies; use host_registry (action "list") to see what is already recorded.',
+            );
+          }
+          if (args.description !== undefined && args.description.length > HOST_DESCRIPTION_MAX) {
+            throw new ControlError(
+              'BAD_ARGS',
+              `description must be at most ${HOST_DESCRIPTION_MAX} characters (got ${args.description.length})`,
+              { name, length: args.description.length },
+              'this note is echoed on every status surface, so it is capped on purpose: keep the one line that tells an assistant what the machine is, and leave the long version in your hardware docs',
+            );
+          }
+          const entry = store.upsert({
+            name,
+            ...(args.address ? { address: args.address.trim() } : {}),
+            aliases: args.aliases,
+            os: args.os,
+            ssh: {
+              ...(args.user !== undefined ? { user: args.user } : {}),
+              ...(args.port !== undefined ? { port: args.port } : {}),
+              ...(args.privateKeyPath !== undefined ? { privateKeyPath: args.privateKeyPath } : {}),
+              ...(args.passwordEnv !== undefined ? { passwordEnv: args.passwordEnv } : {}),
+            },
+            hostname: args.hostname,
+            lanIp: args.lanIp,
+            mac: args.mac,
+            description: args.description,
+            usage: args.usage,
+            alternateAddresses: args.alternateAddresses,
+            pinned: args.pinned !== undefined ? args.pinned : existing ? existing.pinned : true,
+            retentionDays: args.retentionDays,
+            source: 'tool',
+          });
+          store.save();
+          // STORE-1r visibility: when the address changed, the store dropped the
+          // observed facts measured at the old address. Surface that in the result
+          // (the caller's window) rather than leaving it only in the server log.
+          const droppedObservedFacts = (['hostname', 'lanIp', 'mac'] as const).filter(
+            (f) => existing !== undefined && existing[f] !== undefined && entry[f] === undefined,
+          );
+          const addressChanged =
+            existing !== undefined && args.address !== undefined && entry.address.toLowerCase() !== existing.address.toLowerCase();
+          let changeNote = '';
+          if (addressChanged) {
+            changeNote =
+              droppedObservedFacts.length > 0
+                ? `; address changed ${existing.address} -> ${entry.address}: dropped observed fact(s) ${droppedObservedFacts.join(', ')} measured at the old address - re-record with host_registry (action "remember") if still accurate`
+                : `; address changed ${existing.address} -> ${entry.address}`;
+          }
+          const policy = entry.pinned
+            ? 'pinned (kept until host_registry (action "forget") removes it)'
+            : `decaying after ${entry.retentionDays ?? 'store-wide'} day(s) without contact`;
+          return toolText(
+            `${existing ? 'updated' : 'remembered'} ${entry.name} -> ${entry.address} (user=${entry.ssh?.user ?? '-'}, port=${entry.ssh?.port ?? 22}, os=${entry.os ?? 'unknown'}); ${hostClassification(entry)}; ${policy}; ${store.all().length} known host(s)${changeNote}`,
+            { entry, classification: hostUsageOf(entry), addressChanged, droppedObservedFacts: [...droppedObservedFacts] },
+          );
+        },
+      }),
+      p.actionMember({
+        actions: ['forget'],
+        fields: {
+          name: z.string().min(1).describe('Entry name, alias, or address to forget'),
+        },
+        run: ({ name }) => {
+          const entry = store.get(name);
+          if (!entry) return toolError('BAD_ARGS', `no known host matches "${name}"`, { knownHosts: store.all().map((e) => e.name) });
+          store.remove(entry.name);
+          store.save();
+          return toolText(`forgot ${entry.name} (${entry.address}); ${store.all().length} known host(s)`, { removed: entry.name });
+        },
+      }),
+    ],
   );
 
   p.define(
@@ -739,7 +879,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     async ({ host }) => {
       const entries = host !== undefined ? [store.resolve(host, cfg?.defaultHost)] : store.all();
       if (entries.length === 0) {
-        return toolText('no hosts known yet: reference a machine (host="user@address") or call host_remember', { entries: [] });
+        return toolText('no hosts known yet: reference a machine (host="user@address") or call host_registry (action "remember")', { entries: [] });
       }
       const rows = await Promise.all(
         entries.map(async (e) => {
@@ -785,179 +925,110 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           )
           .join('\n') +
           (unclassified.length > 0
-            ? `\n* usage UNSET for: ${unclassified.join(', ')} — assumed production (the restrictive reading). Classify with host_remember(name=..., usage=development|workstation) so an assistant knows what it may touch.`
+            ? `\n* usage UNSET for: ${unclassified.join(', ')} — assumed production (the restrictive reading). Classify with host_registry (action "remember", name=..., usage=development|workstation) so an assistant knows what it may touch.`
             : ''),
         { generatedAt: new Date().toISOString(), pruneAfterDays: 30, entries: rows, usageUndeclared: unclassified },
       );
     },
   );
 
-  p.define(
-    'host_remember',
-    'Register or update a sticky host entry without touching config.toml or restarting: address (required only when creating), optional name/aliases, os, ssh user/port/key-path/password-ENV-NAME (never the secret), observed hostname/LAN IP/MAC, the operator classification (description free text + usage=production|development|workstation — an UNCLASSIFIED host is listed and treated as production everywhere), and retention policy. NEW entries default to pinned=true (kept until host_forget); pass pinned=false to put them on the decay schedule (global 30 days unless retentionDays overrides). Updating an existing entry: omit address and pass name (or an alias/address) plus whichever fields change; omitted fields are kept. Later host-scoped calls resolve by name, address, or alias.',
-    {
-      address: z.string().min(1).optional().describe('IP or hostname; required to create a new entry'),
-      name: z.string().optional().describe('Canonical name (default: sanitized address when creating)'),
-      aliases: z.array(z.string()).optional(),
-      os: z.enum(['windows', 'linux']).optional(),
-      user: z.string().optional().describe('ssh user'),
-      port: z.number().int().min(1).max(65535).optional(),
-      privateKeyPath: z.string().optional(),
-      passwordEnv: z.string().regex(/^[A-Z0-9_]+$/, 'passwordEnv must be an UPPER_SNAKE_CASE environment variable name').optional(),
-      hostname: z.string().optional(),
-      lanIp: z.string().optional(),
-      mac: z.string().optional(),
-      description: z
-        .string()
-        .max(HOST_DESCRIPTION_MAX)
-        .optional()
-        .describe(`Free-text note persisted on the host record and shown on every status surface, e.g. "Development Linux Inference Server (CUDA)" (max ${HOST_DESCRIPTION_MAX} chars). Describes WHAT THIS HOST IS for operators — not what a call or session is doing: call-purpose text does not belong here; it is stored verbatim and read by every later status query.`),
-      usage: z
-        .enum(HOST_USAGES)
-        .optional()
-        .describe('What this machine is for. An UNSET host is treated as production, so classify the boxes you want an assistant to test on freely'),
-      alternateAddresses: z.array(z.string()).optional(),
-      pinned: z.boolean().optional().describe('true = exempt from decay pruning (default for new entries); false = decays per retentionDays/global window'),
-      retentionDays: z.number().int().min(1).max(3650).optional().describe('Per-entry decay window in days (default: store-wide window, 30)'),
-    },
-    (args) => {
-      // F6: a leading dash in the address would later be parsed as a flag by
-      // anything that feeds it to a command line; refuse at the door.
-      if (args.address !== undefined && args.address.startsWith('-')) {
-        throw new ControlError(
-          'BAD_ARGS',
-          `address must not start with "-": ${args.address}`,
-          { address: args.address },
-          'pass a bare IP or hostname; a leading dash can be parsed as a command-line flag by later probes',
-        );
-      }
-      const existing = (args.name ? store.get(args.name) : undefined) ?? (args.address ? store.get(args.address) : undefined);
-      if (!existing && !args.address) {
-        return toolError(
-          'BAD_ARGS',
-          'host_remember needs address= to create a new entry; to update an existing one pass name= (or an alias/address) instead',
-          { knownHosts: store.all().map((e) => e.name) },
-          'call host_list to see known entries, then host_remember(name=..., ...) to update one',
-        );
-      }
-      const name = args.name?.trim() || existing?.name || sanitizeHostName(args.address ?? '');
-      // The zod enum is the client-facing boundary; this is the one that matters
-      // for what gets STORED. A half-classified machine is worse than an
-      // unclassified one: the reader of a bogus value cannot tell it was a typo,
-      // and a reload silently demotes it to the default. Refuse with the list.
-      if (args.usage !== undefined && !HOST_USAGES.includes(args.usage)) {
-        throw new ControlError(
-          'BAD_ARGS',
-          `usage must be one of ${HOST_USAGES.join(', ')}; got ${JSON.stringify(args.usage)}`,
-          { name, usage: args.usage, allowed: [...HOST_USAGES] },
-          'host_remember does not guess a classification. An unclassified host is read as production, so name the one that applies; use host_list to see what is already recorded.',
-        );
-      }
-      if (args.description !== undefined && args.description.length > HOST_DESCRIPTION_MAX) {
-        throw new ControlError(
-          'BAD_ARGS',
-          `description must be at most ${HOST_DESCRIPTION_MAX} characters (got ${args.description.length})`,
-          { name, length: args.description.length },
-          'this note is echoed on every status surface, so it is capped on purpose: keep the one line that tells an assistant what the machine is, and leave the long version in your hardware docs',
-        );
-      }
-      const entry = store.upsert({
-        name,
-        ...(args.address ? { address: args.address.trim() } : {}),
-        aliases: args.aliases,
-        os: args.os,
-        ssh: {
-          ...(args.user !== undefined ? { user: args.user } : {}),
-          ...(args.port !== undefined ? { port: args.port } : {}),
-          ...(args.privateKeyPath !== undefined ? { privateKeyPath: args.privateKeyPath } : {}),
-          ...(args.passwordEnv !== undefined ? { passwordEnv: args.passwordEnv } : {}),
+  // host_probe: the HOST-scoped probes — both actions resolve one machine via
+  // requireHost. (The registry-wide `status` tool keeps its own scope: it sweeps
+  // every known entry and stays a separate tool.)
+  p.registerActionTool(
+    'host_probe',
+    'Probe one host over every configured interface (ping, tcp/22, tcp/3389, Windows RDP policy) and report the honest verdict for each transport, including the exact reason RDP is refused. It separates HOST reachability (does anything answer ping / ARP) from SSH-SERVICE reachability: a refused or filtered port on a pinging host means the box is UP and only the SSH daemon is down, NOT that you should try to wake it. Run this before any RDP tool when you do not know why a box will not connect. The metrics action is one SSH exec returning a normalized system snapshot for the host: hostname, uptime, load average, cpu count, memory and swap, per-mount disk usage, and the top processes by memory. Linux reads /proc plus df -P and ps; Windows runs one encoded PowerShell script over Get-CimInstance. Every field a source cannot give is null with a matching note in warnings — never a guess (no MemAvailable means no memUsed; Windows has no load average and no per-process CPU%). Sizes are DECIMAL MB/GB (10^6 bytes), not MiB.',
+    [
+      p.actionMember({
+        actions: ['status'],
+        fields: {
+          host: z.string().optional().describe('Host name or address (default when only one host is configured)'),
         },
-        hostname: args.hostname,
-        lanIp: args.lanIp,
-        mac: args.mac,
-        description: args.description,
-        usage: args.usage,
-        alternateAddresses: args.alternateAddresses,
-        pinned: args.pinned !== undefined ? args.pinned : existing ? existing.pinned : true,
-        retentionDays: args.retentionDays,
-        source: 'tool',
-      });
-      store.save();
-      // STORE-1r visibility: when the address changed, the store dropped the
-      // observed facts measured at the old address. Surface that in the result
-      // (the caller's window) rather than leaving it only in the server log.
-      const droppedObservedFacts = (['hostname', 'lanIp', 'mac'] as const).filter(
-        (f) => existing !== undefined && existing[f] !== undefined && entry[f] === undefined,
-      );
-      const addressChanged =
-        existing !== undefined && args.address !== undefined && entry.address.toLowerCase() !== existing.address.toLowerCase();
-      let changeNote = '';
-      if (addressChanged) {
-        changeNote =
-          droppedObservedFacts.length > 0
-            ? `; address changed ${existing.address} -> ${entry.address}: dropped observed fact(s) ${droppedObservedFacts.join(', ')} measured at the old address - re-record with host_remember if still accurate`
-            : `; address changed ${existing.address} -> ${entry.address}`;
-      }
-      const policy = entry.pinned
-        ? 'pinned (kept until host_forget)'
-        : `decaying after ${entry.retentionDays ?? 'store-wide'} day(s) without contact`;
-      return toolText(
-        `${existing ? 'updated' : 'remembered'} ${entry.name} -> ${entry.address} (user=${entry.ssh?.user ?? '-'}, port=${entry.ssh?.port ?? 22}, os=${entry.os ?? 'unknown'}); ${hostClassification(entry)}; ${policy}; ${store.all().length} known host(s)${changeNote}`,
-        { entry, classification: hostUsageOf(entry), addressChanged, droppedObservedFacts: [...droppedObservedFacts] },
-      );
-    },
-  );
-
-  p.define(
-    'host_forget',
-    'Remove a sticky host entry from the registry (config.toml seeds re-add it on next startup if still declared there).',
-    { name: z.string().min(1).describe('Entry name, alias, or address to forget') },
-    ({ name }) => {
-      const entry = store.get(name);
-      if (!entry) return toolError('BAD_ARGS', `no known host matches "${name}"`, { knownHosts: store.all().map((e) => e.name) });
-      store.remove(entry.name);
-      store.save();
-      return toolText(`forgot ${entry.name} (${entry.address}); ${store.all().length} known host(s)`, { removed: entry.name });
-    },
-  );
-
-  p.define(
-    'host_status',
-    'Probe one host over every configured interface (ping, tcp/22, tcp/3389, Windows RDP policy) and report the honest verdict for each transport, including the exact reason RDP is refused. It separates HOST reachability (does anything answer ping / ARP) from SSH-SERVICE reachability: a refused or filtered port on a pinging host means the box is UP and only the SSH daemon is down, NOT that you should try to wake it. Run this before any RDP tool when you do not know why a box will not connect.',
-    { host: z.string().optional().describe('Host name or address (default when only one host is configured)') },
-    async ({ host }) => {
-      const h = p.requireHost(host);
-      const status = await probeHost(h, ssh);
-      const pick = pickInterface(h.address, h.alternateAddresses, status.interfaces);
-      const rd = status.rdp;
-      const iface = Object.entries(status.interfaces).map(([a, ok]) => `${a}: ping ${ok ? 'ok' : 'failed'}`).join('; ');
-      const degradedNote = pick?.degraded ? ` (via alternate ${pick.address}; the primary ${h.address} did not answer)` : '';
-      const upAddrs = Object.entries(status.interfaces).filter(([, ok]) => ok).map(([a]) => a);
-      const st = status.ssh.state;
-      const sshLine =
-        st === 'ready'
-          ? `ssh: READY — service listening and authenticating (user=${status.ssh.user})`
-          : st === 'auth'
-            ? `ssh: LISTENING but not authenticated (user=${status.ssh.user}): the port is open and the daemon answered; fix the key/password, the host is up`
-            : st === 'listening'
-              ? `ssh: LISTENING — :${h.ssh.port ?? 22} is open and the daemon answered, but the SSH handshake did not complete (the service is still starting up, or a key-exchange/host-key algorithm mismatch). The box is UP and the service is answering — do NOT wake it; retry shortly, and treat it as a config problem only if it persists`
-              : st === 'refused'
-              ? `ssh: NOT LISTENING — the host is UP (it answered and refused the TCP connect on :${h.ssh.port ?? 22}); the SSH service is stopped or not started yet (common seconds after boot). Do NOT try to wake this box`
-              : st === 'filtered'
-                ? `ssh: NO RESPONSE — the host answers ping but :${h.ssh.port ?? 22} timed out/reset (service down or firewalled-to-drop). The box itself is reachable`
-                : st === 'down'
-                  ? unreachableSshNote()
-                  : `ssh: probe error: ${status.ssh.error ?? 'unknown'}`;
-      return toolText(
-        `host ${status.name} via ${status.address}${degradedNote}\n` +
-        `classification: ${hostClassification(h)}\n` +
-        `host: ${status.hostUp ? 'UP' : 'DOWN'} (${upAddrs.length ? `pinged ${upAddrs.join(', ')}` : 'no interface answered'})\n` +
-        `interfaces: ${iface || 'none probed'}\n` +
-        sshLine + '\n' +
-        `rdp: ${rd.available ? 'prerequisites present (NOT a verified session)' : 'refused'} -- ${rd.reason}`,
-        { status, rdpVerdict: rd, interfacePick: pick, classification: usageOfResolvedHost(h), description: h.description ?? null },
-      );
-    },
+        run: async ({ host }) => {
+          const h = p.requireHost(host);
+          const status = await probeHost(h, ssh);
+          const pick = pickInterface(h.address, h.alternateAddresses, status.interfaces);
+          const rd = status.rdp;
+          const iface = Object.entries(status.interfaces).map(([a, ok]) => `${a}: ping ${ok ? 'ok' : 'failed'}`).join('; ');
+          const degradedNote = pick?.degraded ? ` (via alternate ${pick.address}; the primary ${h.address} did not answer)` : '';
+          const upAddrs = Object.entries(status.interfaces).filter(([, ok]) => ok).map(([a]) => a);
+          const st = status.ssh.state;
+          const sshLine =
+            st === 'ready'
+              ? `ssh: READY — service listening and authenticating (user=${status.ssh.user})`
+              : st === 'auth'
+                ? `ssh: LISTENING but not authenticated (user=${status.ssh.user}): the port is open and the daemon answered; fix the key/password, the host is up`
+                : st === 'listening'
+                  ? `ssh: LISTENING — :${h.ssh.port ?? 22} is open and the daemon answered, but the SSH handshake did not complete (the service is still starting up, or a key-exchange/host-key algorithm mismatch). The box is UP and the service is answering — do NOT wake it; retry shortly, and treat it as a config problem only if it persists`
+                  : st === 'refused'
+                  ? `ssh: NOT LISTENING — the host is UP (it answered and refused the TCP connect on :${h.ssh.port ?? 22}); the SSH service is stopped or not started yet (common seconds after boot). Do NOT try to wake this box`
+                  : st === 'filtered'
+                    ? `ssh: NO RESPONSE — the host answers ping but :${h.ssh.port ?? 22} timed out/reset (service down or firewalled-to-drop). The box itself is reachable`
+                    : st === 'down'
+                      ? unreachableSshNote()
+                      : `ssh: probe error: ${status.ssh.error ?? 'unknown'}`;
+          return toolText(
+            `host ${status.name} via ${status.address}${degradedNote}\n` +
+            `classification: ${hostClassification(h)}\n` +
+            `host: ${status.hostUp ? 'UP' : 'DOWN'} (${upAddrs.length ? `pinged ${upAddrs.join(', ')}` : 'no interface answered'})\n` +
+            `interfaces: ${iface || 'none probed'}\n` +
+            sshLine + '\n' +
+            `rdp: ${rd.available ? 'prerequisites present (NOT a verified session)' : 'refused'} -- ${rd.reason}`,
+            { status, rdpVerdict: rd, interfacePick: pick, classification: usageOfResolvedHost(h), description: h.description ?? null },
+          );
+        },
+      }),
+      p.actionMember({
+        actions: ['metrics'],
+        fields: {
+          host: z.string().optional(),
+          timeoutMs: z.number().int().min(100).max(120000).default(30000),
+        },
+        run: async ({ host, timeoutMs }) => {
+          const h = p.requireHost(host);
+          const os: 'windows' | 'linux' = h.os === 'windows' ? 'windows' : 'linux';
+          const res = await p.runChecked(h, 'host_probe', buildMetricsCommand(os), timeoutMs);
+          const metrics = os === 'windows' ? parseWindowsMetrics(extractJson(res.stdout)) : parseLinuxMetrics(res.stdout);
+          // The Linux command is joined with ';' so its exit code is head's: a
+          // non-zero exit (or a timeout) deserves a note, never a silent pass.
+          if (res.code !== 0) metrics.warnings.push(`snapshot may be partial (exit ${res.code ?? 'not reported'})`);
+    
+          // Text built ONLY from non-null fields; every number on it is the
+          // structured object's own value (/1024 for GB) — no extra precision.
+          const gb = (mb: number): string => (mb / 1024).toFixed(1);
+          const pair = (used: number | null, total: number | null): string | null =>
+            total === null ? null : used === null ? `${gb(total)} GB total` : `${gb(used)}/${gb(total)} GB`;
+          const fmtUp = (sec: number): string => {
+            const s = Math.floor(sec);
+            const d = Math.floor(s / 86400);
+            const hr = Math.floor((s % 86400) / 3600);
+            const mn = Math.floor((s % 3600) / 60);
+            return d > 0 ? `${d}d ${hr}h` : hr > 0 ? `${hr}h ${mn}m` : mn > 0 ? `${mn}m` : `${s}s`;
+          };
+          const line = [`${h.name} (${os}):`];
+          line.push(`up ${metrics.uptimeSec === null ? '-' : fmtUp(metrics.uptimeSec)}`);
+          line.push(`load ${metrics.loadAvg === null ? '-' : metrics.loadAvg.map((v) => v.toFixed(2)).join(' ')}`);
+          line.push(`cpu ${metrics.cpuCount ?? '-'}`);
+          line.push(`mem ${pair(metrics.memUsedMb, metrics.memTotalMb) ?? '-'}`);
+          const swap = pair(metrics.swapUsedMb, metrics.swapTotalMb);
+          if (swap !== null) line.push(`swap ${swap}`);
+          for (const d of metrics.disks) {
+            const t = pair(d.usedMb, d.totalMb);
+            line.push(t ? `${d.mount} ${t}${d.usedPct === null ? '' : ` (${d.usedPct}%)`}` : `${d.mount} size not measured`);
+          }
+          const shown = metrics.topProcesses.slice(0, 3);
+          if (shown.length > 0) {
+            const more = metrics.topProcesses.length > shown.length ? ` (showing ${shown.length} of ${metrics.topProcesses.length})` : '';
+            line.push(`top: ${shown.map((pr) => `${pr.name}${pr.memMb === null ? '' : ` ${gb(pr.memMb)} GB`}`).join(', ')}${more}`);
+          }
+          const notes =
+            (metrics.warnings.length ? `\nwarnings: ${metrics.warnings.join('; ')}` : '') +
+            (res.truncated ? '\n[remote output was truncated at 2 MiB; this snapshot is incomplete]' : '') +
+            (res.timedOut ? '\n[timeout: TERM was requested; the remote command may still be running]' : '');
+          return toolText(`${line.join(', ')}${notes}`, { host: h.name, ...metrics });
+        },
+      }),
+    ],
   );
 
   // ---------------------------------------------------------------- command --
@@ -1001,59 +1072,6 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         `admin_exec ${h.name}: ${exitLabel(res)} [effective privilege: ${privilege}]${res.truncated ? ' [output truncated at the 2 MiB transport cap — the remaining bytes were dropped and are NOT available elsewhere in this result; re-run piping to e.g. "tail -c 2097152" or redirect to a file]' : ''}${outputPreview(res)}`,
         { host: h.name, address: h.address, command, privilege, stdout: res.stdout, stderr: res.stderr, exitCode: res.code, signal: res.signal, truncated: res.truncated, timedOut: res.timedOut, connectionLost: res.connectionLost ?? false, durationMs: res.durationMs },
       );
-    },
-  );
-
-  // ---------------------------------------------------------- system metrics --
-  p.define(
-    'host_metrics',
-    'One SSH exec returning a normalized system snapshot for any SSH host: hostname, uptime, load average, cpu count, memory and swap, per-mount disk usage, and the top processes by memory. Linux reads /proc plus df -P and ps; Windows runs one encoded PowerShell script over Get-CimInstance. Every field a source cannot give is null with a matching note in warnings — never a guess (no MemAvailable means no memUsed; Windows has no load average and no per-process CPU%). Sizes are DECIMAL MB/GB (10^6 bytes), not MiB.',
-    {
-      host: z.string().optional(),
-      timeoutMs: z.number().int().min(100).max(120000).default(30000),
-    },
-    async ({ host, timeoutMs }) => {
-      const h = p.requireHost(host);
-      const os: 'windows' | 'linux' = h.os === 'windows' ? 'windows' : 'linux';
-      const res = await p.runChecked(h, 'host_metrics', buildMetricsCommand(os), timeoutMs);
-      const metrics = os === 'windows' ? parseWindowsMetrics(extractJson(res.stdout)) : parseLinuxMetrics(res.stdout);
-      // The Linux command is joined with ';' so its exit code is head's: a
-      // non-zero exit (or a timeout) deserves a note, never a silent pass.
-      if (res.code !== 0) metrics.warnings.push(`snapshot may be partial (exit ${res.code ?? 'not reported'})`);
-
-      // Text built ONLY from non-null fields; every number on it is the
-      // structured object's own value (/1024 for GB) — no extra precision.
-      const gb = (mb: number): string => (mb / 1024).toFixed(1);
-      const pair = (used: number | null, total: number | null): string | null =>
-        total === null ? null : used === null ? `${gb(total)} GB total` : `${gb(used)}/${gb(total)} GB`;
-      const fmtUp = (sec: number): string => {
-        const s = Math.floor(sec);
-        const d = Math.floor(s / 86400);
-        const hr = Math.floor((s % 86400) / 3600);
-        const mn = Math.floor((s % 3600) / 60);
-        return d > 0 ? `${d}d ${hr}h` : hr > 0 ? `${hr}h ${mn}m` : mn > 0 ? `${mn}m` : `${s}s`;
-      };
-      const line = [`${h.name} (${os}):`];
-      line.push(`up ${metrics.uptimeSec === null ? '-' : fmtUp(metrics.uptimeSec)}`);
-      line.push(`load ${metrics.loadAvg === null ? '-' : metrics.loadAvg.map((v) => v.toFixed(2)).join(' ')}`);
-      line.push(`cpu ${metrics.cpuCount ?? '-'}`);
-      line.push(`mem ${pair(metrics.memUsedMb, metrics.memTotalMb) ?? '-'}`);
-      const swap = pair(metrics.swapUsedMb, metrics.swapTotalMb);
-      if (swap !== null) line.push(`swap ${swap}`);
-      for (const d of metrics.disks) {
-        const t = pair(d.usedMb, d.totalMb);
-        line.push(t ? `${d.mount} ${t}${d.usedPct === null ? '' : ` (${d.usedPct}%)`}` : `${d.mount} size not measured`);
-      }
-      const shown = metrics.topProcesses.slice(0, 3);
-      if (shown.length > 0) {
-        const more = metrics.topProcesses.length > shown.length ? ` (showing ${shown.length} of ${metrics.topProcesses.length})` : '';
-        line.push(`top: ${shown.map((pr) => `${pr.name}${pr.memMb === null ? '' : ` ${gb(pr.memMb)} GB`}`).join(', ')}${more}`);
-      }
-      const notes =
-        (metrics.warnings.length ? `\nwarnings: ${metrics.warnings.join('; ')}` : '') +
-        (res.truncated ? '\n[remote output was truncated at 2 MiB; this snapshot is incomplete]' : '') +
-        (res.timedOut ? '\n[timeout: TERM was requested; the remote command may still be running]' : '');
-      return toolText(`${line.join(', ')}${notes}`, { host: h.name, ...metrics });
     },
   );
 
@@ -1924,7 +1942,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           const pw = await p.power(h, action as 'reboot' | 'shutdown', timeoutMs);
           const tail =
             action === 'reboot'
-              ? 'the box will come back up; re-probe with host_status.'
+              ? 'the box will come back up; re-probe with host_probe (action "status").'
               : 'the box powers off; reach it again only by rebooting it on site, unless it answers a wake packet (see wol_wake or power action "cycle", and note the NIC must be armed).';
           return toolText(
             `power ${h.name} (${action}): "${pw.command}" issued; ${exitLabel(pw.result)} -- ${tail} ${pw.note} Classification: ${hostClassification(h)}.`,
@@ -1969,9 +1987,9 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           if (wake && useMac === undefined) {
             throw new ControlError(
               'BAD_ARGS',
-              `power cycle ${h.name}: wake=true but no MAC is known for this host — pass mac, or register it with host_remember(mac:...).`,
+              `power cycle ${h.name}: wake=true but no MAC is known for this host — pass mac, or register it with host_registry (action "remember", mac:...).`,
               { host: h.name },
-              'get the MAC from the box itself (ip link / Get-NetAdapter) or from arp_table while it is up, then host_remember to store it',
+              'get the MAC from the box itself (ip link / Get-NetAdapter) or from arp_table while it is up, then host_registry (action "remember") to store it',
             );
           }
           const { snapshot, duplicate } = await p.powerOps.start({
@@ -2108,7 +2126,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   // test/rdp-tools-characterization.test.ts.
   p.registerActionTool(
     'rdp_input',
-    'Drive an ALREADY-OPEN RDP window (found by class "AxHostWindow", else the hwnd rdp_connect recorded for the host) — it cannot create a session: on the acceptance box rdp_connect does not connect, so there is usually no window unless one was opened with mstsc, and this server cannot open a scripted RDP session in-process. screenshot — PrintWindow the window to an absolute PNG path and write it with fs; refuses an existing outputPath unless overwrite:true. click — send a mouse-click window message (WM_*) to the window; coordinates are client-area relative. key — send a key window message: key is a VK name (ENTER, LEFT, F1, ...) or vk is a number, with optional modifiers for a hotkey. type — send WM_CHAR window messages for printable text. All four forward to a session that already exists and fail with BAD_ARGS when no window is recorded/open for this host; with several open windows and none recorded, they refuse rather than guess which session to drive. Run host_status / rdp_connect status first.',
+    'Drive an ALREADY-OPEN RDP window (found by class "AxHostWindow", else the hwnd rdp_connect recorded for the host) — it cannot create a session: on the acceptance box rdp_connect does not connect, so there is usually no window unless one was opened with mstsc, and this server cannot open a scripted RDP session in-process. screenshot — PrintWindow the window to an absolute PNG path and write it with fs; refuses an existing outputPath unless overwrite:true. click — send a mouse-click window message (WM_*) to the window; coordinates are client-area relative. key — send a key window message: key is a VK name (ENTER, LEFT, F1, ...) or vk is a number, with optional modifiers for a hotkey. type — send WM_CHAR window messages for printable text. All four forward to a session that already exists and fail with BAD_ARGS when no window is recorded/open for this host; with several open windows and none recorded, they refuse rather than guess which session to drive. Run host_probe (action "status") / rdp_connect status first.',
     [
       p.actionMember({
         actions: ['screenshot'],
@@ -2215,7 +2233,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           const h = p.requireHost(host);
           // The monitor's host map is a startup snapshot; the sticky store grows at
           // runtime, so hand it the freshly resolved host before starting. Without
-          // this a host registered after boot (host_remember, or any host-scoped
+          // this a host registered after boot (host_registry, or any host-scoped
           // reference) is refused with a misleading "no known OS".
           p.events.ensureHost(h);
           if (intervalMs !== undefined) {
@@ -2804,7 +2822,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const user = ssh?.user;
       if (!pkp || !user) {
         return toolText(
-          `key_rotate ${action} ${h.name}: not rotation-managed — the host needs ssh.user and ssh.privateKeyPath inside its keys dir (set via host_remember)`,
+          `key_rotate ${action} ${h.name}: not rotation-managed — the host needs ssh.user and ssh.privateKeyPath inside its keys dir (set via host_registry)`,
           { host: h.name, action, performed: false },
         );
       }

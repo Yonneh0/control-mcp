@@ -1,6 +1,6 @@
 import { psCommand } from './windows.js';
 
-// Pure command builders and parsers for the host_metrics tool (one SSH exec ->
+// Pure command builders and parsers for the host_probe tool's metrics action (one SSH exec ->
 // a normalized system snapshot: hostname, uptime, load, cpu count, memory,
 // per-mount disk usage, top processes). Nothing here touches a transport: every
 // function is synchronous and unit-testable with no host, and the registry runs

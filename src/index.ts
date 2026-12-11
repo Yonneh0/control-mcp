@@ -22,11 +22,11 @@ function serverVersion(): string {
 }
 
 // A bad or missing config must not crash the server: the sticky host store
-// (and host_remember/status) still work, so only the config *seed* is absent.
+// (and host_registry/status) still work, so only the config *seed* is absent.
 function loadServerConfig(): ControlConfig | null {
   const path = CONTROL_MCP_CONFIG_PATH;
   if (!existsSync(path)) {
-    console.error(`control-mcp: no config file at ${path}; starting without a config seed. Hosts resolve from the sticky store (host_remember, or any host="user@address" reference); config.toml entries would be seeded if present.`);
+    console.error(`control-mcp: no config file at ${path}; starting without a config seed. Hosts resolve from the sticky store (host_registry, or any host="user@address" reference); config.toml entries would be seeded if present.`);
     return null;
   }
   try {

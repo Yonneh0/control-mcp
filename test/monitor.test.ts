@@ -663,7 +663,7 @@ describe('monitor_events primed reporting (MON-3)', () => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
   it('starts watching a host registered at runtime (not just config-seeded ones)', async () => {
-    await tools.get('host_remember')!.cb({ name: 'lin', address: '192.0.2.50', os: 'linux' });
+    await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'lin', address: '192.0.2.50', os: 'linux'  } });
     execImpl = () => execResult({ code: null, timedOut: true }); // unusable baseline
     const start = await tools.get('monitor')!.cb({ args: { action: 'start', host: 'lin' } });
     expect(start.isError).toBeUndefined();
@@ -671,7 +671,7 @@ describe('monitor_events primed reporting (MON-3)', () => {
   });
 
   it('reports an unprimed host as unprimed, never as merely quiet', async () => {
-    await tools.get('host_remember')!.cb({ name: 'lin', address: '192.0.2.51', os: 'linux' });
+    await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'lin', address: '192.0.2.51', os: 'linux'  } });
     execImpl = () => execResult({ code: null, timedOut: true }); // baseline poll times out
     const start = await tools.get('monitor')!.cb({ args: { action: 'start', host: 'lin' } });
     expect(start.isError).toBeUndefined();
@@ -686,7 +686,7 @@ describe('monitor_events primed reporting (MON-3)', () => {
   });
 
   it('still reports a primed quiet host as quiet, with primed: true', async () => {
-    await tools.get('host_remember')!.cb({ name: 'lin', address: '192.0.2.52', os: 'linux' });
+    await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'lin', address: '192.0.2.52', os: 'linux'  } });
     execImpl = () => execResult({ code: 0, stdout: '' }); // usable empty baseline
     const start = await tools.get('monitor')!.cb({ args: { action: 'start', host: 'lin' } });
     expect(start.isError).toBeUndefined();
@@ -698,7 +698,7 @@ describe('monitor_events primed reporting (MON-3)', () => {
   });
 
   it('the all-hosts drain names unprimed hosts instead of reading as all-quiet', async () => {
-    await tools.get('host_remember')!.cb({ name: 'lin', address: '192.0.2.53', os: 'linux' });
+    await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'lin', address: '192.0.2.53', os: 'linux'  } });
     execImpl = () => execResult({ code: null, timedOut: true });
     const start = await tools.get('monitor')!.cb({ args: { action: 'start', host: 'lin' } });
     expect(start.isError).toBeUndefined();

@@ -175,7 +175,7 @@ beforeAll(async () => {
     },
   } as unknown as SshTransport;
   dispose = registerTools(fakeServer as unknown as McpServer, null, sshStub);
-  await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.10', os: 'linux' });
+  await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'box', address: '192.0.2.10', os: 'linux'  } });
 });
 
 afterAll(() => {
@@ -442,8 +442,8 @@ beforeEach(async () => {
     },
   } as unknown as SshTransport;
   dispose = registerTools(fakeServer as unknown as McpServer, CFG, sshStub);
-  await tools.get('host_remember')!.cb({ name: 'linbox', address: '192.0.2.91', os: 'linux', user: 'op' });
-  await tools.get('host_remember')!.cb({ name: 'evbox2', address: '192.0.2.92', os: 'windows', user: 'op' });
+  await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'linbox', address: '192.0.2.91', os: 'linux', user: 'op'  } });
+  await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'evbox2', address: '192.0.2.92', os: 'windows', user: 'op'  } });
 });
 
 afterEach(() => {
@@ -715,11 +715,11 @@ const DISCLOSURE_LIMITATION =
 const DISCLOSURE_NO_SESSION =
   'No live session: this server cannot open a scripted RDP session in-process on this host. To drive a desktop, open an RDP window on the control machine first (e.g. mstsc); then the rdp_* tools act on that window. disconnect only clears our recorded state (MsRdpEx exports no terminate API).';
 const NO_WINDOW_TEXT =
-  'no RDP window to act on: no "AxHostWindow" window is open and rdp_connect has not recorded an hwnd for this host. Run rdp_connect first, and host_status to see whether RDP is refused by policy.';
+  'no RDP window to act on: no "AxHostWindow" window is open and rdp_connect has not recorded an hwnd for this host. Run rdp_connect first, and host_probe (action "status") to see whether RDP is refused by policy.';
 const MULTI_WINDOW_TEXT =
   '2 RDP windows are open and none is recorded for host "rdpbox"; rdp_* tools refuse to guess which session to drive. Connect through this server (rdp_connect) so the window handle is tracked per host.';
 const NO_RDP_CONFIG_TEXT =
-  'no RDP window for host "plainbox": it has no rdp configured and rdp_connect recorded nothing. Run host_status to see whether RDP is refused by policy.';
+  'no RDP window for host "plainbox": it has no rdp configured and rdp_connect recorded nothing. Run host_probe (action "status") to see whether RDP is refused by policy.';
 
 let dir: string;
 let prevHostsPath: string | undefined;
@@ -763,8 +763,8 @@ beforeEach(async () => {
     },
   } as unknown as SshTransport;
   dispose = registerTools(fakeServer as unknown as McpServer, CFG, sshStub);
-  await tools.get('host_remember')!.cb({ name: 'rdpbox', address: '192.0.2.90', os: 'windows', user: 'op' });
-  await tools.get('host_remember')!.cb({ name: 'plainbox', address: '192.0.2.91', os: 'windows', user: 'op' });
+  await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'rdpbox', address: '192.0.2.90', os: 'windows', user: 'op'  } });
+  await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'plainbox', address: '192.0.2.91', os: 'windows', user: 'op'  } });
 });
 
 afterEach(() => {
@@ -1092,8 +1092,8 @@ beforeAll(async () => {
     },
   } as unknown as SshTransport;
   dispose = registerTools(fakeServer as unknown as McpServer, null, sshStub);
-  await tools.get('host_remember')!.cb({ name: 'shbox', address: '192.0.2.81', os: 'linux', user: 'opuser' });
-  await tools.get('host_remember')!.cb({ name: 'noosbox', address: '192.0.2.82' });
+  await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'shbox', address: '192.0.2.81', os: 'linux', user: 'opuser'  } });
+  await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'noosbox', address: '192.0.2.82'  } });
 });
 
 afterAll(() => {
@@ -1337,8 +1337,8 @@ beforeAll(async () => {
     },
   } as unknown as SshTransport;
   dispose = registerTools(fakeServer as unknown as McpServer, null, sshStub);
-  await tools.get('host_remember')!.cb({ name: 'winbox', address: '192.0.2.77', os: 'windows' });
-  await tools.get('host_remember')!.cb({ name: 'linbox', address: '192.0.2.78', os: 'linux' });
+  await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'winbox', address: '192.0.2.77', os: 'windows'  } });
+  await tools.get('host_registry')!.cb({ args: { action: 'remember',  name: 'linbox', address: '192.0.2.78', os: 'linux'  } });
 });
 
 afterAll(() => {
