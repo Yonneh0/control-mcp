@@ -22,10 +22,13 @@
 //      on restart) and the merged description SAY so — pinned below.
 //   5. Store lifecycle unchanged: store.save() per write, not in dispose.
 //
-// The generic `status` tool (registry-wide overview) stays OUT OF SCOPE — the
-// unit is the five `host_*` tools only. Its dead-name strings were retokened
-// (host_registry/host_probe) with no behaviour change; that is token hygiene,
-// not a merge target.
+// Unit 5 then folded the generic `status` tool (registry-wide overview) into
+// host_probe as the `overview` action — body verbatim, minus its host-
+// narrowing parameter. The pins below cover it: schema (no host parameter),
+// the empty-store message, and a seeded sweep with probeTcp stubbed alongside
+// probeHost. (The five-host merge predated that; its dead-name strings were
+// retokened to host_registry/host_probe with no behaviour change — token
+// hygiene, not a merge target.)
 //
 // Method notes:
 //   - status is characterized by stubbing probeHost (vi.mock over netprobe.js
@@ -51,10 +54,11 @@ import { registerTools } from '../src/tools/registry.js';
 import { SshTransport, type ExecResult } from '../src/transports/ssh.js';
 import { HOST_DESCRIPTION_MAX } from '../src/hosts/store.js';
 
-// The probeHost seam. vi.mock factories are hoisted, so the mutable state
-// lives in vi.hoisted and the factory closes over it.
+// The probeHost/probeTcp seams. vi.mock factories are hoisted, so the mutable
+// state lives in vi.hoisted and the factory closes over it.
 const probeStub = vi.hoisted(() => ({
   impl: null as null | ((host: { name: string; address: string }) => unknown),
+  tcp: null as null | ((address: string, port: number) => { open: boolean }),
 }));
 vi.mock('../src/transports/netprobe.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/transports/netprobe.js')>();
@@ -64,7 +68,19 @@ vi.mock('../src/transports/netprobe.js', async (importOriginal) => {
     }
     return probeStub.impl(args[0] as { name: string; address: string });
   };
-  return { ...actual, probeHost: overrideProbeHost as typeof actual.probeHost };
+  // Unit 5: the folded-in overview body probes each entry's ssh port with
+  // probeTcp — stub it too; the fast tier does no real network.
+  const overrideProbeTcp = async (address: string, port: number) => {
+    if (!probeStub.tcp) {
+      throw new Error('probeTcp reached without a stub — characterization must not do real probes');
+    }
+    return probeStub.tcp(address, port);
+  };
+  return {
+    ...actual,
+    probeHost: overrideProbeHost as typeof actual.probeHost,
+    probeTcp: overrideProbeTcp as typeof actual.probeTcp,
+  };
 });
 
 type Captured = { description: string; inputSchema?: unknown; cb: (args: any) => Promise<any> };
@@ -122,6 +138,7 @@ beforeEach(() => {
   seenCmds.length = 0;
   respond = async () => result();
   probeStub.impl = null;
+  probeStub.tcp = null;
 });
 
 const seed = async (name: string, over: Record<string, unknown> = {}): Promise<void> => {
@@ -162,10 +179,15 @@ describe('inventory (post-merge)', () => {
     }
   });
 
-  it('the registry-wide `status` tool exists and is outside this unit', () => {
-    // `status` (overview of every known machine, cached facts + fresh ssh-port
-    // probe) was never one of the five host_* tools; it stays its own tool.
-    expect(tools.has('status')).toBe(true);
+  it('the registry-wide `status` tool is retired — its overview lives as host_probe(action "overview")', () => {
+    // Unit 5 folded the flat `status` tool into host_probe. The token scanner
+    // CANNOT prove this (SNAKE_RE requires an underscore, so bare `status` is
+    // invisible to it) — the live census is the proof: the tool is absent, and
+    // the overview action is present with no parameters beyond its
+    // discriminator.
+    expect(tools.has('status')).toBe(false);
+    const { find } = members('host_probe');
+    expect(Object.keys(find('overview')).sort()).toEqual(['action']);
   });
 });
 
@@ -177,6 +199,24 @@ describe('host_registry — list behavior (empty-registry pin; must run before a
       'no hosts known yet: reference a machine (host="user@address" on any host tool) or call host_registry (action "remember"); config.toml hosts are seeded at startup',
     );
     expect(sc(r)).toEqual({ hosts: [] });
+  });
+});
+
+describe('host_probe(overview) — empty-store behavior (must run before any seeding)', () => {
+  it('says no hosts known yet and points at host_registry, verbatim', async () => {
+    const r = await tools.get('host_probe')!.cb({ args: { action: 'overview' } });
+    expect(r.isError).toBeUndefined();
+    expect(text(r)).toBe('no hosts known yet: reference a machine (host="user@address") or call host_registry (action "remember")');
+    expect(sc(r)).toEqual({ entries: [] });
+  });
+
+  it('status/metrics refuse without a host when nothing is known (no default to resolve)', async () => {
+    for (const action of ['status', 'metrics']) {
+      const r = await tools.get('host_probe')!.cb({ args: { action } });
+      expect(r.isError, action).toBe(true);
+      expect(sc(r).code, action).toBe('BAD_ARGS');
+      expect(sc(r).hint, action).toBeTruthy();
+    }
   });
 });
 
@@ -211,6 +251,26 @@ describe('host_registry — list behavior (seeded)', () => {
   });
 });
 
+describe('host_probe — overview action (registry-wide sweep; unit 5 folded status in here)', () => {
+  it('sweeps every known entry with a short TCP probe and reports per entry, honestly', async () => {
+    await seed('overviewbox', { address: '192.0.2.56', os: 'linux' });
+    probeStub.tcp = () => ({ open: false });
+    const r = await tools.get('host_probe')!.cb({ args: { action: 'overview' } });
+    expect(r.isError).toBeUndefined();
+    const t = text(r);
+    expect(t).toContain('overviewbox 192.0.2.56 os=linux');
+    expect(t).toContain('ssh=closed/unreachable power=unreachable (power state not measured)');
+    expect(t).toContain('(0d ago)');
+    expect(t).toContain('usage UNSET for:');
+    const entries = sc(r).entries as Record<string, unknown>[];
+    const box = entries.find((e) => e.name === 'overviewbox');
+    expect(box).toBeTruthy();
+    expect(box!.sshReachableNow).toBe(false);
+    expect(box!.power).toBe('unreachable (power state not measured)');
+    expect(typeof box!.daysSinceContact).toBe('number');
+  });
+});
+
 describe('host_probe — schema (rulings 2 + 3)', () => {
   it('tops out as { description?, args } with description FIRST (ratchet-proof)', () => {
     const { shape } = members('host_probe');
@@ -222,10 +282,16 @@ describe('host_probe — schema (rulings 2 + 3)', () => {
 
   it('status member takes an optional host', () => {
     const { options, find } = members('host_probe');
-    expect(options.length).toBe(2);
+    expect(options.length).toBe(3);
     const status = find('status');
     expect(Object.keys(status).sort()).toEqual(['action', 'host']);
     expect(() => status.host.parse(undefined)).not.toThrow();
+  });
+
+  it('overview member takes NO host parameter — registry-wide sweep (unit 5)', () => {
+    const { find } = members('host_probe');
+    expect(Object.keys(find('overview')).sort()).toEqual(['action']);
+    expect(find('overview').action.parse('overview')).toBe('overview');
   });
 
   it('metrics member takes host + timeoutMs defaulting to 30000 within [100, 120000]', () => {
@@ -238,7 +304,7 @@ describe('host_probe — schema (rulings 2 + 3)', () => {
     expect(() => metrics.timeoutMs.parse(120001)).toThrow();
   });
 
-  it('carries both old descriptions verbatim: reachability separation + null honesty', () => {
+  it('carries every absorbed description verbatim: reachability separation + null honesty + registry-wide overview', () => {
     const d = tools.get('host_probe')!.description;
     // ruling 2 — host_status
     expect(d).toContain('It separates HOST reachability (does anything answer ping / ARP) from SSH-SERVICE reachability');
@@ -247,6 +313,11 @@ describe('host_probe — schema (rulings 2 + 3)', () => {
     // ruling 3 — host_metrics
     expect(d).toContain('Every field a source cannot give is null with a matching note in warnings — never a guess');
     expect(d).toContain('Sizes are DECIMAL MB/GB (10^6 bytes), not MiB');
+    // unit 5 — the folded registry-wide overview + the status/overview hazard split
+    expect(d).toContain('sweeps EVERY known (or recently seen) machine');
+    expect(d).toContain('Read-only; probes are short TCP connects, never logins');
+    expect(d).toContain('Do not confuse the two overview-shaped actions');
+    expect(d).toContain('takes NO host parameter');
   });
 });
 

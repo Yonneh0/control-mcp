@@ -101,7 +101,7 @@ Nothing is asserted that was not observed:
    (`net`), the adb tools, and `power` (action "wake" — a
    MAC alone needs no host record) keep working with no config at all.
 
-## Tools (24)
+## Tools (23)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -117,23 +117,27 @@ Nothing is asserted that was not observed:
   are kept. Fields: address, name, aliases, os, ssh user/port/key-path/password-
   **env-name** (never the secret), observed hostname/LAN IP/MAC, pinned,
   retentionDays.
-- `status` — overview of every known (or recently seen) machine: cached hostname/OS/
-  LAN IP/MAC plus a fresh short TCP probe of the ssh port, an honest power
-  implication, and days-since-last-contact. Read-only; `host=` narrows to one entry.
-- `host_probe` — actions `status` / `metrics`. `status` probes one host over every
-  configured interface: ping on each address, SSH handshake, TCP/3389, and (for a
-  declared Windows RDP account) the live policy probe. Returns a per-interface
-  verdict plus the RDP verdict with its reason. It also separates **host**
-  reachability (ping/ARP) from **SSH-service** reachability across an explicit
-  state (`ready`, `auth`, `listening`, `refused`, `filtered`, `down`, `error`): a
-  host that pings but whose port is refused, filtered, `listening` (open and a
-  daemon answered but the handshake hasn't completed) or `auth` (open but the
-  credential rejected) is UP and only the SSH service is down or misconfigured — it
-  says so and tells you *not* to wake it. The probe proves the TCP port opens
-  before negotiating, so a service that is answering is never reported as down, and
-  an unauthenticated port is never reported as ready. An RDP `prerequisites
-  present` verdict means port + policy + credential are in place, not that a
-  session is proven. Run it before any RDP tool, or whenever a box is unclear.
+- `host_probe` — actions `status` / `metrics` / `overview`. `status` probes one
+  named host over every configured interface: ping on each address, SSH
+  handshake, TCP/3389, and (for a declared Windows RDP account) the live policy
+  probe. Returns a per-interface verdict plus the RDP verdict with its reason. It
+  also separates **host** reachability (ping/ARP) from **SSH-service**
+  reachability across an explicit state (`ready`, `auth`, `listening`, `refused`,
+  `filtered`, `down`, `error`): a host that pings but whose port is refused,
+  filtered, `listening` (open and a daemon answered but the handshake hasn't
+  completed) or `auth` (open but the credential rejected) is UP and only the SSH
+  service is down or misconfigured — it says so and tells you *not* to wake it.
+  The probe proves the TCP port opens before negotiating, so a service that is
+  answering is never reported as down, and an unauthenticated port is never
+  reported as ready. An RDP `prerequisites present` verdict means port + policy +
+  credential are in place, not that a session is proven. Run it before any RDP
+  tool, or whenever a box is unclear. `overview` is the registry-wide sweep (the
+  retired standalone status tool, folded in as an action): cached identity facts
+  (hostname, OS, LAN IP/MAC) for every known or recently seen machine, plus a
+  fresh short TCP probe of each ssh port, an honest power implication, and
+  days-since-last-contact. Read-only — probes are short TCP connects, never
+  logins — and it takes NO host parameter; one named host is `status` with
+  `host`, and the two actions are not interchangeable.
 
 **System metrics** (one SSH exec → a normalized snapshot; sizes are DECIMAL MB/GB; a
 field that can't be measured is `null` + a warning, never a guess)

@@ -266,11 +266,13 @@ describe('tool-name integrity', () => {
 
   it('every registered tool name appears in README.md as a bounded token', () => {
     // Name coverage by construction: the snake_case phantom scans above cannot
-    // see single-word tool names (`status`, `exec`, `shell`), so this pins the
-    // registered -> documented direction for EVERY name with identifier
-    // boundaries — `exec` is not "covered" by `admin_exec`, `status` not by
-    // `host_probe`. Catches typos and any future merge that forgets the
-    // README entry.
+    // see single-word tool names (`exec`, `shell`, `net`, `power`, `monitor`),
+    // so this pins the registered -> documented direction for EVERY name with
+    // identifier boundaries — `exec` is not "covered" by `admin_exec`.
+    // Catches typos and any future merge that forgets the README entry. (The
+    // retired `status` tool was exactly such a single-word name: these scans
+    // could never prove its absence — the live census in the host-tools
+    // characterization proves it instead.)
     const readme = readFileSync(README_PATH, 'utf8');
     const missing = [...names]
       .filter((n) => !new RegExp(`(^|[^\\w])${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\w]|$)`).test(readme))
@@ -439,8 +441,10 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // (net_probe joined net as the probe action): 8 - 1 - 2 - 1 = 4. The win
     // merge removed win_events_query, the bucket's last flat schema (it joined
     // `win` as the events action; win_security and win_maintenance were
-    // descriptionFirst tools all along): 4 - 1 = 3.
-    expect(pendingDescription).toBe(3);
+    // descriptionFirst tools all along): 4 - 1 = 3. The `status` retirement
+    // removed it from this bucket too — its overview joined host_probe as the
+    // overview action, and it was one of the bucket's flat schemas: 3 - 1 = 2.
+    expect(pendingDescription).toBe(2);
     expect(descriptionFirst + pendingDescription).toBe(tools.size);
   });
 

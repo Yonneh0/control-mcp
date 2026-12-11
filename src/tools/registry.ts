@@ -872,72 +872,14 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     ],
   );
 
-  p.define(
-    'status',
-    'Overview of every known (or recently seen) machine: cached identity facts (hostname, OS, LAN IP, MAC) plus a fresh reachability probe of the ssh port, power implication, and age since last contact. Read-only; probes are short TCP connects, never logins. Pass host to narrow to one entry.',
-    { host: z.string().optional().describe('Host name/address to narrow to; omit for all known hosts') },
-    async ({ host }) => {
-      const entries = host !== undefined ? [store.resolve(host, cfg?.defaultHost)] : store.all();
-      if (entries.length === 0) {
-        return toolText('no hosts known yet: reference a machine (host="user@address") or call host_registry (action "remember")', { entries: [] });
-      }
-      const rows = await Promise.all(
-        entries.map(async (e) => {
-          const port = e.ssh?.port ?? 22;
-          let sshOpen = false;
-          try {
-            sshOpen = (await probeTcp(e.address, port, 1500)).open;
-          } catch {
-            sshOpen = false;
-          }
-          store.touch(e.name, sshOpen);
-          const last = e.lastSeen ?? e.lastProbe ?? e.firstSeen;
-          return {
-            name: e.name,
-            address: e.address,
-            os: e.os ?? 'unknown',
-            hostname: e.hostname ?? null,
-            lanIp: e.lanIp ?? null,
-            mac: e.mac ?? null,
-            description: e.description ?? null,
-            usage: hostUsageOf(e).usage,
-            usageDeclared: hostUsageOf(e).explicit,
-            sshPort: port,
-            sshUser: e.ssh?.user ?? null,
-            credsRecorded: Boolean(e.ssh?.privateKeyPath || e.ssh?.passwordEnv || e.ssh?.user),
-            sshReachableNow: sshOpen,
-            power: sshOpen ? 'reachable (ssh port answered; power on implied)' : 'unreachable (power state not measured)',
-            pinned: e.pinned === true,
-            retentionDays: e.pinned === true ? null : (e.retentionDays ?? store.pruneAfterDays),
-            lastSeen: e.lastSeen ? new Date(e.lastSeen).toISOString() : null,
-            daysSinceContact: Math.round((Date.now() - last) / 86400000),
-            source: e.source,
-          };
-        }),
-      );
-      store.save();
-      const unclassified = rows.filter((r) => !r.usageDeclared).map((r) => r.name);
-      return toolText(
-        rows
-          .map(
-            (r) =>
-              `${r.name} ${r.address} os=${r.os} usage=${r.usage}${r.usageDeclared ? '' : '*'}${r.description ? ` "${r.description}"` : ''} ssh=${r.sshReachableNow ? 'OPEN' : 'closed/unreachable'} power=${r.power} lastSeen=${r.lastSeen ?? 'never'} (${r.daysSinceContact}d ago)`,
-          )
-          .join('\n') +
-          (unclassified.length > 0
-            ? `\n* usage UNSET for: ${unclassified.join(', ')} — assumed production (the restrictive reading). Classify with host_registry (action "remember", name=..., usage=development|workstation) so an assistant knows what it may touch.`
-            : ''),
-        { generatedAt: new Date().toISOString(), pruneAfterDays: 30, entries: rows, usageUndeclared: unclassified },
-      );
-    },
-  );
-
-  // host_probe: the HOST-scoped probes — both actions resolve one machine via
-  // requireHost. (The registry-wide `status` tool keeps its own scope: it sweeps
-  // every known entry and stays a separate tool.)
+  // host_probe: three actions, two scopes — `status` and `metrics` resolve ONE
+  // machine via requireHost; `overview` sweeps every known entry and takes no
+  // host parameter. Unit 5 folded the old registry-wide `status` tool in here
+  // (body verbatim, minus its host-narrowing parameter); the bare word "status"
+  // now means the per-host action, never the registry-wide sweep.
   p.registerActionTool(
     'host_probe',
-    'Probe one host over every configured interface (ping, tcp/22, tcp/3389, Windows RDP policy) and report the honest verdict for each transport, including the exact reason RDP is refused. It separates HOST reachability (does anything answer ping / ARP) from SSH-SERVICE reachability: a refused or filtered port on a pinging host means the box is UP and only the SSH daemon is down, NOT that you should try to wake it. Run this before any RDP tool when you do not know why a box will not connect. The metrics action is one SSH exec returning a normalized system snapshot for the host: hostname, uptime, load average, cpu count, memory and swap, per-mount disk usage, and the top processes by memory. Linux reads /proc plus df -P and ps; Windows runs one encoded PowerShell script over Get-CimInstance. Every field a source cannot give is null with a matching note in warnings — never a guess (no MemAvailable means no memUsed; Windows has no load average and no per-process CPU%). Sizes are DECIMAL MB/GB (10^6 bytes), not MiB.',
+    'Probe one host over every configured interface (ping, tcp/22, tcp/3389, Windows RDP policy) and report the honest verdict for each transport, including the exact reason RDP is refused. It separates HOST reachability (does anything answer ping / ARP) from SSH-SERVICE reachability: a refused or filtered port on a pinging host means the box is UP and only the SSH daemon is down, NOT that you should try to wake it. Run this before any RDP tool when you do not know why a box will not connect. The metrics action is one SSH exec returning a normalized system snapshot for the host: hostname, uptime, load average, cpu count, memory and swap, per-mount disk usage, and the top processes by memory. Linux reads /proc plus df -P and ps; Windows runs one encoded PowerShell script over Get-CimInstance. Every field a source cannot give is null with a matching note in warnings — never a guess (no MemAvailable means no memUsed; Windows has no load average and no per-process CPU%). Sizes are DECIMAL MB/GB (10^6 bytes), not MiB. The overview action sweeps EVERY known (or recently seen) machine — cached identity facts (hostname, OS, LAN IP, MAC) plus a fresh short TCP connect to each ssh port, power implication, and age since last contact. Read-only; probes are short TCP connects, never logins. Do not confuse the two overview-shaped actions: `status` probes ONE named host deeply over every interface; `overview` sweeps every registry entry with one short probe each and takes NO host parameter.',
     [
       p.actionMember({
         actions: ['status'],
@@ -1026,6 +968,66 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
             (res.truncated ? '\n[remote output was truncated at 2 MiB; this snapshot is incomplete]' : '') +
             (res.timedOut ? '\n[timeout: TERM was requested; the remote command may still be running]' : '');
           return toolText(`${line.join(', ')}${notes}`, { host: h.name, ...metrics });
+        },
+      }),
+      p.actionMember({
+        // Unit 5: the old registry-wide `status` tool, body verbatim minus its
+        // host-narrowing parameter — overview always sweeps every known entry.
+        actions: ['overview'],
+        fields: {},
+        run: async () => {
+          const entries = store.all();
+          if (entries.length === 0) {
+            return toolText('no hosts known yet: reference a machine (host="user@address") or call host_registry (action "remember")', { entries: [] });
+          }
+          const rows = await Promise.all(
+            entries.map(async (e) => {
+              const port = e.ssh?.port ?? 22;
+              let sshOpen = false;
+              try {
+                sshOpen = (await probeTcp(e.address, port, 1500)).open;
+              } catch {
+                sshOpen = false;
+              }
+              store.touch(e.name, sshOpen);
+              const last = e.lastSeen ?? e.lastProbe ?? e.firstSeen;
+              return {
+                name: e.name,
+                address: e.address,
+                os: e.os ?? 'unknown',
+                hostname: e.hostname ?? null,
+                lanIp: e.lanIp ?? null,
+                mac: e.mac ?? null,
+                description: e.description ?? null,
+                usage: hostUsageOf(e).usage,
+                usageDeclared: hostUsageOf(e).explicit,
+                sshPort: port,
+                sshUser: e.ssh?.user ?? null,
+                credsRecorded: Boolean(e.ssh?.privateKeyPath || e.ssh?.passwordEnv || e.ssh?.user),
+                sshReachableNow: sshOpen,
+                power: sshOpen ? 'reachable (ssh port answered; power on implied)' : 'unreachable (power state not measured)',
+                pinned: e.pinned === true,
+                retentionDays: e.pinned === true ? null : (e.retentionDays ?? store.pruneAfterDays),
+                lastSeen: e.lastSeen ? new Date(e.lastSeen).toISOString() : null,
+                daysSinceContact: Math.round((Date.now() - last) / 86400000),
+                source: e.source,
+              };
+            }),
+          );
+          store.save();
+          const unclassified = rows.filter((r) => !r.usageDeclared).map((r) => r.name);
+          return toolText(
+            rows
+              .map(
+                (r) =>
+                  `${r.name} ${r.address} os=${r.os} usage=${r.usage}${r.usageDeclared ? '' : '*'}${r.description ? ` "${r.description}"` : ''} ssh=${r.sshReachableNow ? 'OPEN' : 'closed/unreachable'} power=${r.power} lastSeen=${r.lastSeen ?? 'never'} (${r.daysSinceContact}d ago)`,
+              )
+              .join('\n') +
+              (unclassified.length > 0
+                ? `\n* usage UNSET for: ${unclassified.join(', ')} — assumed production (the restrictive reading). Classify with host_registry (action "remember", name=..., usage=development|workstation) so an assistant knows what it may touch.`
+                : ''),
+            { generatedAt: new Date().toISOString(), pruneAfterDays: 30, entries: rows, usageUndeclared: unclassified },
+          );
         },
       }),
     ],

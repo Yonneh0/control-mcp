@@ -205,7 +205,7 @@ the real failure.
   the 51-byte shape refusal is long-lived mitigation. Measured damage: **297 damaged in 76,000 draws =
   0.3908%** against 1/256 = 0.390625%.
 
-## CAMPAIGN (tool consolidation): 67 -> 28 landed, target ~23
+## CAMPAIGN (tool consolidation): 67 -> 23 landed (objective met)
 
 All nine domains consolidated. Final census, measured by importing `build/tools/registry.js`
 against a temp `CONTROL_MCP_HOSTS_PATH` and counting `registerTool` calls: **30**.
@@ -221,11 +221,11 @@ against a temp `CONTROL_MCP_HOSTS_PATH` and counting `registerTool` calls: **30*
 | power | 3 | 2 | `707345f` |
 | host | 5 | 2 | `2f92f4b` |
 | net | 3 | 2 | `3474fb9` |
-| power+wol+status | 3 | 1 | `this commit` |
-| net | 2 | 1 | `this commit` |
-| win | 3 | 1 | pending (unit 3) |
-| adb | 7 | 6 | `this commit` (adb_screen into adb_media) |
-| status -> host_probe `overview` | 1 | folded | pending (unit 5) |
+| power+wol+status | 3 | 1 | `862973b` |
+| net | 2 | 1 | `0526aad` |
+| win | 3 | 1 | `1720d1e` |
+| adb | 7 | 6 | `a0b907c` (adb_screen into adb_media) |
+| `status` -> `host_probe` `overview` | 1 | folded | `2159748` |
 
 
 The ratchet is now uniform: every registered tool has `description` as the first key of
@@ -256,10 +256,10 @@ Still open, deliberately, none of it blocked on anyone:
   the time - no host to resolve, a different state machine, a shared reader, and nesting
   one already-merged tool inside another - and the record should show what was weighed,
   not just what shipped.
-- **Still declined on purpose**: `status` into `host_registry` (registry-wide sweep vs
-  host-scoped probe - folding it there would change what the action means; the
-  objective's host count is met instead by giving `host_probe` an `overview` action
-  whose body is the old `status` tool verbatim), and `adb_input` into `adb_ui` (both
+- **Declined on purpose, and how the objective was met instead**: folding the registry-wide
+  sweep into `host_registry` was and remains declined - registry CRUD is not a probe,
+  count was met by giving `host_probe` an `overview` action (sweep every entry, no host
+  parameter, body verbatim from the retired tool), which is a different merge and
   expose a `tap` action; merging would force renaming a public action).
   (query)` (different data source, different failure modes).
 

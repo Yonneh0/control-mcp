@@ -22,7 +22,8 @@ function serverVersion(): string {
 }
 
 // A bad or missing config must not crash the server: the sticky host store
-// (and host_registry/status) still work, so only the config *seed* is absent.
+// (and host_registry / host_probe (action "overview")) still work, so only the
+// config *seed* is absent.
 function loadServerConfig(): ControlConfig | null {
   const path = CONTROL_MCP_CONFIG_PATH;
   if (!existsSync(path)) {
