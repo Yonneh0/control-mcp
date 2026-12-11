@@ -162,7 +162,7 @@ describe('sanitizeText policy', () => {
   });
 });
 
-describe('sanitizeUnknown recursion', () => {
+describe('sanitizeUnknownReported recursion', () => {
   it('sanitizes strings at any depth, including object keys', () => {
     const out = sanitizeUnknownReported({
       ok: 'clean',

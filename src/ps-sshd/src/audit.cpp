@@ -48,7 +48,12 @@ bool write_event_log_entry(const std::string& message) {
     if (src == nullptr) return false;
     const std::wstring msg = utf8_to_wide(message);
     const wchar_t* strings[1] = {msg.c_str()};
-    const BOOL ok = ReportEventW(src, EVENTLOG_ERROR_TYPE, 0, 100, nullptr, 1, strings, 0, nullptr);
+    // ReportEventW argument order (winbase.h; Microsoft Learn "ReportEventW
+    // (winbase.h)"): (hEventLog, wType, wCategory, dwEventID, lpUserSid,
+    // wNumStrings, dwDataSize, lpStrings, lpRawData). dwDataSize = 0 — no
+    // raw data block — so NULL lpRawData is valid; the message array goes in
+    // lpStrings.
+    const BOOL ok = ReportEventW(src, EVENTLOG_ERROR_TYPE, 0, 100, nullptr, 1, 0, strings, nullptr);
     CloseEventLog(src);
     return ok != 0;
 }
@@ -59,11 +64,21 @@ void report_audit_failure(const std::string& audit_path, const char* what, DWORD
     char ts[40];
     std::snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
                   st.wHour, st.wMinute, st.wSecond);
+    // `err` is the last error captured at report time, if any — NOT
+    // necessarily the cause of the failure (on the wrote != line.size() path
+    // it may legitimately be 0), so the wording says "at report time" rather
+    // than implying causation.
     const bool event_ok = write_event_log_entry(std::string("[ps-sshd] audit ") + what + " at " + ts +
-                                                " (GetLastError " + std::to_string(err) +
+                                                " (last error at report time, if any: " + std::to_string(err) +
                                                 "); the audit trail may be incomplete");
     // Sentinel next to the audit log (same directory derivation as the log
-    // itself, whatever that resolves to at runtime).
+    // itself, whatever that resolves to at runtime). The dir.empty() fallback
+    // is defensive only, documented rather than defended: audit_path is
+    // join_path(state_dir, "audit.log") and state_dir is always absolute —
+    // the default is ProgramData\ps-sshd, and a relative --state-dir is
+    // refused in config.cpp (is_absolute_path check) — so a separator is
+    // always present. If that invariant ever broke, the sentinel would land
+    // in the CWD; the log path is still printed inside it.
     std::string dir = audit_path;
     const size_t slash = dir.find_last_of("\\/");
     if (slash != std::string::npos) dir.erase(slash);
@@ -74,7 +89,7 @@ void report_audit_failure(const std::string& audit_path, const char* what, DWORD
                      "ps-sshd audit failure sentinel\n"
                      "what: %s\n"
                      "audit log: %s\n"
-                     "GetLastError: %lu\n"
+                     "Last error at report time, if any: %lu\n"
                      "event log write: %s\n"
                      "The audit trail may be incomplete. This file is the\n"
                      "headless-visible signal; delete it only after diagnosing.\n",

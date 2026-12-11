@@ -137,11 +137,14 @@ reclaim, see below), the auth family `auth_probe_ok` / `auth_probe_rejected` /
 `auth_password_denied` / `auth_hash_failed` / `auth_state_unreadable` (the last
 one: the trust file was missing or unreadable — auth still denies, but the
 trail distinguishes "no keys match" from "broken trust state"), `exec_request`,
+`shell_request`,
 `session_finished` (with exit code and timeout flag), `exec_output_truncated`
 (`stream` is `stdout` or `stderr` — one line per truncated stream, never
 merged; `dropped_bytes`, `cap_bytes`; each exec stream is capped at 16 MiB of
 accumulated output — the exit code is never affected),
-`channel_request_rejected` (`kind` is `exec` or `shell`), `subsystem_rejected`,
+`channel_request_rejected` (`kind` is `exec` or `shell`), `subsystem_open` /
+`subsystem_open_failed` (sftp subsystem start — open audited when the server
+object was created, failed when it was not), `subsystem_rejected`,
 `accept_error` (rate-limited to one per 5 s; the accept loop backs off 100 ms
 on failure), and the SFTP family `sftp_op` (every operation, carrying the
 mapped error string whenever the status is not OK), `sftp_error`,
@@ -164,9 +167,10 @@ rotation-failure paths therefore also write, one-shot per process:
    skipped silently); and
 2. a **sentinel file** next to the audit log:
    `<state>\audit-failure.flag`, overwritten each run, carrying what failed,
-   the audit-log path, `GetLastError`, and whether the event-log write
-   succeeded. Its presence means the trail may be incomplete; delete it only
-   after diagnosing.
+   the audit-log path, the last error captured at report time (if any — 0
+   does not mean "no error occurred"; it means nothing was captured on that
+   path), and whether the event-log write succeeded. Its presence means the
+   trail may be incomplete; delete it only after diagnosing.
 
 **Serve-startup failures take the same event-log path** (no sentinel file —
 that one is specific to a broken audit trail): config resolution, job-object
@@ -181,6 +185,30 @@ If the disk is so full that even the sentinel cannot be written, only the
 hidden. Source-only caveat: this code is UNCOMPILED (no toolchain in the
 audit environment); the `RegisterEventSourceW`/`ReportEventW`/`CloseEventLog`
 usage must be verified at the first real build.
+
+### First real build must exercise (event-log channel)
+
+Reading cannot answer these; they are runtime questions the first real build
+must settle, and until then the honest status of the whole channel is
+"unexercised":
+
+1. **`ReportEventW` argument order.** The call was fixed by reading against
+   the SDK signature (`dwDataSize = 0`, message array in `lpStrings`, NULL
+   `lpRawData` valid when `dwDataSize` is 0) — the earlier form passed the
+   `const wchar_t**` into the `DWORD` slot, a hard compile error. Compile
+   proves it; nothing else does.
+2. **Event ID 100 with no registered message file.** Without a message-file
+   resource, Event Viewer renders a "description not found"-style line with
+   our text in the insert strings. Fine for an internal signal, or register a
+   message file — decide at first build, not from here.
+3. **Unregistered source on a clean machine.** `RegisterEventSourceW` creates
+   the source key on first use when the caller has the rights (SYSTEM does);
+   whether an unregistered-source `ReportEventW` fails cleanly — and whether
+   the sentinel fallthrough actually triggers — is genuinely unknown from
+   reading. Exercise it as a non-privileged user.
+4. **Sentinel path derivation** against the real (absolute) state dir, and
+   the sentinel's "last error at report time, if any" field reading
+   sensibly on a real failure.
 
 ## control-mcp pairing
 

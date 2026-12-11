@@ -17,10 +17,13 @@ bool audit_append(const std::string& path, const std::string& event, const Audit
 // Application event log entry (source "ps-sshd", event ID 100, ERROR level)
 // so a failure that only reaches stderr is still observable under the
 // deployed Task Scheduler configuration (no console, no debugger). Best
-// effort: no-op when event-log source registration fails; never throws.
+// effort: no-op when event-log source registration fails. Not expected to
+// throw — but that is intent, not a measured property: the code is
+// UNCOMPILED, and what an unregistered source / unregistered message file
+// do on a clean machine is a first-real-build question (see the ps-sshd
+// README's "First real build must exercise" list).
 // The message should be complete (include GetLastError() text where
 // relevant); the process prefix and event metadata are added here.
-// UNCOMPILED in the audit environment — verify at the first real build.
 void report_startup_failure(const std::string& message);
 
 // Exposed for tests: builds the JSON line without touching the filesystem.
