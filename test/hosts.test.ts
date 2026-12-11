@@ -758,7 +758,7 @@ describe('config inline password reaches the transport without touching the stor
 
 // D6 refusal guards, pinned as tests:
 //  * F5 - rdp_screenshot / adb_screen screencap / adb_files pull must refuse an
-//    existing local destination unless overwrite:true (file_download's
+//    existing local destination unless overwrite:true (file_transfer download's
 //    contract), and the refusal must leave the existing bytes untouched.
 //  * F6 - net_probe and host_remember must reject a leading-dash address as
 //    BAD_ARGS before anything spawns or stores it.

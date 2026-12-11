@@ -21,6 +21,13 @@ are live-host cases in `test/ssh.test.ts`). Registered tools: **49** after the a
 consolidation (`fb8c92e`: 25 adb tools -> 7), pinned by `README.md` "## Tools (49)" and
 the live-count ratchet in `test/tool-contract.test.ts`.
 
+> Post-capture update: the file consolidation (8 file tools -> `file_find` +
+> `file_transfer`, with `file_read`/`file_write`/`file_patch` standing alone) took the
+> registry to **46**; `README.md` "## Tools (46)" and the ratchet in
+> `test/tool-contract.test.ts` pin it. Characterization tests for the five absorbed
+> tools landed first in `test/file-tools-characterization.test.ts` (verified green
+> against the pre-merge tree), so the merge cannot flatten a payload silently.
+
 ## Gates (no `node` on PATH)
 
 ```

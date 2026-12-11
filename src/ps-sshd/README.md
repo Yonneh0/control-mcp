@@ -304,7 +304,7 @@ Everything control-mcp sends over exec runs as SYSTEM; treat the key accordingly
   command's, or a nested powershell's own — resurfaces on the SSH channel as
   exit status 1, whatever the inner code was (measured: inner `exit 2` →
   channel 1; `cmd /c exit 3` → channel 1). Clients that need exact exit codes
-  must encode them in-band (control-mcp's `file_search` guarded failures ride
+  must encode them in-band (control-mcp's `file_find` search guarded failures ride
   on stderr markers for this reason). Propagating `$LASTEXITCODE` through the
   wrapper was measured to work but would flip the "native command failed,
   script continued successfully" case from 1 → 0 — a failure-detection

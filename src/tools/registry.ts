@@ -1331,73 +1331,81 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   );
 
   // ----------------------------------------------------------------- files --
-  p.define(
-    'file_upload',
-    'Upload a local file (absolute path) to a remote path on a host over SFTP and report byte counts; auth/network failures appear as AUTH_FAILED/HOST_UNREACHABLE. Refuses an existing remote destination unless overwrite:true.',
-    {
-      host: z.string().optional(),
-      remotePath: z.string().min(1).describe('Remote destination path'),
-      localPath: z.string().min(1).describe('Absolute local file path'),
-      overwrite: z.boolean().optional().describe('Replace the remote file if it already exists (default false)'),
-    },
-    async ({ host, remotePath, localPath, overwrite }) => {
-      const h = p.requireHost(host);
-      requireAbsolute(localPath, 'localPath');
-      // Fail fast on a bad local path: otherwise a typo reaches SFTP and comes
-      // back as REMOTE_ERROR, which mispoints the caller at the remote host.
-      if (!existsSync(localPath)) {
-        throw new ControlError('BAD_ARGS', `Local source does not exist: ${localPath}. Nothing was uploaded. Check the path (must be an absolute path to an existing local file).`, { localPath }, 'confirm localPath exists on this machine (the host running control-mcp), not on the target; list it to correct the name');
-      }
-      if (overwrite !== true) {
-        await refuseExistingRemote(p, h, remotePath);
-      }
-      const res = await ssh.uploadFile(h, h.address, localPath, remotePath);
-      return toolText(`uploaded ${res.bytes} bytes from ${localPath} to ${remotePath} on ${h.name}`, { host: h.name, remotePath, localPath, bytes: res.bytes });
-    },
+  p.registerActionTool(
+    'file_transfer',
+    'Move one file between a host and this machine over SFTP, reporting measured byte counts; streams never decode, so arbitrary bytes survive. upload — an absolute local path to a remote path: auth/network failures surface as AUTH_FAILED/HOST_UNREACHABLE, an existing remote destination is refused unless overwrite:true, and a missing local source is caught locally (BAD_ARGS) before anything is sent, never re-reported as a remote failure. download — a remote path to an absolute local destination: a missing remote file fails as REMOTE_ERROR, and an existing local destination is refused unless overwrite:true. Both actions write files, so both require the call-intent description.',
+    [
+      p.actionMember({
+        actions: ['upload'],
+        fields: {
+          host: z.string().optional(),
+          remotePath: z.string().min(1).describe('Remote destination path'),
+          localPath: z.string().min(1).describe('Absolute local file path'),
+          overwrite: z.boolean().optional().describe('Replace the remote file if it already exists (default false)'),
+        },
+        requiresDescription: ['upload'],
+        run: async ({ host, remotePath, localPath, overwrite }) => {
+          const h = p.requireHost(host);
+          requireAbsolute(localPath, 'localPath');
+          // Fail fast on a bad local path: otherwise a typo reaches SFTP and comes
+          // back as REMOTE_ERROR, which mispoints the caller at the remote host.
+          if (!existsSync(localPath)) {
+            throw new ControlError('BAD_ARGS', `Local source does not exist: ${localPath}. Nothing was uploaded. Check the path (must be an absolute path to an existing local file).`, { localPath }, 'confirm localPath exists on this machine (the host running control-mcp), not on the target; list it to correct the name');
+          }
+          if (overwrite !== true) {
+            await refuseExistingRemote(p, h, remotePath);
+          }
+          const res = await ssh.uploadFile(h, h.address, localPath, remotePath);
+          return toolText(`uploaded ${res.bytes} bytes from ${localPath} to ${remotePath} on ${h.name}`, { host: h.name, remotePath, localPath, bytes: res.bytes });
+        },
+      }),
+      p.actionMember({
+        actions: ['download'],
+        fields: {
+          host: z.string().optional(),
+          remotePath: z.string().min(1).describe('Remote source path'),
+          localPath: z.string().min(1).describe('Absolute local destination path'),
+          overwrite: z.boolean().optional().describe('Replace the local file if it already exists (default false)'),
+        },
+        requiresDescription: ['download'],
+        run: async ({ host, remotePath, localPath, overwrite }) => {
+          const h = p.requireHost(host);
+          requireAbsolute(localPath, 'localPath');
+          if (overwrite !== true && existsSync(localPath)) {
+            throw new ControlError('BAD_ARGS', `Local destination already exists: ${localPath}. Pass overwrite:true to replace it.`, { localPath });
+          }
+          const res = await ssh.downloadFile(h, h.address, remotePath, localPath);
+          return toolText(`downloaded ${res.bytes} bytes from ${remotePath} to ${localPath}`, { host: h.name, remotePath, localPath, bytes: res.bytes });
+        },
+      }),
+    ],
   );
 
-  p.define(
-    'file_download',
-    'Download a remote file to an absolute local path over SFTP and report byte counts; missing remote files fail with REMOTE_ERROR. Refuses an existing local destination unless overwrite:true.',
-    {
-      host: z.string().optional(),
-      remotePath: z.string().min(1).describe('Remote source path'),
-      localPath: z.string().min(1).describe('Absolute local destination path'),
-      overwrite: z.boolean().optional().describe('Replace the local file if it already exists (default false)'),
-    },
-    async ({ host, remotePath, localPath, overwrite }) => {
-      const h = p.requireHost(host);
-      requireAbsolute(localPath, 'localPath');
-      if (overwrite !== true && existsSync(localPath)) {
-        throw new ControlError('BAD_ARGS', `Local destination already exists: ${localPath}. Pass overwrite:true to replace it.`, { localPath });
-      }
-      const res = await ssh.downloadFile(h, h.address, remotePath, localPath);
-      return toolText(`downloaded ${res.bytes} bytes from ${remotePath} to ${localPath}`, { host: h.name, remotePath, localPath, bytes: res.bytes });
-    },
-  );
-
-  p.define(
-    'file_list',
-    'List a remote directory over SFTP (name, size, mode, mtime); missing directories fail with REMOTE_ERROR.',
-    {
-      host: z.string().optional(),
-      remotePath: z.string().min(1),
-    },
-    async ({ host, remotePath }) => {
-      const h = p.requireHost(host);
-      const entries = await ssh.listDir(h, h.address, remotePath);
-      // Cap the returned list: a directory like C:\Windows\System32 has thousands
-      // of entries and would otherwise dump megabytes into the model's context.
-      const cap = 500;
-      const shown = entries.slice(0, cap);
-      const truncated = entries.length > cap;
-      const lines = shown.map((e) => `${e.type ?? '?'} ${e.name}${e.size !== undefined ? ` ${e.size}B` : ''}`).join('\n');
-      return toolText(
-        `${entries.length} entries in ${remotePath} on ${h.name}${truncated ? ` (showing first ${cap}; more available — narrow the path)` : ''}\n${lines}`,
-        { host: h.name, remotePath, total: entries.length, shown: shown.length, truncated, entries: shown },
-      );
-    },
-  );
+  p.registerActionTool(
+    'file_find',
+    'Find and inspect files on a host. Every action takes its root as `path`: list requires it; glob defaults to / on Linux and C:\\ on Windows; search defaults to . (the SSH login cwd). list — a remote directory over SFTP (name, size, type from the mode bits, mode, mtime), capped to 500 entries per call with the total reported; missing directories fail with REMOTE_ERROR. glob — files by NAME under a directory over SSH, newest-first, bounded by maxResults; the glob dialect differs by OS and is not interchangeable (GNU find -path on Linux, where ** behaves like * because -path spans "/", versus PowerShell -like (* ? [ ]) on Windows, which compares case-insensitively by default, so *.LOG also matches file.log); a capped answer says so and whether more matches may exist. search — CONTENT matches as path:line:text over SSH (the pattern field is `regex`); the regex dialect is POSIX ERE (grep -E) on Linux and .NET (Select-String) on Windows; grep\'s exit 1 means "no matches" and is reported as success-with-no-results, never as a failure; binary files are skipped and output is capped by maxResults.',
+    [
+      p.actionMember({
+        actions: ['list'],
+        fields: {
+          host: z.string().optional(),
+          path: z.string().min(1).describe('Remote directory to list (required; the payload reports it under remotePath)'),
+        },
+        run: async ({ host, path }) => {
+          const h = p.requireHost(host);
+          const entries = await ssh.listDir(h, h.address, path);
+          // Cap the returned list: a directory like C:\Windows\System32 has thousands
+          // of entries and would otherwise dump megabytes into the model's context.
+          const cap = 500;
+          const shown = entries.slice(0, cap);
+          const truncated = entries.length > cap;
+          const lines = shown.map((e) => `${e.type ?? '?'} ${e.name}${e.size !== undefined ? ` ${e.size}B` : ''}`).join('\n');
+          return toolText(
+            `${entries.length} entries in ${path} on ${h.name}${truncated ? ` (showing first ${cap}; more available — narrow the path)` : ''}\n${lines}`,
+            { host: h.name, remotePath: path, total: entries.length, shown: shown.length, truncated, entries: shown },
+          );
+        },
+      }),
 
   // ------------------------------------------------------- file management --
   // The read/write family `exec` can only do clumsily, over the same audited
@@ -1407,129 +1415,130 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   // instead of pretending they are interchangeable. Every result is bounded and
   // every bound it hits is reported.
 
-  p.define(
-    'file_glob',
-    'Find files by name under a directory over SSH, newest-first: GNU find -path on Linux, Get-ChildItem + -like on Windows. The pattern is relative to path on both (Windows matches the full path, so the root is prefixed and "/" is read as "\"). Bounded by maxResults and a capped answer says so. Glob dialect differs by OS: find treats ** as * because -path spans "/", PowerShell -like uses * ? [ ].',
-    {
-      host: z.string().optional(),
-      pattern: z.string().min(1).describe('Glob relative to path, e.g. "*.log" or "src/**/*.ts"'),
-      path: z.string().optional().describe('Directory to search under (default "/" on linux, "C:\\" on windows)'),
-      maxResults: z.number().int().min(1).max(2000).default(200),
-      timeoutMs: z.number().int().min(100).max(120000).default(30000),
-    },
-    async ({ host, pattern, path, maxResults, timeoutMs }) => {
-      const h = p.requireHost(host);
-      const gOs = p.requireOs(h, 'file_glob');
-      const root = path ?? (gOs === 'windows' ? 'C:\\' : '/');
-      const res = await p.runChecked(h, 'file_glob', buildGlobCommand(gOs, { root, pattern, filesOnly: true, maxResults }), timeoutMs);
-      if (res.code !== 0) {
-        // Honesty about what can be diagnosed: the query ends in 2>/dev/null (it
-        // suppresses the permission-denied noise of a recursive walk), so on Linux
-        // find's own message — including "command not found" — never reaches us and
-        // the exit code is the only evidence. Windows PowerShell writes to stderr,
-        // which is NOT redirected, so its text is usable there.
-        const out = `${res.stderr}\n${res.stdout}`;
-        const missing = /is not recognized|not recognized|: not found|command not found/i.test(out);
-        const gone = h.os === 'linux' && res.code === 127;
-        const why = missing || gone
-          ? ` — no find(1)/powershell on the target${gone ? ' (exit 127)' : ''}`
-          : '';
-        return toolError(
-          'REMOTE_ERROR',
-          `file_glob ${pattern} under ${root} on ${h.name}: ${exitLabel(res)}${why}`,
-          { host: h.name, root, pattern, exitCode: res.code, signal: res.signal, timedOut: res.timedOut, stdout: res.stdout, stderr: res.stderr },
-          missing || gone
-            ? 'install the search tool the target lacks (GNU findutils on Linux, PowerShell on Windows), or run an equivalent command via exec'
-            : h.os === 'linux'
-              ? 'the query suppresses find\'s stderr (2>/dev/null), so re-run the equivalent find via exec without it to read the reason; confirm the root with file_list, and raise timeoutMs for a very large tree'
-              : 'check the root exists with file_list and raise timeoutMs for a very large tree',
-        );
-      }
-      // Parse everything the target sent, then bound the result here so the count
-      // reported is the count actually seen.
-      const all = (h.os === 'windows' ? parseWinGlobOutput : parseFindOutput)(res.stdout, Number.MAX_SAFE_INTEGER);
-      const shown = all.slice(0, maxResults);
-      // Windows caps remotely (Select-Object -First), so filling the cap means
-      // more matches exist that were never sent; on Linux the count is exact
-      // unless the transport's 2 MiB output ceiling truncated it.
-      const capped = h.os === 'windows' ? shown.length >= maxResults : all.length > maxResults;
-      const capNote = !capped ? ''
-        : h.os === 'windows' ? ` (capped at ${maxResults} by the remote query — more matches may exist; narrow the pattern or raise maxResults)`
-        : ` (${all.length} matched, showing the newest ${shown.length}; narrow the pattern or raise maxResults)`;
-      return toolText(
-        `${shown.length} file(s) matching ${pattern} under ${root} on ${h.name}${capNote}${res.truncated ? ' [remote output was truncated at 2 MiB; this list is incomplete]' : ''}` +
-          (shown.length ? '\n' + shown.map((f) => `${new Date(f.mtimeMs).toISOString()} ${f.path}`).join('\n') : ''),
-        { host: h.name, root, pattern, matches: shown.length, totalSeen: all.length, capped, truncatedOutput: res.truncated, files: shown },
-      );
-    },
-  );
+      p.actionMember({
+        actions: ['glob'],
+        fields: {
+          host: z.string().optional(),
+          pattern: z.string().min(1).describe('Glob relative to path, e.g. "*.log" or "src/**/*.ts"'),
+          path: z.string().optional().describe('Directory to search under (default "/" on linux, "C:\\" on windows)'),
+          maxResults: z.number().int().min(1).max(2000).default(200),
+          timeoutMs: z.number().int().min(100).max(120000).default(30000),
+        },
+        run: async ({ host, pattern, path, maxResults, timeoutMs }) => {
+          const h = p.requireHost(host);
+          const gOs = p.requireOs(h, 'file_find');
+          const root = path ?? (gOs === 'windows' ? 'C:\\' : '/');
+          const res = await p.runChecked(h, 'file_find', buildGlobCommand(gOs, { root, pattern, filesOnly: true, maxResults }), timeoutMs);
+          if (res.code !== 0) {
+            // Honesty about what can be diagnosed: the query ends in 2>/dev/null (it
+            // suppresses the permission-denied noise of a recursive walk), so on Linux
+            // find's own message — including "command not found" — never reaches us and
+            // the exit code is the only evidence. Windows PowerShell writes to stderr,
+            // which is NOT redirected, so its text is usable there.
+            const out = `${res.stderr}\n${res.stdout}`;
+            const missing = /is not recognized|not recognized|: not found|command not found/i.test(out);
+            const gone = h.os === 'linux' && res.code === 127;
+            const why = missing || gone
+              ? ` — no find(1)/powershell on the target${gone ? ' (exit 127)' : ''}`
+              : '';
+            return toolError(
+              'REMOTE_ERROR',
+              `file_find glob ${pattern} under ${root} on ${h.name}: ${exitLabel(res)}${why}`,
+              { host: h.name, root, pattern, exitCode: res.code, signal: res.signal, timedOut: res.timedOut, stdout: res.stdout, stderr: res.stderr },
+              missing || gone
+                ? 'install the search tool the target lacks (GNU findutils on Linux, PowerShell on Windows), or run an equivalent command via exec'
+                : h.os === 'linux'
+                  ? 'the query suppresses find\'s stderr (2>/dev/null), so re-run the equivalent find via exec without it to read the reason; confirm the root with file_find list, and raise timeoutMs for a very large tree'
+                  : 'check the root exists with file_find list and raise timeoutMs for a very large tree',
+            );
+          }
+          // Parse everything the target sent, then bound the result here so the count
+          // reported is the count actually seen.
+          const all = (h.os === 'windows' ? parseWinGlobOutput : parseFindOutput)(res.stdout, Number.MAX_SAFE_INTEGER);
+          const shown = all.slice(0, maxResults);
+          // Windows caps remotely (Select-Object -First), so filling the cap means
+          // more matches exist that were never sent; on Linux the count is exact
+          // unless the transport's 2 MiB output ceiling truncated it.
+          const capped = h.os === 'windows' ? shown.length >= maxResults : all.length > maxResults;
+          const capNote = !capped ? ''
+            : h.os === 'windows' ? ` (capped at ${maxResults} by the remote query — more matches may exist; narrow the pattern or raise maxResults)`
+            : ` (${all.length} matched, showing the newest ${shown.length}; narrow the pattern or raise maxResults)`;
+          return toolText(
+            `${shown.length} file(s) matching ${pattern} under ${root} on ${h.name}${capNote}${res.truncated ? ' [remote output was truncated at 2 MiB; this list is incomplete]' : ''}` +
+              (shown.length ? '\n' + shown.map((f) => `${new Date(f.mtimeMs).toISOString()} ${f.path}`).join('\n') : ''),
+            { host: h.name, root, pattern, matches: shown.length, totalSeen: all.length, capped, truncatedOutput: res.truncated, files: shown },
+          );
+        },
+      }),
 
-  p.define(
-    'file_search',
-    'Search file contents under a directory over SSH and return path:line:text matches. Regex dialect differs by OS and is NOT interchangeable: POSIX ERE via grep -E on Linux, .NET regex via Select-String on Windows. Binary files are skipped; output is capped by maxResults and a capped answer says so.',
-    {
-      host: z.string().optional(),
-      pattern: z.string().min(1).describe('Regex: ERE on Linux (grep -E), .NET on Windows (Select-String)'),
-      path: z.string().optional().describe('Directory to search (default "." = the SSH login cwd; a relative path is fine)'),
-      include: z.string().optional().describe('Restrict file names, e.g. "*.ts" (grep --include on Linux, -like on Windows)'),
-      maxResults: z.number().int().min(1).max(2000).default(200),
-      timeoutMs: z.number().int().min(100).max(120000).default(30000),
-    },
-    async ({ host, pattern, path, include, maxResults, timeoutMs }) => {
-      const h = p.requireHost(host);
-      const sOs = p.requireOs(h, 'file_search');
-      const root = path ?? '.';
-      const res = await p.runChecked(h, 'file_search', buildSearchCommand(sOs, { root, pattern, include, maxResults }), timeoutMs);
-      // grep exits 1 for "no matches": that is success with zero results. >=2 is a
-      // real remote failure, and a missing exit status (timeout, or no exit-status
-      // payload) is never reported as success.
-      // Windows caveat (cycle-2 F-T12-1 follow-up, measured): ps-sshd wraps every
-      // command in its own powershell -EncodedCommand, and a nested powershell
-      // exiting non-zero makes the OUTER wrapper exit 1 regardless of the inner
-      // code (measured: inner 2 -> outer 1). So a guarded failure from the emitted
-      // script — invalid regex, missing root; both Write-Error + exit 2 — arrives
-      // as exit 1 with the cause on stderr. Detect those by their stderr markers
-      // instead of trusting the exit code; a true "no matches" never writes them.
-      const guardedWindowsFailure =
-        h.os === 'windows' && res.code !== null && res.code !== 0 &&
-        /invalid regex pattern|root is missing or unreadable/.test(res.stderr);
-      if (res.code === null || res.code >= 2 || guardedWindowsFailure) {
-        // 127 is measurable evidence of a missing search tool even when the shell
-        // says nothing usable; the text forms are the Windows/cmd spellings.
-        const missing = /command not found|: not found|is not recognized|not recognized/i.test(`${res.stderr}\n${res.stdout}`);
-        const gone = h.os === 'linux' && res.code === 127;
-        const need = h.os === 'windows' ? 'powershell' : 'grep';
-        return toolError(
-          'REMOTE_ERROR',
-          `file_search in ${root} on ${h.name}: ${exitLabel(res)}${missing || gone ? ` — no ${need} on the target${gone ? ' (exit 127)' : ''}` : ''}`,
-          { host: h.name, root, pattern, include, exitCode: res.code, signal: res.signal, timedOut: res.timedOut, stdout: res.stdout, stderr: res.stderr },
-          missing || gone
-            ? `install ${need} on the target, or run an equivalent search via exec`
-            : 'check the root exists with file_list; a bad regex can also fail this way (ERE on Linux, .NET on Windows)',
-        );
-      }
-      const all = (h.os === 'windows' ? parseWinSearchOutput : parseGrepOutput)(res.stdout, Number.MAX_SAFE_INTEGER);
-      const shown = all.slice(0, maxResults);
-      const capped = h.os === 'windows' ? shown.length >= maxResults : all.length > maxResults;
-      const capNote = !capped ? ''
-        : h.os === 'windows' ? ` (capped at ${maxResults} by the remote query — more matches may exist; narrow the pattern or raise maxResults)`
-        : ` (${all.length} matched, showing the first ${shown.length}; raise maxResults for the rest)`;
-      // A non-zero exit here is meaningful, not noise: on Linux it is grep's
-      // "no matches" code; on Windows the script only fails if PowerShell did.
-      const exitNote = res.code === 0 ? ''
-        : h.os === 'linux' ? ' [grep exit 1 = no matches]'
-        : ` [powershell exit ${res.code}: ${(res.stderr || res.stdout).trim().slice(0, 160) || 'no output'}]`;
-      return toolText(
-        `${shown.length} match(es) for ${pattern} under ${root} on ${h.name}${capNote}${exitNote}${res.truncated ? ' [remote output was truncated at 2 MiB; this list is incomplete]' : ''}` +
-          (shown.length ? '\n' + shown.map((m) => `${m.path}:${m.line}:${m.text}`).join('\n') : ''),
-        { host: h.name, root, pattern, include: include ?? null, matches: shown.length, totalSeen: all.length, capped, truncatedOutput: res.truncated, exitCode: res.code, results: shown },
-      );
-    },
+      p.actionMember({
+        actions: ['search'],
+        fields: {
+          host: z.string().optional(),
+          regex: z.string().min(1).describe('Regex: ERE on Linux (grep -E), .NET on Windows (Select-String)'),
+          path: z.string().optional().describe('Directory to search (default "." = the SSH login cwd; a relative path is fine)'),
+          include: z.string().optional().describe('Restrict file names, e.g. "*.ts" (grep --include on Linux, -like on Windows)'),
+          maxResults: z.number().int().min(1).max(2000).default(200),
+          timeoutMs: z.number().int().min(100).max(120000).default(30000),
+        },
+        run: async ({ host, regex, path, include, maxResults, timeoutMs }) => {
+          const h = p.requireHost(host);
+          const sOs = p.requireOs(h, 'file_find');
+          const root = path ?? '.';
+          const res = await p.runChecked(h, 'file_find', buildSearchCommand(sOs, { root, pattern: regex, include, maxResults }), timeoutMs);
+          // grep exits 1 for "no matches": that is success with zero results. >=2 is a
+          // real remote failure, and a missing exit status (timeout, or no exit-status
+          // payload) is never reported as success.
+          // Windows caveat (cycle-2 F-T12-1 follow-up, measured): ps-sshd wraps every
+          // command in its own powershell -EncodedCommand, and a nested powershell
+          // exiting non-zero makes the OUTER wrapper exit 1 regardless of the inner
+          // code (measured: inner 2 -> outer 1). So a guarded failure from the emitted
+          // script — invalid regex, missing root; both Write-Error + exit 2 — arrives
+          // as exit 1 with the cause on stderr. Detect those by their stderr markers
+          // instead of trusting the exit code; a true "no matches" never writes them.
+          const guardedWindowsFailure =
+            h.os === 'windows' && res.code !== null && res.code !== 0 &&
+            /invalid regex pattern|root is missing or unreadable/.test(res.stderr);
+          if (res.code === null || res.code >= 2 || guardedWindowsFailure) {
+            // 127 is measurable evidence of a missing search tool even when the shell
+            // says nothing usable; the text forms are the Windows/cmd spellings.
+            const missing = /command not found|: not found|is not recognized|not recognized/i.test(`${res.stderr}\n${res.stdout}`);
+            const gone = h.os === 'linux' && res.code === 127;
+            const need = h.os === 'windows' ? 'powershell' : 'grep';
+            return toolError(
+              'REMOTE_ERROR',
+              `file_find search in ${root} on ${h.name}: ${exitLabel(res)}${missing || gone ? ` — no ${need} on the target${gone ? ' (exit 127)' : ''}` : ''}`,
+              { host: h.name, root, pattern: regex, include, exitCode: res.code, signal: res.signal, timedOut: res.timedOut, stdout: res.stdout, stderr: res.stderr },
+              missing || gone
+                ? `install ${need} on the target, or run an equivalent search via exec`
+                : 'check the root exists with file_find list; a bad regex can also fail this way (ERE on Linux, .NET on Windows)',
+            );
+          }
+          const all = (h.os === 'windows' ? parseWinSearchOutput : parseGrepOutput)(res.stdout, Number.MAX_SAFE_INTEGER);
+          const shown = all.slice(0, maxResults);
+          const capped = h.os === 'windows' ? shown.length >= maxResults : all.length > maxResults;
+          const capNote = !capped ? ''
+            : h.os === 'windows' ? ` (capped at ${maxResults} by the remote query — more matches may exist; narrow the pattern or raise maxResults)`
+            : ` (${all.length} matched, showing the first ${shown.length}; raise maxResults for the rest)`;
+          // A non-zero exit here is meaningful, not noise: on Linux it is grep's
+          // "no matches" code; on Windows the script only fails if PowerShell did.
+          const exitNote = res.code === 0 ? ''
+            : h.os === 'linux' ? ' [grep exit 1 = no matches]'
+            : ` [powershell exit ${res.code}: ${(res.stderr || res.stdout).trim().slice(0, 160) || 'no output'}]`;
+          return toolText(
+            `${shown.length} match(es) for ${regex} under ${root} on ${h.name}${capNote}${exitNote}${res.truncated ? ' [remote output was truncated at 2 MiB; this list is incomplete]' : ''}` +
+              (shown.length ? '\n' + shown.map((m) => `${m.path}:${m.line}:${m.text}`).join('\n') : ''),
+            { host: h.name, root, pattern: regex, include: include ?? null, matches: shown.length, totalSeen: all.length, capped, truncatedOutput: res.truncated, exitCode: res.code, results: shown },
+          );
+        },
+      }),
+
+    ],
   );
 
   p.define(
     'file_read',
-    'Read a bounded window of a remote text file over SFTP (no shell involved) and return numbered lines under a header stating the window, the real line count, and the file\'s line endings. A file larger than maxBytes is read truncated at a codepoint boundary and says so; a file with a NUL byte in the first 8 KiB, or that is not valid UTF-8, is refused in favour of file_download rather than shown as replacement characters.',
+    'Read a bounded window of a remote text file over SFTP (no shell involved) and return numbered lines under a header stating the window, the real line count, and the file\'s line endings. A file larger than maxBytes is read truncated at a codepoint boundary and says so; a file with a NUL byte in the first 8 KiB, or that is not valid UTF-8, is refused in favour of file_transfer download rather than shown as replacement characters.',
     {
       host: z.string().optional(),
       remotePath: z.string().min(1),
@@ -1543,9 +1552,9 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       if (looksBinary(r.buffer)) {
         return toolError(
           'BAD_ARGS',
-          'file looks binary; use file_download',
+          'file looks binary; use file_transfer download',
           { host: h.name, remotePath, bytesRead: r.buffer.length },
-          'file_download copies it verbatim — decoding it as text here would return mojibake, so nothing is shown',
+          'file_transfer download copies it verbatim — decoding it as text here would return mojibake, so nothing is shown',
         );
       }
       // Validity gate, kept SEPARATE from the NUL gate above: a NUL byte is
@@ -1560,14 +1569,14 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           'BAD_ARGS',
           'file is not valid UTF-8 — refusing to show it, because undecodable bytes would appear as replacement characters',
           { host: h.name, remotePath, bytesRead: r.buffer.length },
-          'use file_download, which copies bytes verbatim; nothing here was shown or changed',
+          'use file_transfer download, which copies bytes verbatim; nothing here was shown or changed',
         );
       }
       const bom = hasUtf8Bom(r.buffer);
       const lineEnding = detectLineEnding(text);
       const w = sliceLines(text, offset, limit);
       const notes: string[] = [`[line endings: ${lineEnding}${bom ? ', UTF-8 BOM stripped from display' : ''}]`];
-      if (r.truncated) notes.push(`(file larger than maxBytes ${maxBytes}B — read truncated at a codepoint boundary after ${r.buffer.length} bytes; use file_download or raise maxBytes)`);
+      if (r.truncated) notes.push(`(file larger than maxBytes ${maxBytes}B — read truncated at a codepoint boundary after ${r.buffer.length} bytes; use file_transfer download or raise maxBytes)`);
       if (w.shown.length === 0) notes.push(`(offset ${offset} is past the end of the file — ${w.totalLinesSeen} line(s) seen)`);
       const header = `${remotePath} lines ${w.firstLine}-${w.lastLine} of ${w.totalLinesSeen} ${notes.join(' ')}`;
       return toolText(
@@ -1579,7 +1588,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'file_write',
-    'Write (or append) text to a remote file over SFTP as UTF-8 and report the byte count. Without append, an existing destination is refused unless overwrite:true and a directory target is refused — the same guard as file_upload. For targeted edits use file_patch. This is a blind overwrite (no match check): text copied back from sanitized tool output can write escape sequences literally, so for byte-exact round-trips use file_download/file_upload instead.',
+    'Write (or append) text to a remote file over SFTP as UTF-8 and report the byte count. Without append, an existing destination is refused unless overwrite:true and a directory target is refused — the same guard as file_transfer upload. For targeted edits use file_patch. This is a blind overwrite (no match check): text copied back from sanitized tool output can write escape sequences literally, so for byte-exact round-trips use file_transfer download/upload instead.',
     {
       description: z.string().min(1).max(200).describe(INTENT_DESCRIPTION),
       host: z.string().optional(),
@@ -1616,7 +1625,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       }
       if (!append) {
         if (st?.isDirectory) {
-          throw new ControlError('BAD_ARGS', `target is a directory: ${remotePath} on ${h.name}`, { remotePath, host: h.name }, 'file_write writes files — pass a file path (file_list shows each entry type)');
+          throw new ControlError('BAD_ARGS', `target is a directory: ${remotePath} on ${h.name}`, { remotePath, host: h.name }, 'file_write writes files — pass a file path (file_find list shows each entry type)');
         }
         if (st && overwrite !== true) {
           throw new ControlError('BAD_ARGS', `Remote destination already exists: ${remotePath} on ${h.name}. Pass overwrite:true to replace it.`, { remotePath, host: h.name, size: st.size, mtime: new Date(st.mtime).toISOString() });
@@ -1677,14 +1686,14 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
       const h = p.requireHost(host);
       const r = await ssh.readRemoteFile(h, h.address, remotePath, { maxBytes: PATCH_MAX_BYTES });
       if (looksBinary(r.buffer)) {
-        return toolError('BAD_ARGS', 'file looks binary; use file_download, edit locally, then file_upload', { host: h.name, remotePath, bytesRead: r.buffer.length }, 'a string patch on bytes decoded as text can corrupt the file, so nothing was written');
+        return toolError('BAD_ARGS', 'file looks binary; use file_transfer download, edit locally, then file_transfer upload', { host: h.name, remotePath, bytesRead: r.buffer.length }, 'a string patch on bytes decoded as text can corrupt the file, so nothing was written');
       }
       if (r.truncated) {
         return toolError(
           'BAD_ARGS',
           `file is larger than the ${PATCH_MAX_BYTES}B read ceiling, so this read is truncated — writing it back would truncate the remote file`,
           { host: h.name, remotePath, bytesRead: r.buffer.length },
-          'use file_download + file_upload for a file this large, or run a stream editor on the target via exec',
+          'use file_transfer download + upload for a file this large, or run a stream editor on the target via exec',
         );
       }
       // Validity gate: patching is read → decode → edit → re-encode → write.
@@ -1700,7 +1709,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           'BAD_ARGS',
           'file is not valid UTF-8 — refusing to patch: writing back would replace undecodable bytes',
           { host: h.name, remotePath, bytesRead: r.buffer.length },
-          'use file_download, edit the bytes locally with a tool that preserves them, then file_upload; file_patch only works on valid UTF-8 text',
+          'use file_transfer download, edit the bytes locally with a tool that preserves them, then file_transfer upload; file_patch only works on valid UTF-8 text',
         );
       }
       const hadBom = hasUtf8Bom(r.buffer);
@@ -1714,7 +1723,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         newText = patched.newText;
         results = patched.results;
       } catch (err) {
-        // file_read shows lines without the \r, so an LF-built oldString cannot
+        // file_find read shows lines without the \r, so an LF-built oldString cannot
         // match CRLF content. When that is the likely cause, say so instead of
         // the generic "match exactly" hint.
         if (err instanceof ControlError && /patch oldString not found/.test(err.message) && text.includes('\r\n')) {
@@ -1724,7 +1733,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
               'BAD_ARGS',
               `${err.message} — the file uses CRLF line endings`,
               err.detail,
-              "file_read shows lines without the \\r, so an LF-only oldString cannot match: include the file's CRLF endings in oldString, or match within a single line",
+              "file_find read shows lines without the \\r, so an LF-only oldString cannot match: include the file's CRLF endings in oldString, or match within a single line",
             );
           }
         }
@@ -1752,7 +1761,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   // verbatim — ping: {address, reachable, timeoutMs}; tcp: {address, port,
   // open, error} — plus `mode` so callers can tell the actions apart; `port`
   // is required for tcp and refused as BAD_ARGS named after the tcp action.
-  // Contract pinned by test/net-probe-shape.test.ts.
+  // Contract pinned by test/netprobe.test.ts.
   p.define(
     'net_probe',
     'Probe local network reachability, no host config needed: mode "ping" (default) pings an address and reports whether it answers; mode "tcp" opens a TCP socket to address:port and reports whether something listens there (22 = ssh, 3389 = rdp). Timeout/error strings explain refusals; port is required for mode "tcp".',

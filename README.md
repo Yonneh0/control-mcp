@@ -60,7 +60,7 @@ that copies escaped text back through `file_write`/`file_patch` writes literal
 backslash sequences, not the original bytes - a corrupted-but-visible write
 beats an invisible reordering - and `file_patch` fails to *match* (and
 therefore refuses) when an `oldString` carries escapes that are not literally
-in the file. For byte-exact work use `file_download`/`file_upload`, which
+in the file. For byte-exact work use `file_transfer` download/upload, which
 stream and never decode; `adb_files` pull/push are byte-exact the same way.
 
 | code | when it is raised |
@@ -84,7 +84,7 @@ Nothing is asserted that was not observed:
   server runs each command inside its own `powershell -EncodedCommand` wrapper, and
   any non-zero inner exit resurfaces as 1 regardless of the inner code (measured:
   `cmd /c exit 3` → 1; a nested powershell exiting 2 → outer 1). Exact values are
-  NOT preserved. `file_search`'s guarded failures (invalid regex, missing root) are
+  NOT preserved. `file_find` search's guarded failures (invalid regex, missing root) are
   detected by their stderr markers, not by the exit code. Propagating
   `$LASTEXITCODE` through the wrapper was measured to work but would flip the
   "native command failed, script continued successfully" case from 1 → 0 — a
@@ -101,7 +101,7 @@ Nothing is asserted that was not observed:
   (`net_probe`, `wol_wake`, `arp_table`, `cdp_discover`) and the
   adb tools keep working with no config at all.
 
-## Tools (49)
+## Tools (46)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -146,17 +146,13 @@ field that can't be measured is `null` + a warning, never a guess)
   sentinel-delimited and safety-gated like `exec`; a session with a command already
   in flight refuses a second one.
 
-**Files** (SFTP)
-- `file_upload` / `file_download` — byte counts in the result; `localPath` must be
-  absolute; an existing destination is refused unless `overwrite: true`, on both
-  ends. A missing local source is caught locally instead of being reported as a
-  remote failure.
-- `file_list` — name, size, type (from the mode bits), mode, mtime; capped to 500
-  entries per call with the total reported.
-
-**File management** (over SSH/SFTP; the read/write family that `exec` can do
-clumsily)
-- `file_glob` — files by name under a directory, newest-first, bounded by
+**Files** (SFTP discovery and byte-exact transfer)
+- `file_find` — three discovery actions. Every action takes its root as `path`
+  (list requires it; glob defaults to `/` on Linux and `C:\` on Windows; search
+  defaults to `.`). `list`: a remote directory over SFTP
+  (name, size, type from the mode bits, mode, mtime), capped to 500 entries per
+  call with the total reported; missing directories fail with `REMOTE_ERROR`.
+  `glob`: files by NAME under a directory over SSH, newest-first, bounded by
   `maxResults`. The glob dialect differs by OS and is not interchangeable: GNU
   `find -path` on Linux (where `**` behaves like `*`, because `-path` matches the
   whole path and `*` spans `/`), PowerShell `-like` (`* ? [ ]`) on Windows —
@@ -165,17 +161,29 @@ clumsily)
   capped answer says so, and says whether more matches may exist (Windows caps in
   the remote query; Linux counts what arrived, unless the transport's 2 MiB output
   ceiling truncated it).
-- `file_search` — content matches as `path:line:text`. Same caveat, louder: the
+  `search`: content matches as `path:line:text` over SSH, capped by
+  `maxResults`. Same caveat, louder: the
   regex dialect is POSIX ERE (`grep -E`) on Linux and .NET (`Select-String`) on
   Windows. `grep`'s exit 1 means "no matches", so it is reported as
   success-with-no-results, never as a failure; binary files are skipped.
+- `file_transfer` — byte-exact movement over SFTP; streams never decode.
+  `upload`: an absolute local path to a remote path — auth/network failures
+  surface as `AUTH_FAILED`/`HOST_UNREACHABLE`, and a missing local source is
+  caught locally instead of being reported as a remote failure. `download`: a
+  remote path to an absolute local destination — a missing remote file fails as
+  `REMOTE_ERROR`. An existing destination on either end is refused unless
+  `overwrite: true`. Both report measured byte counts; both write files, so both
+  require the call's intent description.
+
+**File management** (over SSH/SFTP; the read/write family that `exec` can do
+clumsily)
 - `file_read` — a bounded window of numbered lines under a header giving the
   window and the real line count. A file larger than `maxBytes` is read truncated
   and the header says so; a NUL byte in the first 8 KiB is refused in favour of
-  `file_download` rather than shown as mojibake.
+  `file_transfer` download rather than shown as mojibake.
 - `file_write` — write or append UTF-8 text and report the byte count. Refuses to
   clobber: an existing destination needs `overwrite: true` (and a directory target
-  is refused), the same guard `file_upload` applies.
+  is refused), the same guard `file_transfer` upload applies.
 - `file_patch` — targeted string edits, all validated against a working copy
   before anything is written: an `oldString` that matches 0 or several times
   refuses the **whole** patch, so no edit ever lands half-applied. A file it
@@ -316,7 +324,7 @@ action keeps its former parameters, description substance, and result shape.
 
 ```
 src/index.ts            stdio MCP server (stdout is JSON-RPC only; stderr is the log)
-src/tools/registry.ts   the 49 tools + the audited pipeline: zod -> safety gate -> transport
+src/tools/registry.ts   the 46 tools + the audited pipeline: zod -> safety gate -> transport
 src/config/             TOML config: schema (zod, .strict()), loader, secret resolution
 src/transports/ssh.ts       ssh2 exec, persistent shell sessions (in-band sentinel), SFTP streaming
 src/transports/fileops.ts   pure file-management builders/parsers (find+grep, PowerShell, patch) — no transport
@@ -643,7 +651,7 @@ Scope limit, stated plainly: the gate pattern-matches the command string it is
 handed. It is a guard against **careless** commands, not against deliberate
 indirection - a launcher (`powershell -ExecutionPolicy Bypass -File C:\...\x.ps1`,
 `bash /tmp/x.sh`) shows the gate only the launcher, never the body, and
-`file_upload`/`file_write`/`file_patch` can place that body on the host without
+`file_transfer` upload/`file_write`/`file_patch` can place that body on the host without
 passing through the gate at all. A clean gate result therefore means "this command
 string does not match a known transport-severing pattern" - it is never an approval
 of what the command does inside. Deciding what a script does is still the
@@ -663,7 +671,7 @@ literal filename rather than executed (SFTP paths never go through a shell at al
 destination that cannot be pre-checked is not claimed absent — the transfer proceeds
 and the failure to check is logged.
 
-`file_glob` and `file_search` pass the caller's pattern, root and include through
+`file_find`'s glob and search actions pass the caller's pattern, root and include through
 the same POSIX escaping (and through `-EncodedCommand` on Windows), so a pattern
 like `a'; rm -rf /; echo '` is matched as a literal and never executed; the only
 value interpolated into a command line is `maxResults`, validated to an integer

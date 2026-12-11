@@ -47,7 +47,7 @@
 // corrupted-but-VISIBLE write beats an invisible reordering. file_patch fails
 // to MATCH (and therefore refuses) when an oldString carries escapes that are
 // not literally in the file, so the failure mode is refusal, not silent
-// corruption. For byte-exact manipulation use file_download/file_upload (these
+// corruption. For byte-exact manipulation use file_transfer download/upload (these
 // stream; they never decode) or match against raw bytes with exec.
 //
 // Known gaps (admitted, not hidden):

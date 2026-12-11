@@ -2,7 +2,7 @@ import { ControlError } from '../errors.js';
 import { psCommand } from './windows.js';
 
 // Pure command builders and parsers for the file-management tool family
-// (file_glob / file_search / file_read / file_write / file_patch). Nothing here
+// (file_find's glob/search commands, plus the read/write/patch helpers). Nothing here
 // touches a transport: every function is synchronous and unit-testable with no
 // host, and the registry runs the returned command through the audited
 // runChecked path (safety gate -> ssh.exec).
@@ -52,7 +52,7 @@ function needNoNul(value: string, what: string): string {
 function needPattern(pattern: string): string {
   const p = needNoNul(pattern, 'pattern');
   if (p.length === 0) {
-    throw new ControlError('BAD_ARGS', 'pattern must not be empty', {}, 'give a glob such as "*.log" or "src/**/*.ts" (file_glob), or a regex (file_search)');
+    throw new ControlError('BAD_ARGS', 'pattern must not be empty', {}, 'give a glob such as "*.log" or "src/**/*.ts" (file_find glob), or a regex (file_find search)');
   }
   return p;
 }
@@ -108,9 +108,10 @@ function winResolveRoot(root: string): string {
 // -ErrorAction SilentlyContinue is what keeps a permission-denied directory in the
 // middle of a recursive walk from aborting the whole query — and it also swallows
 // "the root does not exist". Measured with powershell.exe -EncodedCommand and a
-// missing root: exit 1 with NOTHING on stdout or stderr. file_search reads exit 1
-// as grep's "no matches" convention and answers "0 match(es)" for a path that was
-// never there; file_glob answers REMOTE_ERROR with no evidence in either stream.
+// missing root: exit 1 with NOTHING on stdout or stderr. file_find search reads
+// exit 1 as grep's "no matches" convention and answers "0 match(es)" for a path
+// that was never there; file_find glob answers REMOTE_ERROR with no evidence in
+// either stream.
 // So test the root by name and exit 2, which both callers already map to
 // REMOTE_ERROR, with the path in the message.
 function winRootGuard(root: string): string {
@@ -368,8 +369,8 @@ export function sliceLines(
 }
 
 // A NUL byte in the first 8 KiB is the usual "this is not text" signal; a text
-// reader would return mojibake, so the caller refuses and points at file_download
-// instead. An empty buffer is not binary.
+// reader would return mojibake, so the caller refuses and points at file_transfer
+// download instead. An empty buffer is not binary.
 export function looksBinary(buf: Buffer): boolean {
   const n = Math.min(buf.length, 8192);
   for (let i = 0; i < n; i++) if (buf[i] === 0x00) return true;
@@ -419,7 +420,7 @@ export function applyPatch(text: string, edits: PatchEdit[]): { newText: string;
     }
     const occurrences = countOccurrences(working, oldString);
     if (occurrences === 0) {
-      throw new ControlError('BAD_ARGS', `patch oldString not found (edit ${i})`, { index: i }, 're-read the file with file_read and match the current text exactly, including whitespace');
+      throw new ControlError('BAD_ARGS', `patch oldString not found (edit ${i})`, { index: i }, 're-read the file with file_find read and match the current text exactly, including whitespace');
     }
     const replaceAll = edit.replaceAll === true;
     if (!replaceAll && occurrences > 1) {

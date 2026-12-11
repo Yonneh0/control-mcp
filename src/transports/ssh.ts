@@ -945,7 +945,7 @@ export class SshTransport {
           settled = true;
           const code = (err as { code?: number }).code;
           if (code === 2 || /no such file|enoent|not exist|is a directory/i.test(err.message)) {
-            reject(new ControlError('BAD_ARGS', `No such remote file to read: ${remotePath}`, { remotePath }, 'confirm the path with file_list — a missing file or a directory cannot be read'));
+            reject(new ControlError('BAD_ARGS', `No such remote file to read: ${remotePath}`, { remotePath }, 'confirm the path with file_find list — a missing file or a directory cannot be read'));
           } else {
             reject(new ControlError('REMOTE_ERROR', `SFTP read failed: ${err.message}`, { code }));
           }

@@ -393,11 +393,12 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
         expect(keys[0], `${name}: description present but not first`).toBe('description');
       }
     }
-    // 7 adb action tools + 5 stragglers (exec, admin_exec, file_write,
-    // file_patch, key_rotate). Ratchet UP as each merge unit lands.
-    expect(descriptionFirst).toBe(12);
+    // 7 adb + 2 file action tools (file_find, file_transfer) + 5 stragglers
+    // (exec, admin_exec, file_write, file_patch, key_rotate). Ratchet UP as
+    // each merge unit lands.
+    expect(descriptionFirst).toBe(14);
     // Not-yet-merged tools awaiting their unit's description field.
-    expect(pendingDescription).toBe(32);
+    expect(pendingDescription).toBe(27);
     // noArgs tools (no inputSchema at all): host_list, shell_list,
     // monitor_list, arp_table — merged in later units.
     expect(noSchema).toBe(4);
@@ -440,6 +441,14 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     expect(parse('adb_files', { description: 'copying the log to the device', args: { action: 'push', serial: 'EMU', localPath: 'C:/x', remotePath: '/sdcard/x' } }).success).toBe(true);
     expect(parse('adb_files', { args: { action: 'ls', serial: 'EMU', remotePath: '/sdcard' } }).success).toBe(true);
     expect(parse('adb_files', { args: { action: 'pull', serial: 'EMU', remotePath: '/sdcard/x', localPath: 'C:/y' } }).success).toBe(true);
+    // file_transfer: both actions write files, so both require the description.
+    expect(parse('file_transfer', { args: { action: 'upload', host: 'box', remotePath: '/x', localPath: 'C:/y' } }).success).toBe(false);
+    expect(parse('file_transfer', { description: 'shipping a fixture to the target', args: { action: 'upload', host: 'box', remotePath: '/x', localPath: 'C:/y' } }).success).toBe(true);
+    expect(parse('file_transfer', { args: { action: 'download', host: 'box', remotePath: '/x', localPath: 'C:/y' } }).success).toBe(false);
+    // file_find: every action is a read — the description stays optional.
+    expect(parse('file_find', { args: { action: 'list', host: 'box', path: '/x' } }).success).toBe(true);
+    expect(parse('file_find', { args: { action: 'glob', host: 'box', pattern: '*.log' } }).success).toBe(true);
+    expect(parse('file_find', { args: { action: 'search', host: 'box', regex: 'needle' } }).success).toBe(true);
     // adb_media: control actions and the state read — optional band.
     expect(parse('adb_media', { args: { action: 'state', serial: 'EMU' } }).success).toBe(true);
     expect(parse('adb_media', { args: { action: 'play', serial: 'EMU' } }).success).toBe(true);
@@ -502,7 +511,6 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     expect(JSON.stringify(exec.structuredContent ?? null)).not.toContain('reading the build fingerprint');
   });
 });
-
 
 // Sentry audit (cycle-5): adversarial verification of commit d1e5866's five
 // mechanisms (tracked-file scope, ps-sshd binary resolution, tool-count

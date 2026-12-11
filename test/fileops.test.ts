@@ -468,10 +468,10 @@ describe('the safety gate accepts every generated command', () => {
     { os: 'windows', root: 'C:\\', pattern: 'src/**/*.ts', include: '*.ts' },
   ];
   for (const c of cases) {
-    it(`file_glob ${c.os}: ${c.pattern}`, () => {
+    it(`file_find glob ${c.os}: ${c.pattern}`, () => {
       expect(checkCommand(buildGlobCommand(c.os, { root: c.root, pattern: c.pattern, filesOnly: true, maxResults: 50 }), guard(c.os))).toEqual({ allowed: true });
     });
-    it(`file_search ${c.os}: ${c.pattern}`, () => {
+    it(`file_find search ${c.os}: ${c.pattern}`, () => {
       expect(checkCommand(buildSearchCommand(c.os, { root: c.root, pattern: c.pattern, include: c.include, maxResults: 50 }), guard(c.os))).toEqual({ allowed: true });
     });
   }
@@ -487,7 +487,7 @@ describe('the safety gate accepts every generated command', () => {
     { os: 'windows', root: 'C:\\logs', pattern: 'Stop-Service sshd' },
   ];
   for (const c of mentionsService) {
-    it(`file_search ${c.os}: naming ${c.pattern} passes or refuses, never silently`, () => {
+    it(`file_find search ${c.os}: naming ${c.pattern} passes or refuses, never silently`, () => {
       const v = checkCommand(buildSearchCommand(c.os, { root: c.root, pattern: c.pattern, maxResults: 50 }), guard(c.os));
       expect(v.allowed === true || v.code === 'TRANSPORT_SEVERED_RISK').toBe(true);
       if (!v.allowed) expect(v.reason).toMatch(/override:"sever-transport"/);
@@ -869,8 +869,8 @@ describe('buildGlobCommand windows: Resolve-Path, $rl escaping and the outer wra
 
   it('BUG-5: a root that does not exist is an error, not a silent zero', () => {
     // Get-ChildItem on a missing root under SilentlyContinue exits 1 with empty
-    // stdout AND stderr; file_search reads exit 1 as grep's "no matches" and
-    // file_glob had no evidence. Resolve-Path doubles as the existence check: no
+    // stdout AND stderr; file_find search reads exit 1 as grep's "no matches" and
+    // file_find glob had no evidence. Resolve-Path doubles as the existence check: no
     // match -> Write-Error + exit 2, which both callers already map to REMOTE_ERROR.
     const ps = winGlob('C:\\logs', '*.log');
     expect(ps).toContain("Resolve-Path -LiteralPath 'C:\\logs'");
@@ -1224,7 +1224,7 @@ describe('looksBinary', () => {
 
   it('flags UTF-16 (which every UTF-16 text file contains) on purpose', () => {
     // A UTF-16LE file has NUL bytes in its ASCII range by construction. The tool
-    // refuses it and points at file_download, which is the honest outcome: decoding
+    // refuses it and points at file_transfer download, which is the honest outcome: decoding
     // it as UTF-8 would return mojibake. Pinned so nobody "fixes" it by guessing.
     expect(looksBinary(Buffer.from('hello\x00world', 'utf16le'))).toBe(true);
     expect(looksBinary(Buffer.from([0xff, 0xfe, 0x68, 0x00]))).toBe(true);
@@ -1305,7 +1305,7 @@ describe('applyPatch: literal text, never a regex', () => {
 });
 
 // Regression test for the F-T12-1 fix: an invalid .NET regex passed to the
-// Windows file_search builder must surface as a hard failure (exit 2, the
+// Windows file_find search builder must surface as a hard failure (exit 2, the
 // shape the registry maps to REMOTE_ERROR — same as Linux grep's bad-ERE
 // exit 2), never as a confident "0 match(es)". Before the fix, Select-String's
 // binding-time ArgumentException was terminating despite -ErrorAction
@@ -1334,7 +1334,7 @@ function runViaServerWrap(pattern: string, root: string): { status: number; stdo
   return { status: r.status ?? -1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
 
-describe('file_search Windows regex validation (F-T12-1)', () => {
+describe('file_find search Windows regex validation (F-T12-1)', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 't13-regex-'));
   fs.writeFileSync(path.join(dir, 'a.txt'), 'needle here\n', 'utf8');
 
