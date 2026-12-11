@@ -1082,6 +1082,10 @@ int cmd_keygc(const Config& cfg) {
     // wildcard-ish characters would otherwise make this host's keys
     // invisible to keygc.
     std::map<std::string, KeyPairInfo> pairs;
+    // Entries that are not managed-key names are skipped by design (other
+    // hosts', other tools' files) — but a silent skip makes the pair count
+    // above look complete when it is not. Count them and say so.
+    size_t ignored_names = 0;
     std::wstring pattern = utf8_to_wide(join_path(ssh_dir, "*"));
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
@@ -1095,7 +1099,10 @@ int cmd_keygc(const Config& cfg) {
                 is_pub = true;
                 base = name.substr(0, name.size() - 4);
             }
-            if (!matches_secret_name(base, dir_prefix)) continue;
+            if (!matches_secret_name(base, dir_prefix)) {
+                ++ignored_names;
+                continue;
+            }
             KeyPairInfo& p = pairs[base];
             p.name = base;
             if (is_pub)
@@ -1144,6 +1151,12 @@ int cmd_keygc(const Config& cfg) {
     }
     std::printf("summary: %zu pair(s): %zu keep, %zu delete (%zu file(s))\n",
                 ordered.size(), n_keep, n_del, n_del_files);
+    if (ignored_names > 0) {
+        std::printf(
+            "note: %zu entr%s in the ssh dir are not managed-key names "
+            "(%s<date>-secret[_N]) and were NOT classified or touched\n",
+            ignored_names, ignored_names == 1 ? "y" : "ies", dir_prefix.c_str());
+    }
 
     // authorized_keys prune preview (user file + state file).
     struct AuthzJob {
