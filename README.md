@@ -591,8 +591,18 @@ node node_modules/typescript/bin/tsc --noEmit -p tsconfig.test.json   # typechec
 ```
 
 `package.json` scripts: `build`, `typecheck` (`tsc --noEmit -p tsconfig.test.json`),
-and `test` (`cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run`). There is no separate
-unit/e2e script — the whole suite runs in one pass.
+`test` (runs the fast tier through `scripts/check-test-budget.mjs`, which fails the
+run above a 2s budget — `VITEST_BUDGET_MS` overrides), `test:raw` (the bare
+`cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run`), and `test:integration`
+(`vitest --run --config vitest.integration.config.ts`).
+
+Two tiers, by design: the default suite is the sub-2s inner loop — no real
+subprocesses, no real-clock waits (fake timers), no native FFI (koffi is
+aliased to a stub that fails loudly if reached). Tests that earn their keep by
+touching real things — real SSH servers, real keygen binaries, real spawned
+shells, measured wall time — live in `test-integration/` and run under
+`pnpm test:integration`. Nothing is dropped by the split: both tiers together
+cover every case the single suite did.
 
 Tests must disable the entry point, because importing `src/index.ts` would otherwise
 call `main()` and open the stdio server:
@@ -605,8 +615,9 @@ What the suites cover: config schema/loader behavior against the TOML fixtures, 
 safety guard's refusal *and* over-refusal tables, capability verdicts, monitor
 semantics (baseline, dedupe, queue, drain), the error/hint pairing, the secrets
 resolver (path expansion, empty-vs-unset env vars, unreadable keys), `wininput`
-VK/lparam mapping, and the live SSH exec + shell sentinel protocol against a real
-host — the live cases skip automatically when the host is unreachable.
+VK/lparam mapping, and the SSH exec + shell sentinel protocol — the live-host
+cases skip automatically when no host is configured, and the ps-sshd-backed
+suites live in the integration tier.
 
 A raw-stdio acceptance harness (`harness/`) drives the built server as an MCP client
 and asserts a clean `initialize` handshake, tool-schema integrity, real tool results,

@@ -8,3 +8,6 @@ __pycache__/
 
 # local test artifacts (probe scripts, live-verification harnesses)
 test-runs/
+
+# budget guard scratch report (scripts/check-test-budget.mjs)
+.vitest-budget.json

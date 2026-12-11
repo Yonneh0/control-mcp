@@ -11,7 +11,9 @@
   "scripts": {
     "build": "tsc && shx chmod +x build/*.js",
     "typecheck": "tsc --noEmit -p tsconfig.test.json",
-    "test": "cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run"
+    "test": "node scripts/check-test-budget.mjs",
+    "test:raw": "cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run",
+    "test:integration": "cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run --config vitest.integration.config.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.31.0",

@@ -121,6 +121,18 @@ Both typecheck projects must be clean and the whole test suite green. The
 `CONTROL_MCP_DISABLE_MAIN=1` guard is required for tests because importing the
 entry point otherwise starts the stdio server.
 
+**Test tiers and budget.** `pnpm test` runs the fast default suite through
+`scripts/check-test-budget.mjs`, which fails the run above a 2s wall budget
+(`VITEST_BUDGET_MS` overrides). The fast tier's rules: no real subprocesses,
+no real-clock waits (use `vi.useFakeTimers()` + `vi.advanceTimersByTimeAsync()`;
+fake timers must not make a verdict trivially true — the measured behavior,
+not the wait, is what the assertions pin), no native FFI (koffi is aliased to
+a loud-failing stub). Tests that need real processes (real SSH servers, real
+shells, real keygen) or measure real wall time live in `test-integration/`
+and run under `pnpm test:integration`; they are not budgeted and not part of
+the inner loop. The split drops nothing: together the tiers cover every case
+the suite covered before the split.
+
 Prefer editing `src/` and keeping diffs reviewable; do not commit `build/`,
 `node_modules/`, local config, or scratch files.
 

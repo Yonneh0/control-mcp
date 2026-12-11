@@ -35,6 +35,27 @@ import type { SshTransport } from '../src/transports/ssh.js';
 import type { ControlConfig } from '../src/config/schema.js';
 import { DLL_PATH_DEFAULT } from '../src/transports/msrdpex.js';
 
+// koffi metadata fakes for the fast tier. The fast config aliases koffi to a
+// stub whose load()/sizeof() throw loudly (real FFI belongs in test-integration),
+// but the REAL msrdpex.connect runs here and sizes its GUID buffer through
+// koffi.sizeof before the mocked DllGetClassObject is ever reached. This mock
+// supplies exactly the metadata surface that path touches — nothing else:
+// every DLL seam is mocked below, so load() staying a loud throw is the point.
+// sizeof()=16 matches MsRdpEx_GUID's real wire size (a GUID); the tests never
+// assert on buffer sizing, only on what the folded error and disclosures say.
+const koffiMeta = vi.hoisted(() => ({
+  struct: (name: string, fields: unknown) => ({ __koffi: 'struct', name, fields }),
+  array: (type: string, n: number) => ({ __koffi: 'array', type, n }),
+  sizeof: () => 16,
+  encode: () => undefined,
+  decode: () => 0n,
+  proto: () => ({ __koffi: 'proto' }),
+  load: () => {
+    throw new Error('koffi.load must not be reached — every DLL seam is mocked in this file');
+  },
+}));
+vi.mock('koffi', () => ({ default: koffiMeta }));
+
 // --- transport seams -------------------------------------------------------
 // wininput: keep the real VK table (spread), stub the five window functions.
 const win = vi.hoisted(() => ({

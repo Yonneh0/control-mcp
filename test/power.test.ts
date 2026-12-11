@@ -25,6 +25,23 @@ const MAC = 'AA-BB-CC-DD-EE-FF';
 const ADDR = '192.0.2.11';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// Clock discipline (suite-speed work): every test in this file runs under
+// vi.useFakeTimers(). The state machines under test advance on setTimeout;
+// the tests drive THOSE timers across the same windows the real-clock version
+// waited out (off-window, on-window, probe intervals, watch timeouts) — via
+// vi.advanceTimersByTimeAsync, which fires nested timers as the fake clock
+// crosses them. What is measured — phases, verdict text, event order,
+// probe/send counts — reads none of the wall clock, so fake time measures
+// exactly what real time measured. settled()/settledWatch() advance the fake
+// clock until the machine settles instead of polling real time; a machine
+// that never settles still fails the test, exactly as before.
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 interface Counters {
   issued: Array<{ kind: PowerMode; force: boolean }>;
   sends: number;
@@ -75,13 +92,13 @@ function make(
 }
 
 async function settled(get: () => PowerCycleSnapshot | null, ms = 5000): Promise<PowerCycleSnapshot> {
-  const started = Date.now();
-  for (;;) {
+  for (let elapsed = 0; elapsed < ms; elapsed += 50) {
+    await vi.advanceTimersByTimeAsync(50);
     const s = get();
     if (s !== null && (s.phase === 'done' || s.phase === 'failed' || s.phase === 'stopped')) return s;
-    if (Date.now() - started > ms) throw new Error(`cycle never settled: ${s === null ? 'no snapshot' : s.phase}`);
-    await sleep(40);
   }
+  const s = get();
+  throw new Error(`cycle never settled: ${s === null ? 'no snapshot' : s.phase}`);
 }
 
 describe('PowerOps happy paths', () => {
@@ -211,9 +228,9 @@ describe('PowerOps guards', () => {
     await ops.start(req());
     const second = await ops.start(req());
     expect(second.duplicate).toBe(true);
-    // The first cycle issues on its own timer; give it a tick, then prove the
-    // refused second call contributed no second command.
-    await sleep(400);
+    // The first cycle issues on its own timer; advance past its interval,
+    // then prove the refused second call contributed no second command.
+    await vi.advanceTimersByTimeAsync(400);
     expect(c.issued.length).toBe(1);
     ops.stop('bench');
   });
@@ -231,10 +248,10 @@ describe('PowerOps guards', () => {
   it('stop() ends tracking and no further probes happen', async () => {
     const { ops, c, req } = make(() => true);
     await ops.start(req());
-    await sleep(350);
+    await vi.advanceTimersByTimeAsync(350);
     expect(ops.stop('bench')).toBe(true);
     const before = c.probes;
-    await sleep(700);
+    await vi.advanceTimersByTimeAsync(700);
     expect(c.probes).toBe(before);
     expect(ops.snapshot('bench')?.phase).toBe('stopped');
   });
@@ -334,12 +351,12 @@ describe('POWEROPS post-await guards (POWEROPS-1 / POWEROPS-3)', () => {
         await gate;
       },
     });
-    await sleep(150);
+    await vi.advanceTimersByTimeAsync(150);
     // The cycle is blocked inside issue(); probe #1 (the pre-state) already ran.
     expect(probeCalls).toBe(1);
     expect(ops.stop('gate')).toBe(true);
     releaseIssue();
-    await sleep(500); // > two intervals: a resurrected cycle would probe again here
+    await vi.advanceTimersByTimeAsync(500); // > two intervals: a resurrected cycle would probe again here
     expect(ops.snapshot('gate')?.phase).toBe('stopped');
     expect(probeCalls).toBe(1);
   });
@@ -349,7 +366,6 @@ describe('POWEROPS post-await guards (POWEROPS-1 / POWEROPS-3)', () => {
     // this.probe(...) used to resume into the answered branch and re-arm - the
     // cycle kept probing invisibly, contradicting "dispose() clears every
     // pending timer". The post-await identity check must stop it.
-    const origSetTimeout = globalThis.setTimeout;
     let releaseSecondProbe: (value: boolean) => void = () => {};
     let probeCalls = 0;
     const ops = new PowerOps({
@@ -373,16 +389,15 @@ describe('POWEROPS post-await guards (POWEROPS-1 / POWEROPS-3)', () => {
       onWindowMs: 60000,
       issue: async () => {},
     });
-    await sleep(400);
+    await vi.advanceTimersByTimeAsync(400);
     expect(probeCalls).toBe(2); // sitting inside the second probe when disposed
     const spy = vi.spyOn(globalThis, 'setTimeout');
     ops.dispose();
     releaseSecondProbe(true);
-    // Wait past several intervals WITHOUT going through the spy: only the code
-    // under test should arm a timer here.
-    await new Promise<void>((resolve) => {
-      origSetTimeout(resolve, 800);
-    });
+    // Advance past several intervals on the fake clock: if anything under test
+    // re-armed a timer here, it fires inside this advance and the probe count
+    // below catches it.
+    await vi.advanceTimersByTimeAsync(800);
     expect(probeCalls).toBe(2); // nothing probed after dispose
     const reArmed = spy.mock.calls.filter(
       (call) => typeof call[1] === 'number' && (call[1] as number) <= 300,
@@ -423,13 +438,13 @@ function makeWatch(opts: { probe: (n: number) => boolean; sendOk?: boolean }) {
 }
 
 async function settledWatch(w: WakeWatch, ms = 5000) {
-  const started = Date.now();
-  for (;;) {
+  for (let elapsed = 0; elapsed < ms; elapsed += 50) {
+    await vi.advanceTimersByTimeAsync(50);
     const s = w.snapshot(MAC);
     if (s !== null && s.status !== 'watching') return s;
-    if (Date.now() - started > ms) throw new Error(`watch never settled: ${s === null ? 'no snapshot' : s.status}`);
-    await sleep(40);
   }
+  const s = w.snapshot(MAC);
+  throw new Error(`watch never settled: ${s === null ? 'no snapshot' : s.status}`);
 }
 
 describe('WakeWatch', () => {
@@ -461,7 +476,7 @@ describe('WakeWatch', () => {
     expect(s.awakeAfterMs).not.toBeNull();
     expect(s.probes).toBe(3);
     const atAwake = c.probes;
-    await sleep(700);
+    await vi.advanceTimersByTimeAsync(700);
     expect(c.probes).toBe(atAwake);
     expect(wakeWatchText(s)).toMatch(/AWAKE/);
     expect(wakeWatchText(s)).not.toMatch(/NOT OBSERVED/);
@@ -485,7 +500,7 @@ describe('WakeWatch', () => {
     const r = await w.start({ mac: MAC, address: ADDR, intervalMs: 250, timeoutMs: 1000 });
     expect(r.snapshot.status).toBe('stopped');
     const before = c.probes;
-    await sleep(700);
+    await vi.advanceTimersByTimeAsync(700);
     expect(c.probes).toBe(before);
     expect(wakeWatchText(r.snapshot)).toMatch(/STOPPED/);
   });
@@ -511,7 +526,7 @@ describe('WakeWatch', () => {
     await w.start({ mac: MAC, address: ADDR, intervalMs: 250, timeoutMs: 3000 });
     w.dispose();
     const before = c.probes;
-    await sleep(700);
+    await vi.advanceTimersByTimeAsync(700);
     expect(c.probes).toBe(before);
   });
 

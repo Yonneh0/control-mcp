@@ -182,19 +182,23 @@ describe('session bookkeeping with no connection made', () => {
 // The live half of the protocol needs a real host, so the probe decides whether
 // anything below is attempted; ok with an auth error means "the socket answered
 // but we could not log in", which is not a usable shell.
-// The target comes from the environment so no real address/credential is committed;
-// the default is an unreachable documentation address, so the live cases skip
-// unless you set CONTROL_MCP_TEST_HOST (plus optional USER/KEY) on your own machine.
+// The target comes from the environment so no real address/credential is committed.
+// With no CONTROL_MCP_TEST_HOST set, the probe targets loopback port 9 (discard —
+// no service, instant RST on loopback): a REAL probe() call whose verdict is a
+// real dead-connection failure, so the live cases still skip — but the fast tier
+// never waits on a TCP timeout to an unreachable documentation address (that wait
+// measured ~4 s and stalled the whole suite's tail).
+const LIVE_ENV_SET = process.env.CONTROL_MCP_TEST_HOST !== undefined;
 const LIVE = {
-  name: process.env.CONTROL_MCP_TEST_HOST ?? '192.0.2.10',
-  address: process.env.CONTROL_MCP_TEST_HOST ?? '192.0.2.10',
+  name: process.env.CONTROL_MCP_TEST_HOST ?? 'never-probed',
+  address: process.env.CONTROL_MCP_TEST_HOST ?? '127.0.0.1',
 };
 const liveHost: HostConfig = {
   name: LIVE.name,
   address: LIVE.address,
   os: 'linux',
   ssh: {
-    port: 22,
+    port: process.env.CONTROL_MCP_TEST_PORT !== undefined ? Number(process.env.CONTROL_MCP_TEST_PORT) : (LIVE_ENV_SET ? 22 : 9),
     user: process.env.CONTROL_MCP_TEST_USER ?? 'root',
     privateKeyPath: process.env.CONTROL_MCP_TEST_KEY ?? '~/.ssh/id_ed25519',
   },
