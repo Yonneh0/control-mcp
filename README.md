@@ -97,11 +97,11 @@ Nothing is asserted that was not observed:
   config seed, logs the offending path to stderr, and the sticky host store
   (`hosts.json`) keeps every host already referenced or remembered working. Only
   hosts that exist *nowhere else* are unknown, and referencing
-  `user@address` on any host tool registers one on the spot. The local tools
-   (`net_probe`, `net_local`), the adb tools, and `power` (action "wake" — a
+  `user@address` on any host tool registers one on the spot. The local tool
+   (`net`), the adb tools, and `power` (action "wake" — a
    MAC alone needs no host record) keep working with no config at all.
 
-## Tools (28)
+## Tools (27)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -207,17 +207,19 @@ clumsily)
   editor's work can be lost.
 
 **Local networking** (no host config needed)
-- `net_probe` — reachability in both dialects: `mode: "ping"` (default) requires
-  an actual reply line, because `ping.exe` exits 0 for unresolvable targets too;
-  `mode: "tcp"` reports whether something listens on `address:port` (port is
-  required there; its absence is a BAD_ARGS refusal named after the tcp action).
-- `net_local` — discovery on the control machine itself (actions `arp` / `cdp`):
-  this machine's ARP cache, for cross-checking MACs before waking; and a raw-socket
-  CDP listener on one adapter. Both keep their honest emptiness — an empty ARP table
-  means the arp command yielded nothing parseable, zero neighbours means none were
-  observed — and a CDP listener that cannot start (raw sockets typically need an
-  elevated control-mcp process) answers `CAPABILITY_UNAVAILABLE` as a LOCAL failure
-  of this machine, never an empty scan and never a verdict about a target.
+- `net` — local network operations in one action enum: `probe` (reachability in
+  both dialects: `mode: "ping"` (default) requires an actual reply line, because
+  `ping.exe` exits 0 for unresolvable targets too; `mode: "tcp"` reports whether
+  something listens on `address:port` — port is required there, its absence a
+  BAD_ARGS refusal named after the tcp action; timeout/error strings explain
+  refusals rather than silently reporting a host down), `arp` (this machine's
+  ARP cache, for cross-checking MACs before waking), and `cdp` (a raw-socket CDP
+  listener on one adapter). The two discovery actions keep their honest emptiness
+  — an empty ARP table means the arp command yielded nothing parseable, zero
+  neighbours means none were observed — and a CDP listener that cannot start (raw
+  sockets typically need an elevated control-mcp process) answers
+  `CAPABILITY_UNAVAILABLE` as a LOCAL failure of this machine, never an empty
+  scan and never a verdict about a target.
 
 **RDP** (Windows)
 - `rdp_connect` (`connect` / `disconnect` / `status`) — creates the in-process
@@ -596,7 +598,7 @@ transport; set a password or change NLA from the console.
 - **adb is optional.** Absent, `adb_device status` answers `available: false` with the
   reason and the adb tools answer `CAPABILITY_UNAVAILABLE`; nothing else is affected.
 - Local networking tools shell out to Windows built-ins (`ping.exe`, `arp.exe`,
-  `cmdkey.exe`, `powershell`); `net_local` (cdp action) additionally needs an
+  `cmdkey.exe`, `powershell`); `net` (cdp action) additionally needs an
   elevated control-mcp process for its raw socket.
 
 ## Build, typecheck, test

@@ -224,17 +224,21 @@ describe('classifySshState', () => {
 });
 
 // ===========================================================================
-// Shape-lock for the local network-probe tool — cycle-4 UNIT B merge.
+// Shape-lock for the local network-probe surface — the `probe` member of the
+// merged `net` tool.
 //
-// `net_ping` and `net_probe_tcp` were merged into a single `net_probe`
-// (mode: 'ping' | 'tcp'). History of this file:
+// History of this file:
 //   * PRE-MERGE it pinned the old surface (net_ping / net_probe_tcp: schemas,
 //     structured payloads, reply texts) and passed 5/5 on the old registry.
-//   * It was then rewritten to this net_probe contract and run ONCE against
-//     the OLD registry to prove it fails there (fail-before), before the merge.
-//   * POST-MERGE it must pass on the new registry (pass-after), including the
-//     registered-name assertions proving net_ping / net_probe_tcp are genuinely
-//     gone — no aliases, no shims.
+//   * It was then rewritten to the net_probe contract (net_ping + net_probe_tcp
+//     merged, mode: 'ping' | 'tcp') and run ONCE against the OLD registry to
+//     prove it fails there (fail-before), before that merge.
+//   * UNIT 2 of the consolidation campaign merged net_probe into `net` beside
+//     net_local's arp/cdp members. Every pin below was retargeted to the `net`
+//     tool's probe member — same payloads, same texts, same refusals, new call
+//     shape ({ args: { action: 'probe', ... } }). The registered-name
+//     assertions now prove net_probe / net_local / net_ping / net_probe_tcp are
+//     genuinely gone — no aliases, no shims.
 //
 // The transport functions ping/probeTcp are stubbed via vi.mock — no ICMP, no
 // sockets, nothing touches the network. The fake MCP server captures each
@@ -253,7 +257,7 @@ vi.mock('../src/transports/netprobe.js', async (importOriginal) => {
 
 type Tool = { description: string; inputSchema: Record<string, any>; cb: (args: any) => Promise<any> };
 
-describe('net_probe merged-tool shape', () => {
+describe('net merged-tool shape (probe member)', () => {
   let tools: Map<string, Tool>;
   let dir: string;
   let prevHosts: string | undefined;
@@ -282,20 +286,43 @@ describe('net_probe merged-tool shape', () => {
     else process.env.CONTROL_MCP_HOSTS_PATH = prevHosts;
   });
 
-  it('registers net_probe and NOT the pre-merge names (no aliases, no shims)', () => {
-    expect(tools.has('net_probe')).toBe(true);
+  // zod v4 unwrap: the registered schema is a ZodEffects (superRefine) around
+  // z.object({ description?, args: discriminatedUnion }); resolve the probe
+  // member's field shape by the action string it accepts.
+  const probeFields = () => {
+    const unwrap = (s: any): Record<string, any> =>
+      typeof s?.safeParse === 'function' ? s._zod?.def?.shape : s;
+    const shape = unwrap(tools.get('net')!.inputSchema);
+    const args = shape.args as any;
+    const options = (args.options ?? args._zod?.def?.options) as any[];
+    const opt = options.find((o) => {
+      try {
+        unwrap(o).action.parse('probe');
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!opt) throw new Error("no member registered for action 'probe'");
+    return unwrap(opt) as Record<string, any>;
+  };
+
+  it('registers net and NOT the pre-merge names (no aliases, no shims)', () => {
+    expect(tools.has('net')).toBe(true);
     // Registered-name assertions: the old surface must be genuinely gone.
+    expect(tools.has('net_probe')).toBe(false);
+    expect(tools.has('net_local')).toBe(false);
     expect(tools.has('net_ping')).toBe(false);
     expect(tools.has('net_probe_tcp')).toBe(false);
-    expect(tools.get('net_probe')!.description).toContain('ping');
-    expect(tools.get('net_probe')!.description).toContain('tcp');
+    expect(tools.get('net')!.description).toContain('ping');
+    expect(tools.get('net')!.description).toContain('tcp');
   });
 
-  it('pins the merged input schema: mode/address/port/timeoutMs', () => {
-    const shape = tools.get('net_probe')!.inputSchema;
-    expect(Object.keys(shape).sort()).toEqual(['address', 'mode', 'port', 'timeoutMs']);
+  it('pins the probe member schema: mode/address/port/timeoutMs', () => {
+    const shape = probeFields();
+    expect(Object.keys(shape).sort()).toEqual(['action', 'address', 'mode', 'port', 'timeoutMs']);
 
-    // mode defaults to 'ping'; only the two known actions are accepted.
+    // mode defaults to 'ping'; only the two known dialects are accepted.
     expect(shape.mode.parse(undefined)).toBe('ping');
     expect(shape.mode.parse('ping')).toBe('ping');
     expect(shape.mode.parse('tcp')).toBe('tcp');
@@ -321,7 +348,7 @@ describe('net_probe merged-tool shape', () => {
 
   it('mode=ping returns the old net_ping payload and text verbatim', async () => {
     netprobe.ping.mockResolvedValue(true);
-    const res = await tools.get('net_probe')!.cb({ mode: 'ping', address: '192.0.2.7', timeoutMs: 2000 });
+    const res = await tools.get('net')!.cb({ args: { action: 'probe', mode: 'ping', address: '192.0.2.7', timeoutMs: 2000 } });
     expect(netprobe.ping).toHaveBeenCalledWith('192.0.2.7', 2000);
     expect(res.structuredContent).toEqual({ mode: 'ping', address: '192.0.2.7', reachable: true, timeoutMs: 2000 });
     expect(res.content[0].text).toBe('ping 192.0.2.7: reachable');
@@ -329,14 +356,14 @@ describe('net_probe merged-tool shape', () => {
 
   it('mode=ping no-reply keeps the old timeout text and payload', async () => {
     netprobe.ping.mockResolvedValue(false);
-    const res = await tools.get('net_probe')!.cb({ mode: 'ping', address: '192.0.2.7', timeoutMs: 1500 });
+    const res = await tools.get('net')!.cb({ args: { action: 'probe', mode: 'ping', address: '192.0.2.7', timeoutMs: 1500 } });
     expect(res.structuredContent).toEqual({ mode: 'ping', address: '192.0.2.7', reachable: false, timeoutMs: 1500 });
     expect(res.content[0].text).toBe('ping 192.0.2.7: no reply within 1500ms');
   });
 
   it('mode=tcp returns the old net_probe_tcp payload and text verbatim', async () => {
     netprobe.probeTcp.mockResolvedValue({ open: false, error: 'ECONNREFUSED' });
-    const res = await tools.get('net_probe')!.cb({ mode: 'tcp', address: '192.0.2.7', port: 22, timeoutMs: 2000 });
+    const res = await tools.get('net')!.cb({ args: { action: 'probe', mode: 'tcp', address: '192.0.2.7', port: 22, timeoutMs: 2000 } });
     expect(netprobe.probeTcp).toHaveBeenCalledWith('192.0.2.7', 22, 2000);
     expect(res.structuredContent).toEqual({ mode: 'tcp', address: '192.0.2.7', port: 22, open: false, error: 'ECONNREFUSED' });
     expect(res.content[0].text).toBe('tcp 192.0.2.7:22: closed (ECONNREFUSED)');
@@ -344,13 +371,13 @@ describe('net_probe merged-tool shape', () => {
 
   it('mode=tcp open case keeps the old open text (no error suffix)', async () => {
     netprobe.probeTcp.mockResolvedValue({ open: true });
-    const res = await tools.get('net_probe')!.cb({ mode: 'tcp', address: '192.0.2.7', port: 3389, timeoutMs: 2000 });
+    const res = await tools.get('net')!.cb({ args: { action: 'probe', mode: 'tcp', address: '192.0.2.7', port: 3389, timeoutMs: 2000 } });
     expect(res.structuredContent).toEqual({ mode: 'tcp', address: '192.0.2.7', port: 3389, open: true, error: undefined });
     expect(res.content[0].text).toBe('tcp 192.0.2.7:3389: open');
   });
 
   it('mode=tcp without port refuses with BAD_ARGS named after the tcp action', async () => {
-    const res = await tools.get('net_probe')!.cb({ mode: 'tcp', address: '192.0.2.7', timeoutMs: 2000 });
+    const res = await tools.get('net')!.cb({ args: { action: 'probe', mode: 'tcp', address: '192.0.2.7', timeoutMs: 2000 } });
     expect(res.isError).toBe(true);
     expect(res.structuredContent.code).toBe('BAD_ARGS');
     // The refusal must name the action that failed (tcp) and the missing arg.

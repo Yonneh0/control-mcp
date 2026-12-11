@@ -1811,47 +1811,88 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   );
 
   // ------------------------------------------------------- local networking --
-  // Cycle-4 UNIT B: the two former local-probe tools (ICMP ping and TCP port
-  // probe) merged into this single tool. Each mode keeps its former payload
-  // verbatim — ping: {address, reachable, timeoutMs}; tcp: {address, port,
-  // open, error} — plus `mode` so callers can tell the actions apart; `port`
-  // is required for tcp and refused as BAD_ARGS named after the tcp action.
-  // Contract pinned by test/netprobe.test.ts.
-  p.define(
-    'net_probe',
-    'Probe local network reachability, no host config needed: mode "ping" (default) pings an address and reports whether it answers; mode "tcp" opens a TCP socket to address:port and reports whether something listens there (22 = ssh, 3389 = rdp). Timeout/error strings explain refusals; port is required for mode "tcp".',
-    {
-      mode: z.enum(['ping', 'tcp']).default('ping'),
-      address: z.string().min(1),
-      port: z.number().int().min(1).max(65535).optional(),
-      timeoutMs: z.number().int().min(100).max(15000).default(2000),
-    },
-    async ({ mode, address, port, timeoutMs }) => {
-      // F6: a leading dash would let the address be parsed as a flag by the
-      // probe/ping command line. Refuse before anything spawns.
-      if (address.startsWith('-')) {
-        throw new ControlError(
-          'BAD_ARGS',
-          `address must not start with "-": ${address}`,
-          { address },
-          'pass a bare IP or hostname (e.g. 192.0.2.10); a leading dash can be parsed as a command-line flag',
-        );
-      }
-      if (mode === 'tcp') {
-        if (port === undefined) {
-          throw new ControlError(
-            'BAD_ARGS',
-            'net_probe mode "tcp" requires port (the TCP probe target port)',
-            { mode: 'tcp' },
-            'pass port=<1-65535> together with mode="tcp", or use mode="ping", which needs no port',
+  // Three former tools converged here: the reachability prober (Cycle-4 UNIT B
+  // had merged the old ICMP and TCP-port tools into it) and the local-
+  // discovery tool (this machine's ARP cache + the raw-socket CDP listener).
+  // `mode` stays a member-level field of probe — ping/tcp are probe dialects,
+  // NOT top-level actions. Per-member defaults preserved, not unified: probe
+  // timeoutMs 2000 (100..15000), cdp timeoutMs 15000 (1000..50000); arp and
+  // the ping path carry no timeout knob of their own.
+  // Honesty pinned: probe's timeout/error strings explain refusals instead of
+  // silently reporting "down"; empty ARP = "the arp command yielded nothing
+  // parseable"; empty CDP = "no neighbors were observed"; a CDP listener that
+  // cannot run reports CAPABILITY_UNAVAILABLE as a LOCAL condition of the
+  // control machine, never a verdict about a target. Each probe mode keeps its
+  // former payload verbatim — ping: {address, reachable, timeoutMs}; tcp:
+  // {address, port, open, error} — plus `mode` so callers can tell the modes
+  // apart; `port` is required for tcp and refused as BAD_ARGS named after the
+  // tcp action. Contract pinned by test/netprobe.test.ts and
+  // test/net-tools-characterization.test.ts.
+  p.registerActionTool(
+    'net',
+    'Local network operations — reachability probing plus discovery on the control machine itself. probe: probe local network reachability, no host config needed: mode "ping" (default) pings an address and reports whether it answers; mode "tcp" opens a TCP socket to address:port and reports whether something listens there (22 = ssh, 3389 = rdp). Timeout/error strings explain refusals; port is required for mode "tcp". arp: read this machine ARP route cache (address to MAC) so MACs and addresses can be cross-checked; an empty table honestly means the arp command yielded nothing parseable. cdp: listen with a raw-socket CDP listener on a network interface (Get-NetAdapter InterfaceIndex) for Windows CDP neighbor frames up to timeoutMs; an empty result honestly means no neighbors were observed, and a listener that cannot run fails with CAPABILITY_UNAVAILABLE — a local condition of the control machine (raw sockets typically need an elevated control-mcp process), never a verdict about the target.',
+    [
+      p.actionMember({
+        actions: ['probe'],
+        fields: {
+          mode: z.enum(['ping', 'tcp']).default('ping'),
+          address: z.string().min(1),
+          port: z.number().int().min(1).max(65535).optional(),
+          timeoutMs: z.number().int().min(100).max(15000).default(2000),
+        },
+        run: async ({ mode, address, port, timeoutMs }) => {
+          // F6: a leading dash would let the address be parsed as a flag by the
+          // probe/ping command line. Refuse before anything spawns.
+          if (address.startsWith('-')) {
+            throw new ControlError(
+              'BAD_ARGS',
+              `address must not start with "-": ${address}`,
+              { address },
+              'pass a bare IP or hostname (e.g. 192.0.2.10); a leading dash can be parsed as a command-line flag',
+            );
+          }
+          if (mode === 'tcp') {
+            if (port === undefined) {
+              throw new ControlError(
+                'BAD_ARGS',
+                'net (action "probe") mode "tcp" requires port (the TCP probe target port)',
+                { mode: 'tcp' },
+                'pass port=<1-65535> together with mode="tcp", or use mode="ping", which needs no port',
+              );
+            }
+            const r = await probeTcp(address, port, timeoutMs);
+            return toolText(`tcp ${address}:${port}: ${r.open ? 'open' : 'closed'}${r.error ? ' (' + r.error + ')' : ''}`, { mode, address, port, open: r.open, error: r.error });
+          }
+          const reachable = await ping(address, timeoutMs);
+          return toolText(`ping ${address}: ${reachable ? 'reachable' : `no reply within ${timeoutMs}ms`}`, { mode, address, reachable, timeoutMs });
+        },
+      }),
+      p.actionMember({
+        actions: ['arp'],
+        fields: {},
+        run: async () => {
+          const entries = await localArpTable();
+          return toolText(
+            entries.map((e) => `${e.address} ${e.mac ?? '(no mac)'}${e.iface ? ' on ' + e.iface : ''}`).join('\n') || 'arp table is empty',
+            { entries },
           );
-        }
-        const r = await probeTcp(address, port, timeoutMs);
-        return toolText(`tcp ${address}:${port}: ${r.open ? 'open' : 'closed'}${r.error ? ' (' + r.error + ')' : ''}`, { mode, address, port, open: r.open, error: r.error });
-      }
-      const reachable = await ping(address, timeoutMs);
-      return toolText(`ping ${address}: ${reachable ? 'reachable' : `no reply within ${timeoutMs}ms`}`, { mode, address, reachable, timeoutMs });
-    },
+        },
+      }),
+      p.actionMember({
+        actions: ['cdp'],
+        fields: {
+          interfaceIndex: z.number().int().min(0).max(32),
+          timeoutMs: z.number().int().min(1000).max(50000).default(15000),
+        },
+        run: async ({ interfaceIndex, timeoutMs }) => {
+          const neighbors = await p.listenCdpGuarded(interfaceIndex, timeoutMs);
+          if (neighbors === null) {
+            return toolError('CAPABILITY_UNAVAILABLE', 'the raw-socket CDP listener (powershell) could not start or exited abnormally on the control machine (this is a local failure, not a target failure); raw sockets typically need an elevated control-mcp process.', { interfaceIndex, timeoutMs }, 'run control-mcp elevated, or skip CDP discovery if raw-socket capture is not available here');
+          }
+          return toolText(`cdp interface ${interfaceIndex}: ${neighbors.length} neighbor(s)`, { interfaceIndex, timeoutMs, neighbors });
+        },
+      }),
+    ],
   );
 
   // The old tracked-cycle tool and the old fire-and-forget power tool merged
@@ -1959,7 +2000,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
               'BAD_ARGS',
               `power cycle ${h.name}: wake=true but no MAC is known for this host — pass mac, or register it with host_registry (action "remember", mac:...).`,
               { host: h.name },
-              'get the MAC from the box itself (ip link / Get-NetAdapter) or from net_local (action "arp") while it is up, then host_registry (action "remember") to store it',
+              'get the MAC from the box itself (ip link / Get-NetAdapter) or from net (action "arp") while it is up, then host_registry (action "remember") to store it',
             );
           }
           const { snapshot, duplicate } = await p.powerOps.start({
@@ -2075,46 +2116,6 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           if (cycles.length > 0) lines.push(...cycles.map((c) => `${c.id}: ${c.verdict}`));
           if (wakes.length > 0) lines.push(...wakes.map(wakeWatchText));
           return toolText(lines.join('\n'), { cycles, watches: wakes });
-        },
-      }),
-    ],
-  );
-
-  // The two former local-probe tools (this machine's ARP cache and the
-  // raw-socket CDP listener) merged into one action tool. Neither probes a
-  // remote host — both read the CONTROL machine itself — and both keep their
-  // verbatim emptiness semantics: an empty ARP table means "nothing parseable",
-  // zero CDP neighbours means "none observed", and a CDP listener that cannot
-  // run reports a LOCAL failure (CAPABILITY_UNAVAILABLE), never a verdict about
-  // a target. timeoutMs stays per-member: cdp keeps its 15000 default with the
-  // 1000..50000 bounds, arp takes none — deliberately not unified.
-  p.registerActionTool(
-    'net_local',
-    'Local network discovery on the control machine itself — both actions read THIS machine, never a target. arp: read this machine ARP route cache (address to MAC) so MACs and addresses can be cross-checked; an empty table honestly means the arp command yielded nothing parseable. cdp: listen with a raw-socket CDP listener on a network interface (Get-NetAdapter InterfaceIndex) for Windows CDP neighbor frames up to timeoutMs; an empty result honestly means no neighbors were observed, and a listener that cannot run fails with CAPABILITY_UNAVAILABLE — a local condition of the control machine (raw sockets typically need an elevated control-mcp process), never a verdict about the target.',
-    [
-      p.actionMember({
-        actions: ['arp'],
-        fields: {},
-        run: async () => {
-          const entries = await localArpTable();
-          return toolText(
-            entries.map((e) => `${e.address} ${e.mac ?? '(no mac)'}${e.iface ? ' on ' + e.iface : ''}`).join('\n') || 'arp table is empty',
-            { entries },
-          );
-        },
-      }),
-      p.actionMember({
-        actions: ['cdp'],
-        fields: {
-          interfaceIndex: z.number().int().min(0).max(32),
-          timeoutMs: z.number().int().min(1000).max(50000).default(15000),
-        },
-        run: async ({ interfaceIndex, timeoutMs }) => {
-          const neighbors = await p.listenCdpGuarded(interfaceIndex, timeoutMs);
-          if (neighbors === null) {
-            return toolError('CAPABILITY_UNAVAILABLE', 'the raw-socket CDP listener (powershell) could not start or exited abnormally on the control machine (this is a local failure, not a target failure); raw sockets typically need an elevated control-mcp process.', { interfaceIndex, timeoutMs }, 'run control-mcp elevated, or skip CDP discovery if raw-socket capture is not available here');
-          }
-          return toolText(`cdp interface ${interfaceIndex}: ${neighbors.length} neighbor(s)`, { interfaceIndex, timeoutMs, neighbors });
         },
       }),
     ],

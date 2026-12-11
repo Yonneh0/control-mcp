@@ -107,7 +107,7 @@ const RECOVERY_CONCEPTS = [
   'shell',
   'tools/list',
   'power (action "wake")',
-  'net_local',
+  'net (action "arp")',
   'config',
   'timeoutMs',
   'override',

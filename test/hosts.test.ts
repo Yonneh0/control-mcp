@@ -477,7 +477,7 @@ describe('HostStore', () => {
   });
 
   it('refuses addresses that a future CLI consumer could mistake for flags (defense-in-depth)', () => {
-    // Cycle-8 #2: inert today (only the guarded net_probe ping consumes an
+    // Cycle-8 #2: inert today (only the guarded net (action "probe") ping consumes an
     // address as a CLI arg) but an address is free-form store data; refusing
     // flag-shaped values at the door keeps a future shelling-out consumer safe.
     const store = new HostStore(path, { now });
@@ -763,7 +763,7 @@ describe('config inline password reaches the transport without touching the stor
 //  * F5 - rdp_input screenshot / adb_screen screencap / adb_files pull must
 //    refuse an existing local destination unless overwrite:true (file_transfer
 //    download's contract), and the refusal must leave the existing bytes untouched.
-//  * F6 - net_probe and host_registry (remember) must reject a leading-dash address as
+//  * F6 - net (action "probe") and host_registry (remember) must reject a leading-dash address as
 //    BAD_ARGS before anything spawns or stores it.
 // Pattern follows test/net-probe-shape.test.ts: a fake MCP server captures
 // registerTool(name, {description, inputSchema}, cb) so handlers are invoked
@@ -855,15 +855,15 @@ describe('D6 refusal guards', () => {
   }
 
   describe('F6 leading-dash addresses', () => {
-    it('net_probe refuses a leading-dash address before probing (tcp)', async () => {
-      const res = await tools.get('net_probe')!.cb({ mode: 'tcp', address: '-raw', port: 22 });
+    it('net (action "probe") refuses a leading-dash address before probing (tcp)', async () => {
+      const res = await tools.get('net')!.cb({ args: { action: 'probe', mode: 'tcp', address: '-raw', port: 22 } });
       expect(res.isError).toBe(true);
       expect(res.structuredContent.code).toBe('BAD_ARGS');
       expect(netprobe.probeTcp).not.toHaveBeenCalled();
     });
 
-    it('net_probe refuses a leading-dash address before probing (ping)', async () => {
-      const res = await tools.get('net_probe')!.cb({ mode: 'ping', address: '-n' });
+    it('net (action "probe") refuses a leading-dash address before probing (ping)', async () => {
+      const res = await tools.get('net')!.cb({ args: { action: 'probe', mode: 'ping', address: '-n' } });
       expect(res.isError).toBe(true);
       expect(res.structuredContent.code).toBe('BAD_ARGS');
       expect(netprobe.ping).not.toHaveBeenCalled();

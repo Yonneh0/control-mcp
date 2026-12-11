@@ -419,7 +419,7 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // tools (win_security, win_maintenance) + 1 shell action tool (shell)
     // + 1 rdp action tool (rdp_input) + 1 monitor action tool (monitor)
     // + 1 power action tool (power) + 2 host action tools (host_probe,
-    // host_registry) + 1 net action tool (net_local). Ratchet UP as each
+    // host_registry) + 1 net action tool (net). Ratchet UP as each
     // merge unit lands.
     expect(descriptionFirst).toBe(23);
     // Not-yet-merged tools awaiting their unit's description field. The shell
@@ -433,8 +433,9 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // one); the net merge removed the last flat-schema straggler from this
     // bucket (cdp_discover joined net_local); the power+wol+status merge
     // removed 2 more (wol_wake and power_status joined power as the wake and
-    // status actions): 8 - 1 - 2 = 5.
-    expect(pendingDescription).toBe(5);
+    // status actions); the net merge removed the last flat-schema straggler
+    // (net_probe joined net as the probe action): 8 - 1 - 2 - 1 = 4.
+    expect(pendingDescription).toBe(4);
     expect(descriptionFirst + pendingDescription).toBe(tools.size);
   });
 

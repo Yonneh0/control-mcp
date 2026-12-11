@@ -129,7 +129,7 @@ $env:CONTROL_MCP_DISABLE_MAIN='1'; & $N node_modules\vitest\vitest.mjs --run tes
   `h.usage` rather than `undefined`.
 - **SENTRY-2 / address charset** (`ee1574f`) — store door refuses an address whose first char isn't
   alphanumeric or whose remainder leaves `[A-Za-z0-9._-]`. **Defence-in-depth**: inert today, the only
-  CLI consumer of an address is the guarded `net_probe` ping. Config seeds that collide are skipped and
+  CLI consumer of an address is the guarded `net` (action "probe") ping. Config seeds that collide are skipped and
   reported instead of bricking startup. `save()` uses a pid+time-unique tmp path.
 - **MON-1** (`ee1574f`) — `monitor_events` refuses for an unwatched host, stating that an empty drain is
   not "no events"; `listWatched()` reports `primed`. Residual → MON-3.
@@ -222,7 +222,7 @@ against a temp `CONTROL_MCP_HOSTS_PATH` and counting `registerTool` calls: **30*
 | host | 5 | 2 | `2f92f4b` |
 | net | 3 | 2 | `3474fb9` |
 | power+wol+status | 3 | 1 | `this commit` |
-| net | 2 | 1 | pending (unit 2) |
+| net | 2 | 1 | `this commit` |
 | win | 3 | 1 | pending (unit 3) |
 | adb | 7 | 6 | pending (unit 4) |
 | status -> host_probe `overview` | 1 | folded | pending (unit 5) |

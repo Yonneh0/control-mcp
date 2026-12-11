@@ -270,7 +270,7 @@ export class HostStore {
     }
     // DEFENSE-IN-DEPTH (cycle-8 #2): an address is a hostname or dotted quad
     // and nothing else. Today the only consumer that passes one to a CLI is the
-    // guarded net_probe ping, so a leading-dash value is inert - but an address
+    // guarded net (action "probe") ping, so a leading-dash value is inert - but an address
     // is free-form store data, and a future consumer that shells out with it
     // would inherit argument injection. Refuse at the door: first character
     // alphanumeric, remainder letters/digits/dot/underscore/hyphen.
