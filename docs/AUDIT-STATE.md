@@ -225,7 +225,7 @@ against a temp `CONTROL_MCP_HOSTS_PATH` and counting `registerTool` calls: **30*
 | net | 2 | 1 | `0526aad` |
 | win | 3 | 1 | `1720d1e` |
 | adb | 7 | 6 | `a0b907c` (adb_screen into adb_media) |
-| `status` -> `host_probe` `overview` | 1 | folded | `2159748` |
+| `status` -> `host_probe` `overview` | 1 | folded | `49ff270` |
 
 
 The ratchet is now uniform: every registered tool has `description` as the first key of
