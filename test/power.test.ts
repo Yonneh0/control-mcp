@@ -1,6 +1,20 @@
-import { describe, it, expect, vi } from 'vitest';
+// power.test.ts — the power/WoL module's one test file: the PowerOps state
+// machine, the wake watch, the WoL-summary honesty pins, and the merged
+// host_power tool surface. Merged from power-cycle / wake-watch /
+// wake-report-honesty / host-power-shape; every case title preserved verbatim.
+// Constants shared by literal identity (MAC / ADDR / sleep) are defined once,
+// in power-cycle's block; wake-watch's divergent make/settled helpers are
+// renamed makeWatch/settledWatch (signatures differ; no behavioral change).
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { PowerOps, type PowerCycleRequest, type PowerCycleSnapshot, type PowerMode } from '../src/transports/powerops.js';
-import type { WakeResult } from '../src/transports/netprobe.js';
+import { WakeWatch, wakeWatchText } from '../src/transports/wakewatch.js';
+import { unreachableSshNote, wolSummary, type WakeResult } from '../src/transports/netprobe.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { registerTools } from '../src/tools/registry.js';
+import type { SshTransport } from '../src/transports/ssh.js';
 
 // A power cycle is only honest if its vocabulary stays measured: the state machine
 // must say SILENT and ANSWERED, never off or on, because ping silence is equally
@@ -375,5 +389,281 @@ describe('POWEROPS post-await guards (POWEROPS-1 / POWEROPS-3)', () => {
     ).length;
     expect(reArmed).toBe(0); // no short-interval timer was armed post-dispose
     spy.mockRestore();
+  });
+});
+
+
+// The guard these tests pin is the one that was missing: wol_wake used to answer
+// only "socket send succeeded", so an operator with no status to read coped by
+// firing more packets and polling by hand. A watch now owns the observation, and a
+// second wake for a MAC that is already being watched sends nothing at all.
+
+function makeWatch(opts: { probe: (n: number) => boolean; sendOk?: boolean }) {
+  const c = { sends: 0, probes: 0 };
+  const results = (): WakeResult[] => [
+    {
+      sent: opts.sendOk !== false,
+      target: MAC,
+      broadcast: '192.0.2.255',
+      port: 9,
+      ...(opts.sendOk === false ? { detail: 'EPERM' } : {}),
+    },
+  ];
+  const w = new WakeWatch({
+    send: async () => {
+      c.sends += 1;
+      return results();
+    },
+    probe: async () => {
+      c.probes += 1;
+      return opts.probe(c.probes);
+    },
+  });
+  return { w, c };
+}
+
+async function settledWatch(w: WakeWatch, ms = 5000) {
+  const started = Date.now();
+  for (;;) {
+    const s = w.snapshot(MAC);
+    if (s !== null && s.status !== 'watching') return s;
+    if (Date.now() - started > ms) throw new Error(`watch never settled: ${s === null ? 'no snapshot' : s.status}`);
+    await sleep(40);
+  }
+}
+
+describe('WakeWatch', () => {
+  it('sends exactly one round and then observes', async () => {
+    const { w, c } = makeWatch({ probe: () => false });
+    const r = await w.start({ mac: MAC, address: ADDR, intervalMs: 250, timeoutMs: 1000 });
+    expect(r.duplicate).toBe(false);
+    expect(c.sends).toBe(1);
+    expect(r.snapshot.status).toBe('watching');
+    expect(r.snapshot.sentTargets).toBe(1);
+    w.dispose();
+  });
+
+  it('refuses to send a second packet while a watch is running', async () => {
+    const { w, c } = makeWatch({ probe: () => false });
+    await w.start({ mac: MAC, address: ADDR, intervalMs: 250, timeoutMs: 1000 });
+    const again = await w.start({ mac: MAC, address: ADDR, intervalMs: 250, timeoutMs: 1000 });
+    expect(again.duplicate).toBe(true);
+    expect(c.sends).toBe(1);
+    expect(again.snapshot.status).toBe('watching');
+    w.dispose();
+  });
+
+  it('reports awake with the time to first reply, and stops probing after it', async () => {
+    const { w, c } = makeWatch({ probe: (n) => n >= 3 });
+    await w.start({ mac: MAC, address: ADDR, intervalMs: 250, timeoutMs: 2000 });
+    const s = await settledWatch(w);
+    expect(s.status).toBe('awake');
+    expect(s.awakeAfterMs).not.toBeNull();
+    expect(s.probes).toBe(3);
+    const atAwake = c.probes;
+    await sleep(700);
+    expect(c.probes).toBe(atAwake);
+    expect(wakeWatchText(s)).toMatch(/AWAKE/);
+    expect(wakeWatchText(s)).not.toMatch(/NOT OBSERVED/);
+  });
+
+  it('times out without ever claiming the packet failed to arrive', async () => {
+    const { w, c } = makeWatch({ probe: () => false });
+    await w.start({ mac: MAC, address: ADDR, intervalMs: 250, timeoutMs: 1000 });
+    const s = await settledWatch(w);
+    expect(s.status).toBe('timeout');
+    expect(c.probes).toBeGreaterThanOrEqual(2);
+    const text = wakeWatchText(s);
+    expect(text).toMatch(/NOT OBSERVED/);
+    expect(text).toMatch(/target\(s\) transmitted/);
+    expect(text).toMatch(/consistent/);
+    expect(text).not.toMatch(/wake failed|did not arrive/i);
+  });
+
+  it('does not observe anything when nothing was transmitted', async () => {
+    const { w, c } = makeWatch({ probe: () => false, sendOk: false });
+    const r = await w.start({ mac: MAC, address: ADDR, intervalMs: 250, timeoutMs: 1000 });
+    expect(r.snapshot.status).toBe('stopped');
+    const before = c.probes;
+    await sleep(700);
+    expect(c.probes).toBe(before);
+    expect(wakeWatchText(r.snapshot)).toMatch(/STOPPED/);
+  });
+
+  it('accepts any MAC spelling and keys them identically', async () => {
+    const { w, c } = makeWatch({ probe: () => false });
+    await w.start({ mac: 'aa:bb:cc:dd:ee:ff', address: ADDR, intervalMs: 250, timeoutMs: 1000 });
+    const again = await w.start({ mac: 'AA-BB-CC-DD-EE-FF', address: ADDR, intervalMs: 250, timeoutMs: 1000 });
+    expect(again.duplicate).toBe(true);
+    expect(c.sends).toBe(1);
+    expect(w.snapshot('aabbccddeeff')?.status).toBe('watching');
+    w.dispose();
+  });
+
+  it('rejects a malformed MAC before sending', async () => {
+    const { w, c } = makeWatch({ probe: () => false });
+    await expect(w.start({ mac: 'zz-zz', address: ADDR })).rejects.toMatchObject({ code: 'BAD_ARGS' });
+    expect(c.sends).toBe(0);
+  });
+
+  it('dispose clears every pending probe', async () => {
+    const { w, c } = makeWatch({ probe: () => false });
+    await w.start({ mac: MAC, address: ADDR, intervalMs: 250, timeoutMs: 3000 });
+    w.dispose();
+    const before = c.probes;
+    await sleep(700);
+    expect(c.probes).toBe(before);
+  });
+
+  it('refuses a watch beyond the cap without leaving a zombie entry behind', async () => {
+    // The cap refusal used to leave the rejected state in the map (drop() clears
+    // the timer and flips the status but does not delete), so power_status listed
+    // a watch that never sent anything and a later start() for the same MAC saw
+    // a stale non-watching record. The refusal must remove what it refused.
+    const { w } = makeWatch({ probe: () => false });
+    for (let i = 0; i < 32; i++) {
+      const mac = `AA-BB-CC-DD-EE-${String(i).padStart(2, '0')}`;
+      await w.start({ mac, address: ADDR, intervalMs: 250, timeoutMs: 60000 });
+    }
+    expect(w.list()).toHaveLength(32);
+    await expect(w.start({ mac: 'AA-BB-CC-DD-EE-F0', address: ADDR, intervalMs: 250, timeoutMs: 60000 })).rejects.toMatchObject({
+      code: 'BAD_ARGS',
+    });
+    // Exactly the 32 running watches remain; the refused MAC has no record at
+    // all, so power_status does not list a phantom and a retry starts clean.
+    expect(w.list()).toHaveLength(32);
+    expect(w.snapshot('AA-BB-CC-DD-EE-F0')).toBeNull();
+    w.dispose();
+  });
+});
+
+
+// The bug these pin: ping silence was reported as "likely powered off ... this is
+// the case WoL is for", turning an inference into an instruction. Measured
+// 2026-12-10: a box with 1,006,330 s of uptime answered no ping, no SSH and no
+// RDP while running, with a wedged shutdown state machine — a magic packet had
+// nothing to act on. Silence must be reported as silence.
+describe('unreachableSshNote', () => {
+  it('does not assert the box is powered off, and does not steer the operator to WoL', () => {
+    const s = unreachableSshNote();
+    expect(s).not.toMatch(/likely powered off/i);
+    expect(s).not.toMatch(/case WoL is for/i);
+  });
+
+  it('states that ping silence does not measure power state', () => {
+    expect(unreachableSshNote()).toMatch(/silence does not measure power state/i);
+  });
+});
+
+const sent = (broadcast: string): WakeResult => ({ sent: true, target: MAC, broadcast, port: 9 });
+
+describe('wolSummary', () => {
+  it('labels the outcome a socket send, denying both delivery and wake evidence', () => {
+    const s = wolSummary(MAC, [sent('192.0.2.255')]);
+    expect(s).toMatch(/not evidence the frame reached/i);
+    expect(s).toMatch(/not evidence of a wake/i);
+    expect(s).toContain('1/1');
+    expect(s).toContain('192.0.2.255=transmitted');
+  });
+
+  it('never reads as a completed wake when every target transmitted', () => {
+    const s = wolSummary(MAC, [sent('192.0.2.255'), sent('198.51.100.255'), sent('255.255.255.255')]);
+    expect(s).toMatch(/3\/3/);
+    expect(s).not.toMatch(/\bwoken\b|wake success|the machine woke/i);
+  });
+
+  it('carries the failure detail for a target that did not transmit', () => {
+    const s = wolSummary(MAC, [
+      sent('192.0.2.255'),
+      { sent: false, target: MAC, broadcast: '198.51.100.255', port: 9, detail: 'EPERM' },
+    ]);
+    expect(s).toContain('1/2');
+    expect(s).toContain('198.51.100.255=FAILED (EPERM)');
+  });
+
+  it('reports the port it sent to', () => {
+    expect(wolSummary(MAC, [{ sent: true, target: MAC, broadcast: '192.0.2.255', port: 7 }])).toContain('port 7');
+  });
+});
+
+// ===========================================================================
+// Shape-lock for the LAN power tools — C4 consolidation.
+//
+// History of this file (same protocol as test/net-probe-shape.test.ts):
+//   * PRE-MERGE it pinned the old surface (host_reboot / host_shutdown side
+//     by side, sharing the power shape) and passed 3/3 on the old registry -
+//     baseline-green before anything changed.
+//   * It was then rewritten to this merged host_power contract and run ONCE
+//     against the old registry to prove it fails there (fail-before).
+//   * POST-MERGE it must pass on the new registry (pass-after), including the
+//     registered-name assertions proving host_reboot / host_shutdown are
+//     genuinely gone - no aliases, no shims.
+//
+// The success path (the actual reboot/shutdown commands) is pinned by the
+// PowerOps suites; this file locks the TOOL surface: names, schemas, and the
+// refusal gates.
+// ===========================================================================
+
+type Tool = { description: string; inputSchema: Record<string, any>; cb: (args: any) => Promise<any> };
+
+describe('power tool surface (merged host_power)', () => {
+  let tools: Map<string, Tool>;
+  let dir: string;
+  let prevHosts: string | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ctl-power-shape-'));
+    prevHosts = process.env.CONTROL_MCP_HOSTS_PATH;
+    process.env.CONTROL_MCP_HOSTS_PATH = join(dir, 'hosts.json');
+    tools = new Map();
+    const fakeServer = {
+      registerTool: (name: string, meta: any, cb: any) => {
+        tools.set(name, { description: meta.description, inputSchema: meta.inputSchema, cb });
+      },
+    };
+    const unreachable = (() => {
+      throw new Error('no ssh transport in the shape test');
+    }) as unknown as SshTransport;
+    registerTools(fakeServer as unknown as McpServer, null, unreachable);
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (prevHosts === undefined) delete process.env.CONTROL_MCP_HOSTS_PATH;
+    else process.env.CONTROL_MCP_HOSTS_PATH = prevHosts;
+  });
+
+  it('registers host_power and NOT the pre-merge names (no aliases, no shims)', () => {
+    expect(tools.has('host_power')).toBe(true);
+    expect(tools.has('host_reboot')).toBe(false);
+    expect(tools.has('host_shutdown')).toBe(false);
+    const desc = tools.get('host_power')!.description;
+    expect(desc).toContain('reboot');
+    expect(desc).toContain('shutdown');
+  });
+
+  it('pins the merged schema: host/action/confirm/timeoutMs', () => {
+    const shape = tools.get('host_power')!.inputSchema;
+    expect(Object.keys(shape).sort()).toEqual(['action', 'confirm', 'host', 'timeoutMs']);
+    // action: required, exactly the two known directions - no default
+    // direction for a power operation.
+    expect(shape.action.parse('reboot')).toBe('reboot');
+    expect(shape.action.parse('shutdown')).toBe('shutdown');
+    expect(() => shape.action.parse(undefined)).toThrow();
+    expect(() => shape.action.parse('restart')).toThrow();
+    // confirm + timeoutMs carry the old shared shape over verbatim.
+    expect(shape.confirm.parse(undefined)).toBeUndefined();
+    expect(shape.confirm.parse('yes')).toBe('yes');
+    expect(() => shape.confirm.parse('no')).toThrow();
+    expect(shape.timeoutMs.parse(undefined)).toBe(15000);
+  });
+
+  it('refuses without confirm:"yes", naming the action', async () => {
+    for (const action of ['reboot', 'shutdown']) {
+      const res = await tools.get('host_power')!.cb({ action });
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent.code).toBe('BAD_ARGS');
+      expect(res.structuredContent.message).toContain(action);
+    }
   });
 });

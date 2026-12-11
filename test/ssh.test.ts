@@ -1,5 +1,18 @@
+// ssh.test.ts — the SSH transport's one test file: shell framing and the
+// sentinel protocol, session bookkeeping, probe classification, closeAll
+// lifecycle, and the ps-sshd sentinel contract. Merged from ssh-shell /
+// ssh-closeall / ssh-probe-classify / sentinel-contract; every case title and
+// comment preserved verbatim.
 import { describe, it, expect } from 'vitest';
-import { SshTransport, errCodeFromSsh, sentinelFor, wrapShellCommand, parseShellResult, stripAnsi } from '../src/transports/ssh.js';
+import {
+  SshTransport,
+  errCodeFromSsh,
+  sentinelFor,
+  wrapShellCommand,
+  parseShellResult,
+  stripAnsi,
+  probeResultFromError,
+} from '../src/transports/ssh.js';
 import { ControlError } from '../src/errors.js';
 import type { ErrCode } from '../src/errors.js';
 import type { HostConfig } from '../src/config/schema.js';
@@ -233,5 +246,104 @@ describe('the sentinel protocol against a live host', async () => {
     // A closed session is dropped from the map, so the next call is refused
     // immediately rather than after another safety-gate round trip.
     await expect(() => transport.runInShell(session.id, 'pwd')).rejects.toThrow(/No such shell session/);
+  });
+});
+
+// closeAll lifecycle: closeAll is the dispose contract for the transport -
+// after it, no live state may remain. liveClients tracks every opened Client
+// by connect key; failing to clear it there kept references to dead clients
+// alive after dispose.
+
+describe('closeAll', () => {
+  it('clears liveClients so a disposed transport keeps no dead-client references', () => {
+    const ssh = new SshTransport();
+    const internals = ssh as unknown as { liveClients: Map<string, unknown> };
+    internals.liveClients.set('testbox|192.0.2.10|u', { tag: 'client' });
+    ssh.closeAll();
+    expect(internals.liveClients.size).toBe(0);
+  });
+});
+
+
+// Pins two honesty rules of the SSH probe result mapping (ssh.ts probe()).
+describe('probeResultFromError', () => {
+  it('an authentication failure is NEVER ok:true (never reported as "ready")', () => {
+    // Old bug: probe() returned { ok: true, error: 'auth' } on auth failure, and
+    // classifySshState mapped ok:true straight to 'ready' — so a host listening
+    // with the WRONG credential was reported as "ssh: READY — service listening
+    // AND authenticating", a credential we never resolved. Must be ok:false.
+    const r = probeResultFromError('All configured authentication methods failed', true);
+    expect(r.ok).toBe(false);
+    expect(r.error).toMatch(/authentication/i);
+  });
+
+  it('a handshake reset AFTER the port opened is a listening verdict (tcpOpen true)', () => {
+    const r = probeResultFromError('read ECONNRESET', true);
+    expect(r.ok).toBe(false);
+    expect(r.tcpOpen).toBe(true);
+    expect(r.error).toMatch(/handshake incomplete/i);
+  });
+
+  it('a TCP-level failure (port not open) keeps the raw error and tcpOpen false', () => {
+    const r = probeResultFromError('connect ECONNREFUSED', false);
+    expect(r.ok).toBe(false);
+    expect(r.tcpOpen).toBe(false);
+    expect(r.error).toContain('ECONNREFUSED');
+  });
+});
+
+// ===========================================================================
+// Contract test for the in-band completion sentinel shared with the in-tree
+// ps-sshd Windows SSH server (cycle-4 D-3).
+//
+// The two projects agree on ONE wire format:
+//   * control-mcp emits `CTL_MCP_<id>_<seq>_END` (sentinelFor,
+//     src/transports/ssh.ts) and wraps windows-shell commands as
+//     `echo <marker>%errorlevel%` (wrapShellCommand).
+//   * ps-sshd's bridge rewrites exactly that shape: translate_shell_line
+//     (src/ps-sshd/src/bridge.cpp) matches the `%errorlevel%` suffix
+//     (bridge.cpp:33) and the `_END` marker inside the echoed token
+//     (bridge.cpp:38), rewriting to
+//     `Write-Output ('<marker>' + [int]$LASTEXITCODE)`.
+//
+// The ps-sshd end of this contract is pinned by test_translate_shell_line
+// (src/ps-sshd/tests/test_main.cpp:178-191), which feeds the literal
+// control-mcp sentinel `echo CTL_MCP_42_END%errorlevel%` through the
+// translator and asserts the PowerShell rewrite. That suite cannot run here
+// (ps-sshd is built by its own toolchain, off-limits to this repo's gates),
+// so this file pins the control-mcp end, naming the same constants on both
+// sides: any format drift on either side now fails a named test instead of
+// silently hanging live shell sessions waiting for a marker that never comes.
+// ===========================================================================
+
+describe('sentinel _END contract with ps-sshd translate_shell_line', () => {
+  it('sentinelFor produces CTL_MCP_<id>_<seq>_END — the marker bridge.cpp keys on', () => {
+    expect(sentinelFor('abc-123', 42)).toBe('CTL_MCP_abc-123_42_END');
+    // bridge.cpp:38 matches on the `_END` marker; losing the suffix breaks
+    // translation and the session would hang until the read timeout.
+    expect(sentinelFor('x', 1).endsWith('_END')).toBe(true);
+  });
+
+  it('sentinelFor sanitises to shell-safe characters (bridge matches \\S+ tokens)', () => {
+    // translate_shell_line's cmd-style recognition is `echo (\S+)%errorlevel%`;
+    // whitespace or quoting inside the marker would defeat the match.
+    expect(sentinelFor('a b/c!d', 7)).toBe('CTL_MCP_abcd_7_END');
+  });
+
+  it('windows wrap is `echo <marker>%errorlevel%` — the exact shape bridge.cpp rewrites', () => {
+    const marker = sentinelFor('s', 9);
+    const line = wrapShellCommand('dir', marker, 'windows');
+    expect(line).toBe(`dir\r\necho ${marker}%errorlevel%\r\n`);
+    // The two constants bridge.cpp checks, both present in the wrapped line:
+    expect(line).toContain('%errorlevel%'); // suffix check, bridge.cpp:33
+    expect(line).toContain('_END'); // marker check, bridge.cpp:38
+  });
+
+  it('posix wrap carries the marker for the in-band reader (same _END contract)', () => {
+    const marker = sentinelFor('s', 3);
+    const wrapped = wrapShellCommand('echo hi', marker, 'posix');
+    expect(wrapped).toContain(marker);
+    expect(wrapped).toContain(`${marker}%s`); // printf '\n<marker>%s\n' "$?"
+    expect(marker.endsWith('_END')).toBe(true);
   });
 });

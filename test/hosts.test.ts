@@ -1,7 +1,25 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+// hosts.test.ts — the host store and host-level tools' one test file: store
+// parse/resolve/normalize units, the address-change fact-drop contract
+// (STORE-1r), the operator-classification surface, the D6 overwrite and
+// leading-dash refusal guards, and the config inline-password re-attach
+// contract. Merged from hosts-store / host-address-change /
+// tools-host-classification / overwrite-dash-guards / tools-config-credentials;
+// every case title preserved verbatim. The three tool-boundary files shared
+// identical Captured/harness scaffolding: the declarations are kept once (from
+// host-address-change), and the file-scope beforeEach/afterEach of
+// tools-host-classification and tools-config-credentials were moved inside
+// their describes so in the merged file they wrap only their own suite (the
+// same per-test scope they had in their own files). tools-config-credentials'
+// unconditional rmSync(dir) became rmSync(dir!) under the shared optional
+// declaration — equivalent because its beforeEach always sets dir. The
+// netprobe ping/probeTcp mock comes from overwrite-dash-guards and spreads the
+// real module, so every other suite keeps the real netprobe functions.
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { registerTools } from '../src/tools/registry.js';
 import {
   HostStore,
   HostResolveError,
@@ -13,7 +31,9 @@ import {
   toResolvedHost,
   type HostEntry,
 } from '../src/hosts/store.js';
+import type { SshTransport } from '../src/transports/ssh.js';
 import type { HostConfig } from '../src/config/schema.js';
+import type { ControlConfig } from '../src/config/schema.js';
 
 describe('parseHostRef', () => {
   it('parses the bare forms', () => {
@@ -469,5 +489,371 @@ describe('HostStore', () => {
     expect(() => store.resolve('-rf')).toThrow(HostResolveError);
     store.upsert({ name: 'ok-box', address: 'ok-box.example.com' });
     expect(store.get('ok-box')?.address).toBe('ok-box.example.com');
+  });
+});
+
+
+// STORE-1r at the tool boundary: an address change must drop the observed
+// facts measured at the old address AND say so in the result. The store-level
+// drop alone would leave the operator with a silently thinner entry; the tool
+// result is where host_remember callers look.
+
+interface Captured {
+  description: string;
+  cb: (args: Record<string, unknown>) => Promise<{
+    content?: { type: string; text?: string }[];
+    structuredContent?: Record<string, unknown>;
+    isError?: boolean;
+  }>;
+}
+
+let dir: string | undefined;
+let prevHostsPath: string | undefined;
+let dispose: (() => void) | undefined;
+let tools: Map<string, Captured>;
+
+const text = (r: Awaited<ReturnType<Captured['cb']>>): string => r.content?.map((c) => c.text ?? '').join('\n') ?? '';
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'ctl-addrchg-'));
+  prevHostsPath = process.env.CONTROL_MCP_HOSTS_PATH;
+  process.env.CONTROL_MCP_HOSTS_PATH = join(dir, 'hosts.json');
+  tools = new Map();
+  const fakeServer = {
+    registerTool: (name: string, def: { description: string }, cb: Captured['cb']) => {
+      tools.set(name, { description: def.description, cb });
+    },
+  };
+  const sshStub = {
+    exec: async () => {
+      throw new Error('stub ssh must not be called by host_remember/host_list');
+    },
+  } as unknown as SshTransport;
+  dispose = registerTools(fakeServer as unknown as McpServer, null, sshStub);
+});
+
+afterEach(() => {
+  dispose?.();
+  if (prevHostsPath === undefined) delete process.env.CONTROL_MCP_HOSTS_PATH;
+  else process.env.CONTROL_MCP_HOSTS_PATH = prevHostsPath;
+  if (dir) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('host_remember address change (STORE-1r)', () => {
+  it('drops observed facts from the old address and reports the drop in the result', async () => {
+    await tools
+      .get('host_remember')!
+      .cb({ name: 'box', address: '192.0.2.10', mac: 'AA:BB:CC:DD:EE:FF', hostname: 'old-box', lanIp: '192.0.2.10' });
+    const r = await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.11' });
+    expect(r.isError).toBeUndefined();
+    expect(text(r)).toMatch(/address changed 192\.0\.2\.10 -> 192\.0\.2\.11/);
+    expect(text(r)).toMatch(/dropped/);
+    expect(text(r)).toMatch(/hostname, lanIp, mac/);
+    expect(r.structuredContent?.droppedObservedFacts).toEqual(['hostname', 'lanIp', 'mac']);
+    // The dropped facts are gone from the registry surface too, not just the result.
+    const list = await tools.get('host_list')!.cb({});
+    const hosts = list.structuredContent?.hosts as Array<Record<string, unknown>> | undefined;
+    expect(hosts?.[0]?.mac).toBeNull();
+    expect(hosts?.[0]?.hostname).toBeNull();
+    expect(hosts?.[0]?.lanIp).toBeNull();
+  });
+
+  it('keeps observed facts on an update that does not change the address', async () => {
+    await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.10', mac: 'AA:BB:CC:DD:EE:FF' });
+    const r = await tools.get('host_remember')!.cb({ name: 'box', description: 'still here' });
+    expect(text(r)).not.toMatch(/address changed/);
+    expect(r.structuredContent?.droppedObservedFacts).toEqual([]);
+    const list = await tools.get('host_list')!.cb({});
+    const hosts = list.structuredContent?.hosts as Array<Record<string, unknown>> | undefined;
+    expect(hosts?.[0]?.mac).toBe('AA:BB:CC:DD:EE:FF');
+  });
+
+  it('reports an address change even when no observed facts existed to drop', async () => {
+    await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.10' });
+    const r = await tools.get('host_remember')!.cb({ name: 'box', address: '192.0.2.11' });
+    expect(text(r)).toMatch(/address changed 192\.0\.2\.10 -> 192\.0\.2\.11/);
+    expect(r.structuredContent?.droppedObservedFacts).toEqual([]);
+  });
+});
+
+
+// Tool-level proof that the operator classification (description + usage) reaches
+// the surfaces an assistant reads before it acts. registerTools is driven against a
+// fake server that captures callbacks, with the host store pointed at a temp file;
+// the ssh stub throws if anything dials, which also proves host_list stays offline.
+
+
+
+
+describe('host classification through the tools', () => {
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ctl-class-'));
+    prevHostsPath = process.env.CONTROL_MCP_HOSTS_PATH;
+    process.env.CONTROL_MCP_HOSTS_PATH = join(dir, 'hosts.json');
+    tools = new Map();
+    const fakeServer = {
+      registerTool: (name: string, def: { description: string }, cb: Captured['cb']) => {
+        tools.set(name, { description: def.description, cb });
+      },
+    };
+    const sshStub = {
+      exec: async () => {
+        throw new Error('stub ssh must not be called by host_list/host_remember');
+      },
+    } as unknown as SshTransport;
+    dispose = registerTools(fakeServer as unknown as McpServer, null, sshStub);
+  });
+
+  afterEach(() => {
+    dispose?.();
+    if (prevHostsPath === undefined) delete process.env.CONTROL_MCP_HOSTS_PATH;
+    else process.env.CONTROL_MCP_HOSTS_PATH = prevHostsPath;
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('host_remember stores the description and usage and echoes both', async () => {
+    const r = await tools.get('host_remember')!.cb({
+      name: 'devbox',
+      address: '192.0.2.30',
+      os: 'linux',
+      description: 'Development Linux Server (Vulkan)',
+      usage: 'development',
+    });
+    expect(text(r)).toContain('Development Linux Server (Vulkan)');
+    expect(text(r)).toContain('usage=development');
+    expect(r.structuredContent?.classification).toEqual({ usage: 'development', explicit: true });
+  });
+
+  it('lists the classification, and marks the assumed default instead of hiding it', async () => {
+    await tools.get('host_remember')!.cb({ name: 'devbox', address: '192.0.2.30', usage: 'development', description: 'Development Linux Inference Server (CUDA)' });
+    await tools.get('host_remember')!.cb({ name: 'mystery', address: '192.0.2.31' });
+    const r = await tools.get('host_list')!.cb({});
+    const out = text(r);
+    expect(out).toMatch(/devbox .*usage=development "Development Linux Inference Server \(CUDA\)"/);
+    // The unclassified box reads as production AND is flagged as never classified.
+    expect(out).toMatch(/mystery .*usage=production\*/);
+    expect(out).toMatch(/usage UNSET for: mystery/);
+    expect(r.structuredContent?.usageUndeclared).toEqual(['mystery']);
+  });
+
+  it('keeps the classification through an unrelated update', async () => {
+    await tools.get('host_remember')!.cb({ name: 'laptop', address: '192.0.2.32', description: 'Development Windows Test Workstation', usage: 'development' });
+    const r = await tools.get('host_remember')!.cb({ name: 'laptop', mac: 'AA-BB-CC-DD-EE-FF' });
+    expect(text(r)).toContain('usage=development');
+    expect(text(r)).toContain('Development Windows Test Workstation');
+  });
+
+  it('refuses a usage outside the vocabulary instead of storing a false classification', async () => {
+    // Direct-cb note: this bypasses the SDK zod layer on purpose — it is the
+    // handler's own guard that decides what can be STORED, and a half-classified
+    // box is more dangerous than an unclassified one.
+    const r = await tools.get('host_remember')!.cb({ name: 'oops', address: '192.0.2.33', usage: 'prod-ish' });
+    expect(r.isError).toBe(true);
+    expect(text(r)).toMatch(/usage must be one of production, development, workstation/);
+    expect(r.structuredContent?.hint).toContain('does not guess');
+    expect(text(await tools.get('host_list')!.cb({}))).toContain('no hosts known yet');
+  });
+
+  it('refuses an over-cap description instead of silently truncating the operator’s words', async () => {
+    const r = await tools.get('host_remember')!.cb({ name: 'long', address: '192.0.2.34', description: 'x'.repeat(300) });
+    expect(r.isError).toBe(true);
+    expect(text(r)).toMatch(/at most 240 characters \(got 300\)/);
+    expect(text(await tools.get('host_list')!.cb({}))).toContain('no hosts known yet');
+  });
+});
+
+
+// Cycle-2 F-2: an inline config `password` is accepted by the schema and
+// promised by the README, and ssh.ts consumes host.ssh.password at connect
+// time (ssh.ts openConnection/probe) — but the store stays refs-only, so the
+// password must be re-attached at resolve time (config-only resolution, never
+// through hosts.json). These tests pin both halves of that contract: the
+// transport SEEES the password, and the disk NEVER does.
+
+const INLINE_PW = 'inline-fixture-not-a-real-secret';
+
+
+const calls: { host: unknown; command: string }[] = [];
+
+const CFG = {
+  hosts: [
+    {
+      name: 'pwbox',
+      address: '192.0.2.70',
+      os: 'linux',
+      ssh: { user: 'op', password: INLINE_PW },
+      alternateAddresses: [],
+      capabilities: { rdp: false },
+    },
+    {
+      name: 'refbox',
+      address: '192.0.2.71',
+      os: 'linux',
+      ssh: { user: 'op', passwordEnv: 'CONTROL_MCP_PW_REFBOX' },
+      alternateAddresses: [],
+      capabilities: { rdp: false },
+    },
+  ],
+  // The real schema prefaults safety; the fixture must carry it too, because
+  // safetyGate reads cfg.safety.refuseSelfSevering.
+  safety: { refuseSelfSevering: true },
+} as unknown as ControlConfig;
+
+const passwordOf = (host: unknown): string | undefined =>
+  (host as { ssh?: { password?: string } }).ssh?.password;
+
+describe('config inline password reaches the transport without touching the store', () => {
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ctl-cred-'));
+    prevHostsPath = process.env.CONTROL_MCP_HOSTS_PATH;
+    process.env.CONTROL_MCP_HOSTS_PATH = join(dir, 'hosts.json');
+    tools = new Map();
+    calls.length = 0;
+    const fakeServer = {
+      registerTool: (name: string, def: { description: string }, cb: Captured['cb']) => {
+        tools.set(name, { description: def.description, cb });
+      },
+    };
+    const sshStub = {
+      exec: async (host: unknown, _address: string, command: string) => {
+        calls.push({ host, command });
+        return { code: 0, stdout: 'ok\n', stderr: '', truncated: false, timedOut: false, durationMs: 1 };
+      },
+    } as unknown as SshTransport;
+    dispose = registerTools(fakeServer as unknown as McpServer, CFG, sshStub);
+  });
+
+  afterEach(() => {
+    dispose?.();
+    if (prevHostsPath === undefined) delete process.env.CONTROL_MCP_HOSTS_PATH;
+    else process.env.CONTROL_MCP_HOSTS_PATH = prevHostsPath;
+    rmSync(dir!, { recursive: true, force: true });
+  });
+
+  it('delivers ssh.password to the resolved host at call time', async () => {
+    const r = await tools.get('exec')!.cb({ host: 'pwbox', command: 'echo fixture' });
+    expect(r.isError).toBeFalsy();
+    expect(calls).toHaveLength(1);
+    expect(passwordOf(calls[0].host)).toBe(INLINE_PW);
+  });
+
+  it('never writes the inline password into hosts.json, before or after a call', async () => {
+    // The seed itself is refs-only (seedFromConfig copies user/port/keyPath/
+    // passwordEnv and nothing else); prove it stays that way after a call too.
+    expect(readFileSync(join(dir!, 'hosts.json'), 'utf8')).not.toContain(INLINE_PW);
+    await tools.get('exec')!.cb({ host: 'pwbox', command: 'echo fixture' });
+    expect(readFileSync(join(dir!, 'hosts.json'), 'utf8')).not.toContain(INLINE_PW);
+  });
+
+  it('leaves a refs-only host untouched (no invented password)', async () => {
+    await tools.get('exec')!.cb({ host: 'refbox', command: 'echo fixture' });
+    expect(passwordOf(calls.at(-1)!.host)).toBeUndefined();
+  });
+
+  it('leaves a runtime-created host untouched (no config entry to read)', async () => {
+    await tools.get('exec')!.cb({ host: '192.0.2.99', command: 'echo fixture' });
+    expect(passwordOf(calls.at(-1)!.host)).toBeUndefined();
+  });
+});
+
+// D6 refusal guards, pinned as tests:
+//  * F5 - rdp_screenshot / adb_screencap / adb_pull must refuse an existing
+//    local destination unless overwrite:true (file_download's contract), and
+//    the refusal must leave the existing bytes untouched.
+//  * F6 - net_probe and host_remember must reject a leading-dash address as
+//    BAD_ARGS before anything spawns or stores it.
+// Pattern follows test/net-probe-shape.test.ts: a fake MCP server captures
+// registerTool(name, {description, inputSchema}, cb) so handlers are invoked
+// directly. netprobe's ping/probeTcp are mocked - no packet is sent.
+
+const netprobe = vi.hoisted(() => ({ ping: vi.fn(), probeTcp: vi.fn() }));
+vi.mock('../src/transports/netprobe.js', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../src/transports/netprobe.js')>();
+  return { ...orig, ping: netprobe.ping, probeTcp: netprobe.probeTcp };
+});
+
+type Tool = { description: string; inputSchema: Record<string, any>; cb: (args: any) => Promise<any> };
+
+describe('D6 refusal guards', () => {
+  let tools: Map<string, Tool>;
+  let dir: string;
+  let prevHosts: string | undefined;
+
+  beforeEach(() => {
+    netprobe.ping.mockReset();
+    netprobe.probeTcp.mockReset();
+    dir = mkdtempSync(join(tmpdir(), 'ctl-d6-guards-'));
+    prevHosts = process.env.CONTROL_MCP_HOSTS_PATH;
+    const hostsPath = join(dir, 'hosts.json');
+    process.env.CONTROL_MCP_HOSTS_PATH = hostsPath;
+    // A registered host so rdp_screenshot's requireHost passes and the test
+    // exercises the overwrite guard, not host resolution.
+    new HostStore(hostsPath).upsert({ name: 'testbox', address: '192.0.2.10' });
+    tools = new Map();
+    const fakeServer = {
+      registerTool: (name: string, meta: any, cb: any) => {
+        tools.set(name, { description: meta.description, inputSchema: meta.inputSchema, cb });
+      },
+    };
+    const unreachable = (() => {
+      throw new Error('no ssh transport in the guard test');
+    }) as unknown as SshTransport;
+    registerTools(fakeServer as unknown as McpServer, null, unreachable);
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (prevHosts === undefined) delete process.env.CONTROL_MCP_HOSTS_PATH;
+    else process.env.CONTROL_MCP_HOSTS_PATH = prevHosts;
+  });
+
+  const overwriteCases: Array<{ tool: string; args: Record<string, any>; pathArg: string }> = [
+    { tool: 'rdp_screenshot', args: { host: 'testbox', outputPath: '' }, pathArg: 'outputPath' },
+    { tool: 'adb_screencap', args: { serial: 'EMU', outputPath: '' }, pathArg: 'outputPath' },
+    { tool: 'adb_pull', args: { serial: 'EMU', remotePath: '/sdcard/x', localPath: '' }, pathArg: 'localPath' },
+  ];
+  for (const c of overwriteCases) {
+    it(`${c.tool} refuses an existing destination with BAD_ARGS and leaves the bytes untouched`, async () => {
+      const target = join(dir, 'target.bin');
+      writeFileSync(target, 'PRE-EXISTING');
+      const res = await tools.get(c.tool)!.cb({ ...c.args, [c.pathArg]: target });
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent.code).toBe('BAD_ARGS');
+      expect(res.structuredContent.message).toContain('overwrite:true');
+      expect(res.structuredContent.detail?.[c.pathArg]).toBe(target);
+      expect(res.structuredContent.hint, 'the refusal carries an actionable hint').toBeTruthy();
+      expect(readFileSync(target, 'utf8')).toBe('PRE-EXISTING');
+    });
+
+    it(`${c.tool} exposes overwrite as an optional boolean in the schema`, () => {
+      const shape = tools.get(c.tool)!.inputSchema;
+      expect(shape.overwrite.parse(undefined)).toBeUndefined();
+      expect(shape.overwrite.parse(true)).toBe(true);
+      expect(() => shape.overwrite.parse('yes')).toThrow();
+    });
+  }
+
+  describe('F6 leading-dash addresses', () => {
+    it('net_probe refuses a leading-dash address before probing (tcp)', async () => {
+      const res = await tools.get('net_probe')!.cb({ mode: 'tcp', address: '-raw', port: 22 });
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent.code).toBe('BAD_ARGS');
+      expect(netprobe.probeTcp).not.toHaveBeenCalled();
+    });
+
+    it('net_probe refuses a leading-dash address before probing (ping)', async () => {
+      const res = await tools.get('net_probe')!.cb({ mode: 'ping', address: '-n' });
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent.code).toBe('BAD_ARGS');
+      expect(netprobe.ping).not.toHaveBeenCalled();
+    });
+
+    it('host_remember refuses a leading-dash address and stores nothing', async () => {
+      const res = await tools.get('host_remember')!.cb({ name: 'dashbox', address: '-flag' });
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent.code).toBe('BAD_ARGS');
+      const after = new HostStore(join(dir, 'hosts.json'));
+      expect(after.get('dashbox')).toBeUndefined();
+    });
   });
 });
