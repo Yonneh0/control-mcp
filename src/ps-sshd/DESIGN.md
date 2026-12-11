@@ -25,8 +25,10 @@ today, but on Windows.
 - **SYSTEM is the point.** control-mcp drives LAN hosts as whatever the remote
   sshd runs as; on Windows the equivalent of today's root-ish Linux sessions is
   running as `NT AUTHORITY\SYSTEM`, which only a service context can do. The
-  Task Scheduler entry is `/RU SYSTEM /RL HIGHEST /SC ONSTART`, started once
-  immediately at install so the port is live without a reboot.
+  The Task Scheduler entry is created from an XML definition carrying the principal
+  (SYSTEM `S-1-5-18`, `HighestAvailable`) and a boot trigger — `schtasks` runs
+  **without** `/RU` or `/RL`, because the XML form supplies both; `/Run` follows so the
+  port is live without a reboot.
 - **Authorized = key in `authorized_keys`, full stop.** Password auth is
   compiled-in-denied (the callback refuses unconditionally) so a stray config
   can never widen the door. The key file lives in `%ProgramData%\ps-sshd`,
@@ -232,7 +234,8 @@ without `--purge`.
   key material round-trips, shell-line sentinel translation, the PS stderr
   decoder (whole-buffer + split-across-chunk streaming cases), and the SFTP
   frame scan + path resolver, and SFTP audit error-string composition.
-  351 checks.
+  392 static `CHECK`/`CHECK_EQ` call sites (217 `CHECK` + 175 `CHECK_EQ`, comments
+  stripped). The runtime check count is not measured on this box — no C++ toolchain.
 - **regression** (`tests/bridge_shell_test.cpp`): the persistent-shell path
   without SSH. Variant `hang` is the F6/F7 regression: a grandchild holds the
   stdout pipe for 60 s; `kill()` must complete fast and leave no surviving

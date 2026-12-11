@@ -17,8 +17,9 @@ re-checked. Everything below is a **map, not a source of truth**.
 Captured at `HEAD = 8a81bf4`. Baseline gates at that commit: `tsc -p tsconfig.json` 0;
 `tsc --noEmit -p tsconfig.test.json` 0; vitest **1239 passed / 2 skipped** (69 files at `8a81bf4`;
 the commit carrying this line reorganizes them into 28 test files — same 1241 cases; the two skips
-are live-host cases in `test/ssh.test.ts`). Registered tools: **67**, pinned by `README.md`
-"## Tools (67)" and `test/tool-contract.test.ts`.
+are live-host cases in `test/ssh.test.ts`). Registered tools: **49** after the adb
+consolidation (`fb8c92e`: 25 adb tools -> 7), pinned by `README.md` "## Tools (49)" and
+the live-count ratchet in `test/tool-contract.test.ts`.
 
 ## Gates (no `node` on PATH)
 

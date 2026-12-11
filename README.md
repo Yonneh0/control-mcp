@@ -47,7 +47,10 @@ and disclosed as `N×CRLF→LF` (Windows hosts emit CRLF through every channel �
 escaping every one would bury signal in noise — while a LONE CR, the actual
 overwrite vector, is escaped); every other C0/C1/DEL, format character
 (zero-width space/joiner/non-joiner, word joiner, bidi controls, BOM/ZWNBSP),
-lone surrogate, U+2028/U+2029, and U+FFFD becomes a visible ASCII escape. A
+lone surrogate, unassigned codepoint (`\p{Cn}` — no agreed rendering exists for one),
+U+2028/U+2029, and U+FFFD become visible ASCII escapes. When anything was escaped or
+normalised, `structuredContent` also carries a `sanitized` marker with the counts
+(derived from the text block OR from `structuredContent`). A
 bounded summary is appended (`[2 non-printables escaped: 2×ESC; 3×CRLF→LF]`) so
 an alteration is never silent. U+FFFD is labeled *undecodable bytes*, never
 passed off as content. Legitimate text passes through untouched -
@@ -70,7 +73,7 @@ stream and never decode; `adb_files` pull/push are byte-exact the same way.
 | `SESSION_GONE` | a shell session id is unknown, closed, or died with its connection |
 | `BAD_ARGS` | rejected before any remote action ran (paths, ranges, missing `confirm`, unwatched hosts) |
 | `REMOTE_ERROR` | the request reached the target and failed there (SFTP, a screencap without its IEND chunk, `PostMessageW` refused, log query) |
-| `INTERNAL` | unexpected failure in control-mcp itself; the stack goes to stderr |
+| `INTERNAL` | unexpected failure in control-mcp itself; the message names the tool and carries its `message` — no stack trace is captured or written to stderr |
 
 Nothing is asserted that was not observed:
 
@@ -352,7 +355,8 @@ stream with `truncated: true`. On timeout the channel asks the server for TERM a
 the channel is destroyed — whether the server honored it is only visible through
 the exit/close signal field, so it is not asserted. Shell sessions are `term: dumb`,
 120×40, and command completion is detected by an in-band sentinel line the shell
-itself prints (`CTL_MCP_<id>_END<exitcode>`, per-session nonce); only a full sentinel
+itself prints (`CTL_MCP_<session-id>_<seq>_END<exitcode>` — the sequence increments per
+command, so two commands sharing a session cannot be confused); only a full sentinel
 line resolves, the echoed wrapper is cut out, and the exit code is appended as
 `[exit N]`. Transfers stream with `fastPut` / `fastGet`.
 
@@ -495,8 +499,10 @@ refuseSelfSevering = true     # consulted by the exec/shell safety gate
 Rules the loader enforces:
 
 - Every object schema is `.strict()`: an unknown key is a config error naming the
-  offending key, and the server then starts with **zero** hosts rather than
-  half-applying the file.
+  offending key, and the file is skipped whole rather than half-applied. The server
+  then starts **without that config seed** — the sticky store keeps every already-
+  remembered host working (see *Hosts without config*), so a typo in `config.toml`
+  does not delete machines.
 - At least one `[[hosts]]` entry. Host names are uniquely resolvable; two hosts may
   not share a name, address, or alternate.
 - Each `ssh` block needs `privateKeyPath`, `password`, or `passwordEnv`;
@@ -515,7 +521,10 @@ Environment variables control-mcp reads: `CONTROL_MCP_CONFIG_PATH` (config
 location), `CONTROL_MCP_DISABLE_MAIN` (see *Build, typecheck, test*),
 `CONTROL_MCP_HAS_CRED=1` (declare that a credential exists when it cannot be
 resolved from config or `cmdkey`), plus the `CONTROL_MCP_PW_<HOST>` /
-named-`passwordEnv` secret convention and `APPDATA`.
+named-`passwordEnv` secret convention and `APPDATA`. Also read: `CONTROL_MCP_HOSTS_PATH`
+(sticky-store location), `CONTROL_MCP_HOST_RETENTION_DAYS` (decay window),
+`CONTROL_MCP_KEYS_DIR` (managed key directory), `CONTROL_MCP_ADB_PATH` (the `adb`
+binary), and `PS_SSHD_STATE_DIR` (key-rotation state).
 
 ### Blank-password Windows accounts
 
@@ -562,8 +571,8 @@ node node_modules/typescript/bin/tsc --noEmit -p tsconfig.test.json   # typechec
 ```
 
 `package.json` scripts: `build`, `typecheck` (`tsc --noEmit -p tsconfig.test.json`),
-and `test` / `test:unit` / `test:e2e` (`cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest
---run [path]`).
+and `test` (`cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run`). There is no separate
+unit/e2e script — the whole suite runs in one pass.
 
 Tests must disable the entry point, because importing `src/index.ts` would otherwise
 call `main()` and open the stdio server:
@@ -596,8 +605,10 @@ Windows both pattern sets always apply — stopping `TermService` severs an RDP 
 even when the command arrived over SSH, and stopping `sshd` kills the exec path —
 because a stopped Automatic service does not self-heal and the box becomes
 unreachable until someone touches it. Linux patterns apply on the SSH transport:
-`systemctl stop|restart|disable|kill sshd|ssh`, `service ssh stop`, `pkill -x sshd`,
-`killall sshd`.
+`systemctl stop|restart|disable|kill|mask sshd|ssh`, `service ssh stop|restart|kill`,
+`pkill -x sshd`, `killall sshd`, plus the bare verbs (`systemctl stop|…|mask`, `pkill`,
+`killall` with no unit named) — a bare transport verb after a transport-naming segment
+is the same cut.
 
 Behavior as measured against the guard:
 

@@ -118,8 +118,9 @@ to reach this machine; that file is the credential.
   installs/machines are distinguishable in `~/.ssh`.
 - `keygc` triages those keypairs against the state trust set: dry-run prints
   KEEP/DELETE verdicts; `--apply` deletes orphaned keypairs and prunes stale
-  `ps-sshd@` lines from the user + state `authorized_keys` (`.bak` backups
-  first).
+  `ps-sshd@` lines from the user + state `authorized_keys` (`.bak` backups first).
+  Entries in `~/.ssh` that are not managed keypairs are reported as IGNORED with the
+  expected name shape, rather than skipped silently.
 - Password auth and empty auth are hard-denied and audited.
 - `authorized_keys` OPTION fields (`command="..."`, `from="..."`, expiry, …)
   are parsed and carried but **not enforced**: every authorized key gets the
