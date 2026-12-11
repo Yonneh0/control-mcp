@@ -51,9 +51,9 @@
 // stream; they never decode) or match against raw bytes with exec.
 //
 // Known gaps (admitted, not hidden):
-//   - sanitizeUnknown does NOT attach a per-string summary to nested strings:
-//     a forbidden character inside structuredContent is escaped as visible
-//     ASCII, while only the text block carries the "[… escaped]" note. The
+//   - sanitizeUnknownReported does NOT attach a per-string summary to nested
+//     strings: a forbidden character inside structuredContent is escaped as
+//     visible ASCII, while only the text block carries the "[… escaped]" note. The
 //     result-level `sanitized` marker DOES cover structured alterations (the
 //     counts are the union of the text and structured surfaces), so altered
 //     structuredContent is never undisclosed — but the disclosure is not
@@ -193,8 +193,8 @@ interface SanitizeTally {
   crlfNormalized: number;
 }
 
-/** The recursive walker. `tally` is optional: sanitizeUnknown (the historical
- *  entry point) ignores it, sanitizeUnknownReported accumulates through it. */
+/** The recursive walker. `tally` is optional in the signature but the public
+ *  entry point (sanitizeUnknownReported) always supplies it. */
 function sanitizeUnknownInner(value: unknown, depth: number, tally?: SanitizeTally): unknown {
   if (typeof value === 'string') {
     const r = sanitizeText(value);
@@ -224,20 +224,8 @@ function sanitizeUnknownInner(value: unknown, depth: number, tally?: SanitizeTal
   return value;
 }
 
-/** Recursively sanitize every string in a structured value (keys included —
- *  keys can originate from remote data too). Non-string leaves pass through
- *  untouched; arrays and plain objects are rebuilt, other objects (class
- *  instances, Maps, ...) are returned as-is rather than mangled.
- *
- *  Note: sanitizing a key could in principle collide two keys; structured
- *  results are display/payload data, not an index, and collisions only occur
- *  when a key contained forbidden characters to begin with. */
-export function sanitizeUnknown(value: unknown, depth = 0): unknown {
-  return sanitizeUnknownInner(value, depth);
-}
-
 export interface SanitizeReport {
-  /** The sanitized value — same rebuild rules as sanitizeUnknown. */
+  /** The sanitized value — same rebuild rules as the walker above. */
   value: unknown;
   /** Forbidden codepoints escaped across the WHOLE tree (string values and
    *  object keys). 0 when nothing was altered. */
@@ -246,11 +234,21 @@ export interface SanitizeReport {
   crlfNormalized: number;
 }
 
-/** sanitizeUnknown, but reporting what it changed, so a caller can disclose
- *  the alteration on the surface a programmatic consumer reads. The funnel
- *  (errors.ts) derives its `sanitized` marker from text OR structured with
- *  this — remote bytes reaching structuredContent used to be escaped with no
- *  marker at all when the text block happened to be clean. */
+/** Recursively sanitize every string in a structured value (keys included —
+ *  keys can originate from remote data too). Non-string leaves pass through
+ *  untouched; arrays and plain objects are rebuilt, other objects (class
+ *  instances, Maps, ...) are returned as-is rather than mangled.
+ *
+ *  Reporting variant: the returned report also says what changed, so the
+ *  funnel (errors.ts) can disclose the alteration on the surface a
+ *  programmatic consumer reads — its `sanitized` marker is derived from text
+ *  OR structured through this, because remote bytes reaching structuredContent
+ *  used to be escaped with no marker at all when the text block happened to
+ *  be clean.
+ *
+ *  Note: sanitizing a key could in principle collide two keys; structured
+ *  results are display/payload data, not an index, and collisions only occur
+ *  when a key contained forbidden characters to begin with. */
 export function sanitizeUnknownReported(value: unknown): SanitizeReport {
   const tally: SanitizeTally = { escaped: 0, crlfNormalized: 0 };
   const out = sanitizeUnknownInner(value, 0, tally);

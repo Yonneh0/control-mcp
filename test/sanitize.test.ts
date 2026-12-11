@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sanitizeText, sanitizeUnknown } from '../src/sanitize.js';
+import { sanitizeText, sanitizeUnknownReported } from '../src/sanitize.js';
 import { toolError, toolText } from '../src/errors.js';
 import { DEFAULT_HINTS } from '../src/hints.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -164,14 +164,14 @@ describe('sanitizeText policy', () => {
 
 describe('sanitizeUnknown recursion', () => {
   it('sanitizes strings at any depth, including object keys', () => {
-    const out = sanitizeUnknown({
+    const out = sanitizeUnknownReported({
       ok: 'clean',
       n: 5,
       b: false,
       nil: null,
       list: ['plain', { deep: ['\x1b[0m', { deeper: 'a\u200bb' }] }],
       '\u200bkey': 'value',
-    }) as Record<string, unknown>;
+    }).value as Record<string, unknown>;
     expect(out.ok).toBe('clean');
     expect(out.n).toBe(5);
     expect(out.b).toBe(false);
@@ -189,9 +189,9 @@ describe('sanitizeUnknown recursion', () => {
 
   it('leaves non-plain objects and functions alone rather than mangling them', () => {
     const map = new Map([['k', 'v']]);
-    expect(sanitizeUnknown(map)).toBe(map);
+    expect(sanitizeUnknownReported(map).value).toBe(map);
     const fn = () => 1;
-    expect(sanitizeUnknown(fn)).toBe(fn);
+    expect(sanitizeUnknownReported(fn).value).toBe(fn);
   });
 });
 
