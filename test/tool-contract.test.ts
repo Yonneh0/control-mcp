@@ -7,7 +7,7 @@
 // every case title preserved verbatim. The mechanisms file's duplicate
 // REPO_ROOT constant is deduped (identical expression); its cases and comments
 // are untouched.
-import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,6 +16,26 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { registerTools } from '../src/tools/registry.js';
 import type { SshTransport } from '../src/transports/ssh.js';
+import { adbAvailable, adbBinInfo, adbExec, dumpUi, inputTap, listDevices, listDir, nowPlaying, screencapPng } from '../src/transports/adb.js';
+
+// The merged adb action tools dispatch into the adb transport; the dispatch
+// smokes below call those tools with the transport mocked, so a rewired
+// handler fails here instead of spawning adb in the test environment.
+vi.mock('../src/transports/adb.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/transports/adb.js')>();
+  return {
+    ...actual,
+    adbAvailable: vi.fn(async () => ({ available: true, version: 'mock-1.0' })),
+    adbBinInfo: vi.fn(() => ({ bin: 'adb-mock', source: 'path', checked: ['adb-mock'] })),
+    listDevices: vi.fn(async () => [{ serial: 'EMU', state: 'device' }]),
+    inputTap: vi.fn(async () => undefined),
+    dumpUi: vi.fn(async () => []),
+    listDir: vi.fn(async () => []),
+    screencapPng: vi.fn(async () => Buffer.from([0x89, 0x50, 0x4e, 0x47])),
+    nowPlaying: vi.fn(async () => ({ active: false })),
+    adbExec: vi.fn(async () => ({ code: 0, stdout: 'mock-stdout', stderr: '', missing: false })),
+  };
+});
 
 // Tool-name integrity (cycle-2 F-3; widened cycle-4 A1). Three invariants:
 //
@@ -95,7 +115,7 @@ const ALLOWED_NON_TOOL_TOKENS = new Set<string>([
   'id_ai',
   'icmp_seq',
   'guarantee_accumulates',
-  // --- adb_preset `preset` parameter values (documented in adb_preset) ---
+  // --- adb_device `preset` parameter values (documented in adb_device) ---
   'brightness_down',
   'brightness_up',
   'camera_front',
@@ -144,6 +164,11 @@ const ALLOWED_NON_TOOL_TOKENS = new Set<string>([
   // --- PowerOps internal phase names (tracked-cycle state machine) ---
   'waiting_down',
   'waiting_up',
+  // --- merged adb action-tool discriminator values ---
+  'current_app',
+  'open_app',
+  'open_url',
+  'set_text',
 ]);
 
 const SNAKE_RE = /[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g;
@@ -189,7 +214,7 @@ describe('tool-name integrity', () => {
     // the number; presence of these anchors proves the capture is live.
     expect(names.has('exec')).toBe(true);
     expect(names.has('power_status')).toBe(true);
-    expect(names.has('adb_ui_tap')).toBe(true);
+    expect(names.has('adb_ui')).toBe(true); // adb_ui_tap merged into adb_ui
   });
 
   it('README "## Tools (N)" equals the live registered count', () => {
@@ -251,7 +276,7 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
   let dir: string;
   let prevHostsPath: string | undefined;
   let dispose: (() => void) | undefined;
-  const tools = new Map<string, { description: string; inputSchema: unknown }>();
+  const tools = new Map<string, { description: string; inputSchema: unknown; cb: unknown }>();
 
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), 'ctl-schema-'));
@@ -261,9 +286,9 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
       registerTool: (
         name: string,
         meta: { description: string; inputSchema?: unknown },
-        _cb: unknown,
+        cb: unknown,
       ) => {
-        tools.set(name, { description: meta.description, inputSchema: meta.inputSchema });
+        tools.set(name, { description: meta.description, inputSchema: meta.inputSchema, cb });
       },
     };
     const sshStub = {
@@ -285,34 +310,165 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     expect(tools.size).toBeGreaterThan(0);
   });
 
-  it('every tool with arguments registers a concrete raw shape, never a permissive schema', () => {
-    let withArgs = 0;
+  it('every tool advertises a non-empty concrete schema — raw shape or zod object, never permissive (#3 + consolidation ruling)', () => {
+    // The silent-regression class this kills: a tool whose LISTED schema is
+    // empty or absent leaves the model guessing parameter names (measured: a
+    // bare z.discriminatedUnion lists as {"type":"object","properties":{}}).
+    // Both concrete forms pass: the raw shape (tools predating the action-tool
+    // pattern) and the zod-object schema (merged action tools). The rejected
+    // fingerprint is unchanged: record/loose/unknown/any/empty all fail here.
+    let withSchema = 0;
     for (const [name, t] of tools) {
       if (t.inputSchema === undefined) continue; // noArgs tools: SDK skips validation entirely
-      withArgs++;
-      // A permissive registration would arrive as a zod TYPE (e.g. z.record /
-      // z.looseObject({})) or as an empty object: the fingerprint of the
-      // declined option A is exactly "a schema that accepts anything".
-      const schema = t.inputSchema as Record<string, unknown>;
-      expect(typeof schema, `${name}: inputSchema must be a raw shape object`).toBe('object');
-      expect(
-        typeof (schema as { safeParse?: unknown }).safeParse,
-        `${name}: inputSchema must not be a zod type (safeParse present) - permissive registration`,
-      ).not.toBe('function');
-      const keys = Object.keys(schema);
-      expect(keys.length, `${name}: empty top-level shape is the permissive fingerprint`).toBeGreaterThan(0);
-      for (const k of keys) {
-        const field = schema[k] as { safeParse?: unknown } | undefined;
-        expect(
-          field !== undefined && typeof field.safeParse === 'function',
-          `${name}.${k}: field must be a zod schema`,
-        ).toBe(true);
+      withSchema++;
+      const schema = t.inputSchema as {
+        safeParse?: unknown;
+        _zod?: { def?: { type?: string; shape?: Record<string, unknown> } };
+      };
+      if (typeof schema.safeParse === 'function') {
+        // zod-object form (merged action tools).
+        expect(schema._zod?.def?.type, `${name}: zod inputSchema must be an object schema`).toBe('object');
+        const shape = schema._zod?.def?.shape ?? {};
+        const keys = Object.keys(shape);
+        expect(keys.length, `${name}: empty zod object shape is the permissive fingerprint`).toBeGreaterThan(0);
+        for (const k of keys) {
+          const field = shape[k] as { safeParse?: unknown } | undefined;
+          expect(field !== undefined && typeof field.safeParse === 'function', `${name}.${k}: field must be a zod schema`).toBe(true);
+        }
+      } else {
+        // raw-shape form.
+        const shape = t.inputSchema as Record<string, unknown>;
+        const keys = Object.keys(shape);
+        expect(keys.length, `${name}: empty top-level shape is the permissive fingerprint`).toBeGreaterThan(0);
+        for (const k of keys) {
+          const field = shape[k] as { safeParse?: unknown } | undefined;
+          expect(field !== undefined && typeof field.safeParse === 'function', `${name}.${k}: field must be a zod schema`).toBe(true);
+        }
       }
     }
     expect(
-      withArgs,
+      withSchema,
       'at least one tool must carry a concrete schema, or this ratchet is vacuous',
     ).toBeGreaterThan(0);
+  });
+
+  // ---- merged action-tool contract (adb consolidation; binding for later domains) ----
+  const shapeOf = (schema: unknown): Record<string, unknown> | undefined => {
+    const s = schema as { safeParse?: unknown; _zod?: { def?: { type?: string; shape?: Record<string, unknown> } } };
+    return typeof s.safeParse === 'function' ? s._zod?.def?.shape : (schema as Record<string, unknown>);
+  };
+
+  it('every tool whose schema carries an args union declares description as its first key', () => {
+    // Lead ruling: the operator-facing intent line is the top-level FIRST key,
+    // outside args. (Unmerged stragglers keep their shapes and gain the same
+    // field in the follow-up commit; this assertion widens to every tool then.)
+    let checked = 0;
+    for (const [name, t] of tools) {
+      if (t.inputSchema === undefined) continue;
+      const shape = shapeOf(t.inputSchema);
+      if (!shape || !('args' in shape)) continue;
+      checked++;
+      expect(Object.keys(shape)[0], `${name}: first schema key`).toBe('description');
+    }
+    expect(checked, 'no action tools registered — capture is broken').toBeGreaterThan(0);
+  });
+
+  it('no action tool advertises more than 8 union branches (lead cap)', () => {
+    let checked = 0;
+    for (const [name, t] of tools) {
+      if (t.inputSchema === undefined) continue;
+      const shape = shapeOf(t.inputSchema);
+      const args = shape?.args as { options?: unknown[]; _zod?: { def?: { options?: unknown[] } } } | undefined;
+      const options = args?.options ?? args?._zod?.def?.options;
+      if (!options) continue;
+      checked++;
+      expect(options.length, `${name}: union branch count`).toBeLessThanOrEqual(8);
+    }
+    expect(checked, 'no action tools registered — capture is broken').toBeGreaterThan(0);
+  });
+
+  it('state-changing actions refuse without an intent description; pure reads pass without one', () => {
+    const parse = (name: string, args: unknown) =>
+      (tools.get(name)!.inputSchema as {
+        safeParse: (v: unknown) => { success: boolean; data?: unknown; error?: { issues: Array<{ path: Array<string | number>; message: string }> } };
+      }).safeParse(args);
+    // adb_device root: state-changing, refused without the description, naming the field.
+    const noDesc = parse('adb_device', { args: { action: 'root', serial: 'EMU' } });
+    expect(noDesc.success).toBe(false);
+    expect(noDesc.error?.issues[0]?.path).toEqual(['description']);
+    expect(parse('adb_device', { description: 'restarting adbd with root privileges', args: { action: 'root', serial: 'EMU' } }).success).toBe(true);
+    // state/current_app share the root branch but are pure reads.
+    expect(parse('adb_device', { args: { action: 'state', serial: 'EMU' } }).success).toBe(true);
+    expect(parse('adb_device', { args: { action: 'current_app', serial: 'EMU' } }).success).toBe(true);
+    // settings can write: state-changing, so the description is required.
+    const settings = parse('adb_device', { args: { action: 'settings', serial: 'EMU', namespace: 'system', key: 'k' } });
+    expect(settings.success).toBe(false);
+    expect(settings.error?.issues[0]?.path).toEqual(['description']);
+    // adb_files: push changes the device (required); ls/pull are not.
+    expect(parse('adb_files', { args: { action: 'push', serial: 'EMU', localPath: 'C:/x', remotePath: '/sdcard/x' } }).success).toBe(false);
+    expect(parse('adb_files', { description: 'copying the log to the device', args: { action: 'push', serial: 'EMU', localPath: 'C:/x', remotePath: '/sdcard/x' } }).success).toBe(true);
+    expect(parse('adb_files', { args: { action: 'ls', serial: 'EMU', remotePath: '/sdcard' } }).success).toBe(true);
+    expect(parse('adb_files', { args: { action: 'pull', serial: 'EMU', remotePath: '/sdcard/x', localPath: 'C:/y' } }).success).toBe(true);
+    // adb_media: control actions and the state read — optional band.
+    expect(parse('adb_media', { args: { action: 'state', serial: 'EMU' } }).success).toBe(true);
+    expect(parse('adb_media', { args: { action: 'play', serial: 'EMU' } }).success).toBe(true);
+    // zod defaults still apply inside branches (direct-cb dispatch bypasses them).
+    const media = parse('adb_media', { args: { action: 'state', serial: 'EMU' } });
+    expect((media.data as { args: { timeoutMs: number } } | undefined)?.args.timeoutMs).toBe(15000);
+    // the intent line is capped at 200 characters.
+    expect(parse('adb_device', { description: 'x'.repeat(201), args: { action: 'state', serial: 'EMU' } }).success).toBe(false);
+  });
+
+  it('merged adb tools dispatch to their transports with the arguments of the tools they absorbed', async () => {
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const entry = tools.get(name);
+      expect(entry, `${name} must be registered`).toBeTruthy();
+      return (entry!.cb as (a: unknown) => Promise<{ content: Array<{ type: string; text?: string }>; structuredContent?: unknown }>)(args);
+    };
+    const textOf = (res: { content: Array<{ text?: string }> }) => String(res.content[0]?.text ?? '');
+
+    // adb_device status (was adb_status): probes the CLI and lists devices.
+    const status = await call('adb_device', { args: { action: 'status' } });
+    expect(adbAvailable).toHaveBeenCalled();
+    expect(textOf(status)).toContain('1 device(s)');
+
+    // adb_input tap (was adb_tap): coordinates reach input tap.
+    await call('adb_input', { args: { action: 'tap', serial: 'EMU', x: 5, y: 6, timeoutMs: 15000 } });
+    expect(inputTap).toHaveBeenCalledWith('EMU', 5, 6, 15000);
+
+    // adb_ui dump (was adb_ui_dump): hierarchy snapshot.
+    const dump = await call('adb_ui', { args: { action: 'dump', serial: 'EMU', limit: 200, timeoutMs: 20000 } });
+    expect(dumpUi).toHaveBeenCalledWith('EMU', 20000);
+    expect(textOf(dump)).toContain('0 node(s)');
+
+    // adb_files ls (was adb_ls): directory listing.
+    await call('adb_files', { args: { action: 'ls', serial: 'EMU', remotePath: '/sdcard', timeoutMs: 15000 } });
+    expect(listDir).toHaveBeenCalledWith('EMU', '/sdcard', 15000);
+
+    // adb_screen screencap (was adb_screencap): PNG written to the absolute path.
+    const shotDir = mkdtempSync(join(tmpdir(), 'ctl-adb-smoke-'));
+    try {
+      const out = join(shotDir, 'shot.png');
+      const shot = await call('adb_screen', { args: { action: 'screencap', serial: 'EMU', outputPath: out, timeoutMs: 15000 } });
+      expect(screencapPng).toHaveBeenCalledWith('EMU', 15000);
+      expect(readFileSync(out)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      expect(textOf(shot)).toContain('wrote 4 bytes');
+    } finally {
+      rmSync(shotDir, { recursive: true, force: true });
+    }
+
+    // adb_media state (was adb_media_state): now-playing read.
+    const media = await call('adb_media', { args: { action: 'state', serial: 'EMU', timeoutMs: 15000 } });
+    expect(nowPlaying).toHaveBeenCalledWith('EMU', 15000);
+    expect(textOf(media)).toContain('no active media session');
+
+    // adb_exec (standalone, description first): the command runs, and the
+    // intent line must NOT leak into text or structuredContent (never echoed).
+    const exec = await call('adb_exec', { description: 'reading the build fingerprint', serial: 'EMU', command: 'getprop ro.build.version.release', timeoutMs: 30000 });
+    expect(adbExec).toHaveBeenCalledWith('EMU', 'getprop ro.build.version.release', 30000);
+    expect(textOf(exec)).toContain('exit 0');
+    expect(textOf(exec)).not.toContain('reading the build fingerprint');
+    expect(JSON.stringify(exec.structuredContent ?? null)).not.toContain('reading the build fingerprint');
   });
 });
 

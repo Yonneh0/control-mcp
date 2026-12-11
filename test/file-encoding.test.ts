@@ -342,7 +342,7 @@ describe('file_write: line-ending style disclosure', () => {
 });
 
 // Byte-exactness pins for the transfer paths. The operator's requirement:
-// file_upload/file_download and adb_pull/adb_push must stay byte-exact for
+// file_upload/file_download and the adb_files pull/push actions must stay byte-exact for
 // content containing NUL, ESC, and CRLF — pinned, not assumed.
 //
 // What CAN be pinned here:

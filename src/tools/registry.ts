@@ -61,6 +61,13 @@ export const CONTROL_MCP_CONFIG_PATH =
   process.env.CONTROL_MCP_CONFIG_PATH
   ?? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'control-mcp', 'config.toml');
 
+// The intent line carried by every action tool (lead ruling, tool consolidation):
+// a short active-voice statement of what the call is doing, shown to the operator
+// in the tool-call row. Never echoed into results; never treated as a measured
+// fact. Required (schema-enforced) on state-changing actions.
+const INTENT_DESCRIPTION =
+  'Short active-voice statement of what this call is doing (5-10 words). Shown to the operator in the tool-call row; never treated as a measured fact.';
+
 function requireAbsolute(value: string, argName: string): void {
   // win32 semantics: the server runs on Windows and a POSIX-looking path would
   // silently land on the current drive.
@@ -380,6 +387,78 @@ export function createPipeline(
     server.registerTool(name, { description }, cb as unknown as Parameters<McpServer['registerTool']>[2]);
   }
 
+  // ------------------------------------------------- merged action tools ----
+  // One registered tool, many actions, ONE code path (lead ruling: no mode
+  // flags). Members in, guarded wrapper out. The schema shape is always
+  // { description?, args: <discriminated union on "action"> } — description
+  // is the top-level FIRST key (the operator-facing intent line), optional in
+  // the schema, and required per action by the refine below for state-changing
+  // actions: a missing label is refused before the callback runs, naming the
+  // field. The union is capped at 8 branches per tool (pinned by
+  // test/tool-contract.test.ts); parameter-identical actions coalesce into one
+  // enum-discriminator branch.
+  type ActionMember = {
+    actions: string[];
+    fields: ZodRawShapeCompat;
+    requiresDescription?: string[];
+    // Erased at the dispatch boundary; definition sites stay typed through
+    // actionMember<S> below (one audited cast, the same pattern define() uses).
+    run: (args: { action: string } & Record<string, any>) => CallToolResult | Promise<CallToolResult>;
+  };
+
+  function actionMember<S extends ZodRawShapeCompat>(def: {
+    actions: string[];
+    fields: S;
+    requiresDescription?: string[];
+    run: (args: { action: string } & ShapeOutput<S>) => CallToolResult | Promise<CallToolResult>;
+  }): ActionMember {
+    return {
+      actions: def.actions,
+      fields: def.fields,
+      requiresDescription: def.requiresDescription,
+      run: def.run as ActionMember['run'],
+    };
+  }
+
+  function registerActionTool(name: string, description: string, members: ActionMember[]): void {
+    const byAction = new Map<string, ActionMember>();
+    const options = members.map((m) => {
+      for (const a of m.actions) {
+        if (byAction.has(a)) throw new Error(`registerActionTool ${name}: action '${a}' is claimed by more than one member`);
+        byAction.set(a, m);
+      }
+      return z.object({
+        action: m.actions.length === 1 ? z.literal(m.actions[0] as string) : z.enum(m.actions as [string, ...string[]]),
+        ...m.fields,
+      });
+    });
+    const schema = z
+      .object({
+        description: z.string().max(200).optional().describe(INTENT_DESCRIPTION),
+        args: z.discriminatedUnion('action', options as unknown as Parameters<typeof z.discriminatedUnion>[1]),
+      })
+      .superRefine((top, ctx) => {
+        const action = (top.args as { action?: string } | undefined)?.action;
+        if (action === undefined) return;
+        const member = byAction.get(action);
+        if (member?.requiresDescription?.includes(action) && !top.description) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['description'],
+            message: `description is required for action '${action}' (state-changing actions must be labelled)`,
+          });
+        }
+      });
+    const cb = async (top: { description?: string; args: unknown }) =>
+      guarded(name, () => {
+        const action = (top.args as { action?: string } | undefined)?.action;
+        const member = action === undefined ? undefined : byAction.get(action);
+        if (!member) throw new ControlError('INTERNAL', `${name}: no member registered for action '${String(action)}'`, {});
+        return member.run(top.args as { action: string } & Record<string, any>);
+      });
+    server.registerTool(name, { description, inputSchema: schema }, cb as unknown as Parameters<McpServer['registerTool']>[2]);
+  }
+
   // The one audited route from caller input to an effect: zod validation (the
   // SDK validates against inputSchema), then safety.checkCommand inside
   // runChecked before any remote command, then every thrown ControlError maps to
@@ -483,7 +562,7 @@ export function createPipeline(
     });
   }
 
-  return { define, noArgs, safetyGate, runChecked, power, requireHost, requireOs, rdp, store, get events() { return state.events; }, setEvents(m: EventMonitor) { state.events = m; }, get wakeWatch() { return state.wake; }, get powerOps() { return state.ops; }, rdpWindowHwnd, listenCdpGuarded };
+  return { define, noArgs, actionMember, registerActionTool, safetyGate, runChecked, power, requireHost, requireOs, rdp, store, get events() { return state.events; }, setEvents(m: EventMonitor) { state.events = m; }, get wakeWatch() { return state.wake; }, get powerOps() { return state.ops; }, rdpWindowHwnd, listenCdpGuarded };
 }
 
 // POSIX single-quote escaping: wrap in '...' and turn each embedded ' into '\''.
@@ -2133,154 +2212,19 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   );
 
   // ------------------------------------------------------------------ adb --
-  p.noArgs(
-    'adb_status',
-    'Probe the local adb CLI (Android Debug Bridge) and list connected devices with serial/state/model; honestly reports adb not installed as available=false rather than failing.',
-    async () => {
-      const bin = adbBinInfo();
-      const binLabel = bin.source === 'path' ? 'adb (resolved via PATH)' : bin.bin;
-      const probe = await adbAvailable();
-      if (!probe.available) {
-        return toolText(`adb unavailable: ${probe.error}`, { available: false, error: probe.error, adbBinary: bin.bin, adbBinarySource: bin.source, probedPaths: bin.checked });
-      }
-      const devices = await listDevices();
-      return toolText(
-        `adb ${probe.version ?? 'unknown version'} (binary: ${binLabel}); ${devices.length} device(s)` + (devices.length ? '\n' + devices.map((d) => `${d.serial} ${d.state}${d.model ? ' model=' + d.model : ''}`).join('\n') : ''),
-        { available: true, version: probe.version, adbBinary: bin.bin, adbBinarySource: bin.source, probedPaths: bin.checked, devices },
-      );
-    },
-  );
-
-  p.define(
-    'adb_exec',
-    'Run a shell command on an adb-connected Android device (adb -s <serial> shell); returns stdout/stderr/exit; timeouts kill the adb child.',
-    {
-      serial: z.string().min(1),
-      command: z.string().min(1),
-      timeoutMs: z.number().int().min(100).max(120000).default(30000),
-    },
-    async ({ serial, command, timeoutMs }) => {
-      const res = await adbExec(serial, command, timeoutMs);
-      if (res.missing) return toolError('CAPABILITY_UNAVAILABLE', `adb not installed: cannot run "${command}" on ${serial}`, { serial, command }, 'install Android platform-tools and put it on PATH, or set CONTROL_MCP_ADB_PATH to the adb binary; run adb_status to see which path control-mcp resolved');
-      return toolText(`adb exec ${serial}: exit ${res.code ?? 'n/a'}` + outputPreview(res), { serial, command, ...res });
-    },
-  );
-
-  p.define(
-    'adb_screencap',
-    'Capture the Android device screen to an absolute local PNG path (screencap -p streamed via exec-out); validates the PNG signature before writing. Refuses an existing outputPath unless overwrite:true.',
-    {
-      serial: z.string().min(1),
-      outputPath: z.string().min(1),
-      overwrite: z.boolean().optional().describe('Replace the file if it already exists (default false)'),
-      timeoutMs: z.number().int().min(100).max(120000).default(15000),
-    },
-    async ({ serial, outputPath, overwrite, timeoutMs }) => {
-      requireAbsolute(outputPath, 'outputPath');
-      if (overwrite !== true && existsSync(outputPath)) {
-        throw new ControlError('BAD_ARGS', `Output already exists: ${outputPath}. Pass overwrite:true to replace it.`, { outputPath });
-      }
-      const png = await screencapPng(serial, timeoutMs);
-      writeFileSync(outputPath, png);
-      return toolText(`wrote ${png.length} bytes of PNG to ${outputPath}`, { serial, outputPath, bytes: png.length });
-    },
-  );
-
-  p.define(
-    'adb_tap',
-    'Tap the Android device screen at (x,y) via input tap.',
-    {
-      serial: z.string().min(1),
-      x: z.number().int().min(0).max(65535),
-      y: z.number().int().min(0).max(65535),
-      timeoutMs: z.number().int().min(100).max(120000).default(15000),
-    },
-    async ({ serial, x, y, timeoutMs }) => {
-      await inputTap(serial, x, y, timeoutMs);
-      return toolText(`tapped ${x},${y} on ${serial}`, { serial, x, y });
-    },
-  );
-
-  p.define(
-    'adb_swipe',
-    'Swipe the Android device screen from (x1,y1) to (x2,y2) over durationMs via input swipe.',
-    {
-      serial: z.string().min(1),
-      x1: z.number().int().min(0).max(65535),
-      y1: z.number().int().min(0).max(65535),
-      x2: z.number().int().min(0).max(65535),
-      y2: z.number().int().min(0).max(65535),
-      durationMs: z.number().int().min(1).max(60000).default(300),
-      timeoutMs: z.number().int().min(100).max(120000).default(15000),
-    },
-    async ({ serial, x1, y1, x2, y2, durationMs, timeoutMs }) => {
-      await inputSwipe(serial, x1, y1, x2, y2, durationMs, timeoutMs);
-      return toolText(`swiped ${x1},${y1} -> ${x2},${y2} over ${durationMs}ms on ${serial}`, { serial, x1, y1, x2, y2, durationMs });
-    },
-  );
-
-  p.define(
-    'adb_type',
-    'Type text into the Android device via input text; restricted to [A-Za-z0-9 ._-] (spaces become %s) so no control characters can reach the shell.',
-    {
-      serial: z.string().min(1),
-      text: z.string().min(1),
-      timeoutMs: z.number().int().min(100).max(120000).default(15000),
-    },
-    async ({ serial, text, timeoutMs }) => {
-      await inputText(serial, text, timeoutMs);
-      return toolText(`typed ${text.length} chars on ${serial}`, { serial, length: text.length });
-    },
-  );
-
-  p.define(
-    'adb_root',
-    'Restart adbd as root on an Android device (adb root); honest about devices that refuse (production builds, verified boot).',
-    {
-      serial: z.string().min(1),
-      timeoutMs: z.number().int().min(100).max(120000).default(15000),
-    },
-    async ({ serial, timeoutMs }) => {
-      const r = await adminRoot(serial, timeoutMs);
-      return toolText(`adb root ${serial}: ${r.ok ? 'ok' : 'refused'} -- ${r.output.slice(0, 300)}`, { serial, ok: r.ok, output: r.output });
-    },
-  );
-
-  p.define(
-    'adb_device_state',
-    'Compact health/power snapshot of a connected Android device: battery level/status/plugged/temperature (dumpsys battery), wakefulness + screen state + doze (dumpsys power), airplane mode and screen brightness/mode (settings), and free space on /data (df). Each read is independent: a field the dump did not yield is null (never guessed), and the sections that could not be read are listed as unavailable.',
-    { serial: z.string().min(1), timeoutMs: z.number().int().min(100).max(120000).default(15000) },
-    async ({ serial, timeoutMs }) => {
-      const s = await deviceState(serial, timeoutMs);
-      const parts: string[] = [];
-      const bat: string[] = [];
-      if (s.battery.status !== null) bat.push(s.battery.status);
-      if (s.battery.plugged !== null) bat.push(s.battery.plugged);
-      if (s.battery.temperatureC !== null) bat.push(`${s.battery.temperatureC}°C`);
-      if (s.battery.level !== null) parts.push(`battery ${s.battery.level}%${bat.length ? ` (${bat.join(', ')})` : ''}`);
-      else if (bat.length) parts.push(`battery ${bat.join(', ')}`);
-      const pw: string[] = [];
-      if (s.power.wakefulness !== null) pw.push(s.power.wakefulness);
-      if (s.power.screenOn !== null) pw.push(s.power.screenOn ? 'screenOn' : 'screenOff');
-      if (s.power.doze !== null) pw.push(`doze:${s.power.doze}`);
-      if (pw.length) parts.push(pw.join(', '));
-      if (s.airplaneModeOn !== null) parts.push(`airplane ${s.airplaneModeOn ? 'on' : 'off'}`);
-      const br: string[] = [];
-      if (s.screenBrightness !== null) br.push(`brightness ${s.screenBrightness}`);
-      if (s.screenBrightnessMode !== null) br.push(s.screenBrightnessMode === '1' ? 'auto' : s.screenBrightnessMode === '0' ? 'manual' : `mode:${s.screenBrightnessMode}`);
-      if (br.length) parts.push(br.join('/'));
-      if (s.dataFreeMb !== null) parts.push(`/data ${s.dataFreeMb >= 1024 ? `${(s.dataFreeMb / 1024).toFixed(1)} GB` : `${s.dataFreeMb} MB`} free`);
-      const failedNote = s.failed.length ? ` (unavailable: ${s.failed.join(', ')})` : '';
-      return toolText(`${serial} : ${parts.length ? parts.join(', ') : 'no state field could be read'}${failedNote}`, { ...s });
-    },
-  );
-
-  // ------------------------------------------- adb UI control & device ops --
-  // These mirror the browser-mcp affordance model (snapshot / find / click by
-  // target / press / goto) so the same workflow applies to a real device, and
-  // every screen action targets parsed uiautomator nodes instead of guessed
-  // pixel coordinates.
-  const serialArg = z.string().min(1).describe('adb device serial (from adb_status)');
+  // Consolidated (lead ruling, tool-merge mandate): the 25 single-action adb
+  // tools became 7 action tools sharing one schema pattern —
+  // { description?, args: <discriminated union on "action"> }. `description`
+  // is the top-level first key (the operator-facing intent line); it is
+  // optional in the schema and REQUIRED per action for state-changing
+  // actions via the refine in registerActionTool. `adb_exec` stays
+  // standalone: a command-executing surface is not hidden as one branch of a
+  // multi-action tool. Every absorbed tool keeps its parameters, its
+  // description's substance, its handler body, and its result shape; the
+  // union is capped at 8 branches per tool, with parameter-identical actions
+  // coalesced into one enum-discriminator branch (the precedent is the old
+  // adb_media's 11-value action enum in a single flat schema).
+  const serialArg = z.string().min(1).describe('adb device serial (from adb_device status)');
   const tm15 = z.number().int().min(100).max(120000).default(15000);
   const summarize = (n: UiNode) => ({
     text: n.text || undefined,
@@ -2302,249 +2246,375 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   const hasSelector = (a: UiTarget): boolean =>
     a.text !== undefined || a.desc !== undefined || a.id !== undefined || a.className !== undefined;
 
+  // Standalone by ruling: shell execution keeps its own tool. Takes the
+  // intent `description` as a required first key (state-changing surface).
   p.define(
-    'adb_ui_dump',
-    'Snapshot the Android UI to a structured element tree (uiautomator dump) — the device equivalent of a browser snapshot: text, content-desc, resource-id, class, clickable and centre/bounds for every node. The foundation for selector-based control.',
-    { serial: serialArg, limit: z.number().int().min(1).max(400).default(200), timeoutMs: z.number().int().min(1000).max(60000).default(20000) },
-    async ({ serial, limit, timeoutMs }) => {
-      const nodes = await dumpUi(serial, timeoutMs);
-      const shown = nodes.slice(0, limit);
-      return toolText(
-        `UI dump ${serial}: ${nodes.length} node(s)${nodes.length > shown.length ? ` (showing ${shown.length})` : ''}\n` +
-          shown.map((n) => `[${n.centerX},${n.centerY}] ${n.className.split('.').pop()}${n.text ? ` text="${n.text}"` : ''}${n.desc ? ` desc="${n.desc}"` : ''}${n.resourceId ? ` id=${n.resourceId}` : ''}${n.clickable ? ' CLICKABLE' : ''}`).join('\n'),
-        { serial, total: nodes.length, shown: shown.length, truncated: nodes.length > shown.length, nodes: shown.map(summarize) },
-      );
-    },
-  );
-
-  p.define(
-    'adb_ui_find',
-    'Find UI elements on the Android device by text, content-desc, resource-id, or class (substring or exact) — the device equivalent of browser find. Returns matching nodes with their centre coordinates.',
+    'adb_exec',
+    'Run a shell command on an adb-connected Android device (adb -s <serial> shell); returns stdout/stderr/exit; timeouts kill the adb child.',
     {
-      serial: serialArg,
-      text: z.string().min(1).optional(),
-      desc: z.string().min(1).optional(),
-      id: z.string().min(1).optional(),
-      className: z.string().min(1).optional(),
-      contains: z.boolean().default(true).describe('substring match (default); set false for exact equality'),
-      timeoutMs: z.number().int().min(1000).max(60000).default(20000),
+      description: z.string().min(1).max(200).describe(INTENT_DESCRIPTION),
+      serial: z.string().min(1),
+      command: z.string().min(1),
+      timeoutMs: z.number().int().min(100).max(120000).default(30000),
     },
-    async ({ serial, text, desc, id, className, contains, timeoutMs }) => {
-      const t = targetFrom({ text, desc, id, className, contains });
-      if (!hasSelector(t)) return toolError('BAD_ARGS', 'adb_ui_find needs at least one of text, desc, id, or className', {}, 'pass text, desc (content-description), id (resource-id), or className to search for');
-      const nodes = await dumpUi(serial, timeoutMs);
-      const found = findUiNodes(nodes, t);
-      return toolText(
-        found.length ? `${found.length} match(es) on ${serial}:\n` + found.map((n) => `[${n.centerX},${n.centerY}] ${n.className.split('.').pop()}${n.text ? ` text="${n.text}"` : ''}${n.desc ? ` desc="${n.desc}"` : ''} click=${n.clickable}`).join('\n') : `no elements match on ${serial}`,
-        { serial, count: found.length, matches: found.map(summarize) },
-      );
+    async ({ serial, command, timeoutMs }) => {
+      const res = await adbExec(serial, command, timeoutMs);
+      if (res.missing) return toolError('CAPABILITY_UNAVAILABLE', `adb not installed: cannot run "${command}" on ${serial}`, { serial, command }, 'install Android platform-tools and put it on PATH, or set CONTROL_MCP_ADB_PATH to the adb binary; run adb_device status to see which path control-mcp resolved');
+      return toolText(`adb exec ${serial}: exit ${res.code ?? 'n/a'}` + outputPreview(res), { serial, command, ...res });
     },
   );
 
-  p.define(
-    'adb_ui_tap',
-    'Tap a UI element by selector (text/desc/id/className) — the device equivalent of browser click<target>. Dumps the hierarchy, resolves the element, and taps its centre; safer and self-correcting versus guessing pixel coordinates.',
-    {
-      serial: serialArg,
-      text: z.string().min(1).optional(),
-      desc: z.string().min(1).optional(),
-      id: z.string().min(1).optional(),
-      className: z.string().min(1).optional(),
-      contains: z.boolean().default(true),
-      index: z.number().int().min(0).optional().describe('which match to tap when several match (0-based); defaults to the first clickable'),
-      timeoutMs: z.number().int().min(1000).max(60000).default(20000),
-    },
-    async ({ serial, text, desc, id, className, contains, index, timeoutMs }) => {
-      const t = targetFrom({ text, desc, id, className, contains });
-      if (!hasSelector(t)) return toolError('BAD_ARGS', 'adb_ui_tap needs at least one of text, desc, id, or className', {}, 'identify the element with text/desc/id/className; run adb_ui_dump first to see the tree');
-      const nodes = await dumpUi(serial, timeoutMs);
-      const found = findUiNodes(nodes, t);
-      if (found.length === 0) {
-        const hints = nodes.filter((n) => n.clickable && (n.text || n.desc)).slice(0, 12).map((n) => (n.text || n.desc));
-        return toolError('BAD_ARGS', `no element matches the selector on ${serial}`, { selector: t }, `pick one of the on-screen controls: ${hints.join(' | ') || 'no labelled controls found — the screen may be animating or secure; retry after adb_screencap confirms the state'}`);
-      }
-      const clickableFirst = [...found].sort((a, b) => Number(b.clickable) - Number(a.clickable));
-      const chosen = index !== undefined ? found[index] : clickableFirst[0];
-      if (!chosen) return toolError('BAD_ARGS', `index ${index} is out of range: ${found.length} match(es)`, { index, count: found.length });
-      await inputTap(serial, chosen.centerX, chosen.centerY, timeoutMs);
-      return toolText(
-        `tapped ${chosen.className.split('.').pop()} at [${chosen.centerX},${chosen.centerY}] on ${serial}${chosen.text ? ` text="${chosen.text}"` : ''}${chosen.desc ? ` desc="${chosen.desc}"` : ''}${found.length > 1 ? ` (${found.length} matched, tapped ${index ?? 'first-clickable'})` : ''}`,
-        { serial, center: [chosen.centerX, chosen.centerY], matched: found.length, node: summarize(chosen) },
-      );
-    },
+  p.registerActionTool(
+    'adb_device',
+    'Device state, inventory, and control for one Android device. status — probe the local adb CLI and list connected devices with serial/state/model (honestly reports adb not installed as available:false rather than failing); state — compact health/power snapshot (battery level/status/plugged/temperature, wakefulness + screen state + doze, airplane mode, brightness/mode, free space on /data; each section read independently, a field the dump did not yield is null, never guessed); current_app — foreground package and activity via dumpsys window mCurrentFocus (where you are, before/after a navigation); root — restart adbd as root (a device that refuses is reported, not hidden); apps — installed-package inventory (all | system | third_party); open_app — launch by package via the monkey launcher intent (cannot be MIME-hijacked; verifies the launch); open_url — open an http(s) URL (browserPackage pins the handler so a rogue MIME registration cannot swallow the link); settings — read (no value) or write (with value) a system|secure|global settings key (a write reads the value back, so success is measured); key — a named Android key event (home, back, recents, enter, search, menu, power, volume_up/down/mute, media_*, dpad_*, delete, tab, escape) or a raw numeric code; preset — a common one-shot device action so operators need not memorise key codes or shell incantations (camera_front re-reads the hierarchy to CONFIRM the flip landed, not assume).',
+    [
+      p.actionMember({
+        actions: ['status'],
+        fields: {},
+        run: async () => {
+          const bin = adbBinInfo();
+          const binLabel = bin.source === 'path' ? 'adb (resolved via PATH)' : bin.bin;
+          const probe = await adbAvailable();
+          if (!probe.available) {
+            return toolText(`adb unavailable: ${probe.error}`, { available: false, error: probe.error, adbBinary: bin.bin, adbBinarySource: bin.source, probedPaths: bin.checked });
+          }
+          const devices = await listDevices();
+          return toolText(
+            `adb ${probe.version ?? 'unknown version'} (binary: ${binLabel}); ${devices.length} device(s)` + (devices.length ? '\n' + devices.map((d) => `${d.serial} ${d.state}${d.model ? ' model=' + d.model : ''}`).join('\n') : ''),
+            { available: true, version: probe.version, adbBinary: bin.bin, adbBinarySource: bin.source, probedPaths: bin.checked, devices },
+          );
+        },
+      }),
+      // state / current_app / root take exactly the same parameters
+      // (serial, timeoutMs), so they share one enum-discriminator branch.
+      // root is state-changing: it requires the intent description.
+      p.actionMember({
+        actions: ['state', 'current_app', 'root'],
+        fields: { serial: serialArg, timeoutMs: tm15 },
+        requiresDescription: ['root'],
+        run: async ({ action, serial, timeoutMs }) => {
+          if (action === 'root') {
+            const r = await adminRoot(serial, timeoutMs);
+            return toolText(`adb root ${serial}: ${r.ok ? 'ok' : 'refused'} -- ${r.output.slice(0, 300)}`, { serial, ok: r.ok, output: r.output });
+          }
+          if (action === 'current_app') {
+            const app = await currentApp(serial, timeoutMs);
+            return toolText(`${serial} foreground: ${app.package ?? 'unknown'}/${app.activity ?? '?'}`, { serial, package: app.package, activity: app.activity, focus: app.focus });
+          }
+          const s = await deviceState(serial, timeoutMs);
+          const parts: string[] = [];
+          const bat: string[] = [];
+          if (s.battery.status !== null) bat.push(s.battery.status);
+          if (s.battery.plugged !== null) bat.push(s.battery.plugged);
+          if (s.battery.temperatureC !== null) bat.push(`${s.battery.temperatureC}°C`);
+          if (s.battery.level !== null) parts.push(`battery ${s.battery.level}%${bat.length ? ` (${bat.join(', ')})` : ''}`);
+          else if (bat.length) parts.push(`battery ${bat.join(', ')}`);
+          const pw: string[] = [];
+          if (s.power.wakefulness !== null) pw.push(s.power.wakefulness);
+          if (s.power.screenOn !== null) pw.push(s.power.screenOn ? 'screenOn' : 'screenOff');
+          if (s.power.doze !== null) pw.push(`doze:${s.power.doze}`);
+          if (pw.length) parts.push(pw.join(', '));
+          if (s.airplaneModeOn !== null) parts.push(`airplane ${s.airplaneModeOn ? 'on' : 'off'}`);
+          const br: string[] = [];
+          if (s.screenBrightness !== null) br.push(`brightness ${s.screenBrightness}`);
+          if (s.screenBrightnessMode !== null) br.push(s.screenBrightnessMode === '1' ? 'auto' : s.screenBrightnessMode === '0' ? 'manual' : `mode:${s.screenBrightnessMode}`);
+          if (br.length) parts.push(br.join('/'));
+          if (s.dataFreeMb !== null) parts.push(`/data ${s.dataFreeMb >= 1024 ? `${(s.dataFreeMb / 1024).toFixed(1)} GB` : `${s.dataFreeMb} MB`} free`);
+          const failedNote = s.failed.length ? ` (unavailable: ${s.failed.join(', ')})` : '';
+          return toolText(`${serial} : ${parts.length ? parts.join(', ') : 'no state field could be read'}${failedNote}`, { ...s });
+        },
+      }),
+      p.actionMember({
+        actions: ['apps'],
+        fields: { serial: serialArg, scope: z.enum(['all', 'system', 'third_party']).default('all'), timeoutMs: tm15 },
+        run: async ({ serial, scope, timeoutMs }) => {
+          const pkgs = await listApps(serial, scope as AppsScope, timeoutMs);
+          return toolText(`${pkgs.length} ${scope} package(s) on ${serial}:\n` + pkgs.join('\n'), { serial, scope, count: pkgs.length, packages: pkgs });
+        },
+      }),
+      p.actionMember({
+        actions: ['open_app'],
+        fields: { serial: serialArg, package: z.string().min(1), timeoutMs: tm15 },
+        run: async ({ serial, package: pkg, timeoutMs }) => {
+          const r = await launchApp(serial, pkg, timeoutMs);
+          if (!r.ok) return toolError('REMOTE_ERROR', `launch of ${pkg} did not confirm: ${r.output.slice(0, 200)}`, { package: pkg, output: r.output }, 'confirm the package is installed with adb_device apps and that it has a launcher activity');
+          return toolText(`launched ${pkg} on ${serial}`, { serial, package: pkg, output: r.output });
+        },
+      }),
+      p.actionMember({
+        actions: ['open_url'],
+        fields: { serial: serialArg, url: z.string().min(4), browserPackage: z.string().min(1).optional(), timeoutMs: tm15 },
+        run: async ({ serial, url, browserPackage, timeoutMs }) => {
+          const r = await openUrl(serial, url, browserPackage, timeoutMs);
+          if (!r.ok) return toolError('REMOTE_ERROR', `adb_device open_url ${url.slice(0, 80)} did not confirm: ${r.output.slice(0, 200)}`, { url: url.slice(0, 80), output: r.output }, browserPackage ? 'the browserPackage may not handle VIEW — try without it or check adb_device apps' : 'pass browserPackage (e.g. com.android.chrome) to pin a handler');
+          return toolText(`opened ${url.slice(0, 80)} on ${serial}${browserPackage ? ` via ${browserPackage}` : ''}`, { serial, url, browserPackage: browserPackage ?? null, output: r.output });
+        },
+      }),
+      p.actionMember({
+        actions: ['settings'],
+        fields: { serial: serialArg, namespace: z.enum(['system', 'secure', 'global']), key: z.string().min(1), value: z.string().optional(), timeoutMs: tm15 },
+        requiresDescription: ['settings'],
+        run: async ({ serial, namespace, key, value, timeoutMs }) => {
+          if (value === undefined) {
+            const v = await getSetting(serial, namespace as SettingsNs, key, timeoutMs);
+            return toolText(`${namespace}/${key} = ${v === null ? '(unset)' : v}`, { serial, namespace, key, value: v });
+          }
+          const r = await putSetting(serial, namespace as SettingsNs, key, value, timeoutMs);
+          return toolText(`settings put ${namespace}/${key}: wrote "${r.written}", read-back "${r.readBack}"`, { serial, namespace, key, written: r.written, readBack: r.readBack, matched: r.readBack === r.written });
+        },
+      }),
+      p.actionMember({
+        actions: ['key'],
+        fields: { serial: serialArg, key: z.string().min(1), timeoutMs: tm15 },
+        run: async ({ serial, key, timeoutMs }) => {
+          const code = resolveKeyCode(key);
+          if (code === null) return toolError('BAD_ARGS', `unknown key "${key}"`, { key }, `known keys: ${knownKeyNames().join(', ')} — or pass a numeric key code`);
+          await inputKey(serial, code, timeoutMs);
+          return toolText(`sent key "${key}" (code ${code}) to ${serial}`, { serial, key, code });
+        },
+      }),
+      p.actionMember({
+        actions: ['preset'],
+        fields: { serial: serialArg, preset: z.enum(UI_PRESETS), timeoutMs: z.number().int().min(1000).max(60000).default(20000) },
+        run: async ({ serial, preset, timeoutMs }) => {
+          const r = await runUiPreset(serial, preset as UiPreset, timeoutMs);
+          if (!r.ok) return toolError('REMOTE_ERROR', `preset "${preset}" ran but was not verified: ${r.detail}`, { preset, observed: r.observed }, 'capture adb_screen screencap or adb_ui dump to see the real on-screen state before retrying');
+          return toolText(`preset ${preset}: ${r.detail}${r.observed ? ` — ${r.observed}` : ''}`, { serial, ...r });
+        },
+      }),
+    ],
   );
 
-  p.define(
-    'adb_ui_set_text',
-    'Focus a UI field by selector and type into it (browser "fill" equivalent). Honest limitation: input text APPENDS to the focused field and cannot reliably select-all across keyboards, so clear the field first (adb_key backspace / dpad) if a replace is required.',
-    {
-      serial: serialArg,
-      text: z.string().min(1).optional(),
-      desc: z.string().min(1).optional(),
-      id: z.string().min(1).optional(),
-      className: z.string().min(1).optional(),
-      contains: z.boolean().default(true),
-      value: z.string().min(1).describe('text to type into the focused field ([A-Za-z0-9 ._-] only)'),
-      timeoutMs: z.number().int().min(1000).max(60000).default(20000),
-    },
-    async ({ serial, text, desc, id, className, contains, value, timeoutMs }) => {
-      const t = targetFrom({ text, desc, id, className, contains });
-      if (!hasSelector(t)) return toolError('BAD_ARGS', 'adb_ui_set_text needs a selector for the field', {}, 'identify the input field with text/desc/id/className');
-      const nodes = await dumpUi(serial, timeoutMs);
-      const found = findUiNodes(nodes, t);
-      if (found.length === 0) return toolError('BAD_ARGS', `no field matches the selector on ${serial}`, { selector: t }, 'run adb_ui_dump to find the input node, then retry');
-      await setTextField(serial, found[0], value, timeoutMs);
-      return toolText(`typed ${value.length} chars into ${found[0].className.split('.').pop()} on ${serial} (appended)`, { serial, node: summarize(found[0]), typed: value.length });
-    },
+  p.registerActionTool(
+    'adb_input',
+    'Input injection on the Android device screen via `input`: tap at (x,y); swipe from (x1,y1) to (x2,y2) over durationMs; or type text — restricted to [A-Za-z0-9 ._-] (spaces become %s) so no control characters can reach the shell.',
+    [
+      p.actionMember({
+        actions: ['tap'],
+        fields: { serial: serialArg, x: z.number().int().min(0).max(65535), y: z.number().int().min(0).max(65535), timeoutMs: tm15 },
+        run: async ({ serial, x, y, timeoutMs }) => {
+          await inputTap(serial, x, y, timeoutMs);
+          return toolText(`tapped ${x},${y} on ${serial}`, { serial, x, y });
+        },
+      }),
+      p.actionMember({
+        actions: ['swipe'],
+        fields: {
+          serial: serialArg,
+          x1: z.number().int().min(0).max(65535),
+          y1: z.number().int().min(0).max(65535),
+          x2: z.number().int().min(0).max(65535),
+          y2: z.number().int().min(0).max(65535),
+          durationMs: z.number().int().min(1).max(60000).default(300),
+          timeoutMs: tm15,
+        },
+        run: async ({ serial, x1, y1, x2, y2, durationMs, timeoutMs }) => {
+          await inputSwipe(serial, x1, y1, x2, y2, durationMs, timeoutMs);
+          return toolText(`swiped ${x1},${y1} -> ${x2},${y2} over ${durationMs}ms on ${serial}`, { serial, x1, y1, x2, y2, durationMs });
+        },
+      }),
+      p.actionMember({
+        actions: ['type'],
+        fields: { serial: serialArg, text: z.string().min(1), timeoutMs: tm15 },
+        run: async ({ serial, text, timeoutMs }) => {
+          await inputText(serial, text, timeoutMs);
+          return toolText(`typed ${text.length} chars on ${serial}`, { serial, length: text.length });
+        },
+      }),
+    ],
   );
 
-  p.define(
-    'adb_key',
-    'Send a named Android key event (browser "press" equivalent): home, back, recents, enter, search, menu, power, volume_up/down/mute, media_play/pause/next/previous/stop, dpad_*, delete, tab, escape, or a raw numeric code.',
-    { serial: serialArg, key: z.string().min(1), timeoutMs: tm15 },
-    async ({ serial, key, timeoutMs }) => {
-      const code = resolveKeyCode(key);
-      if (code === null) return toolError('BAD_ARGS', `unknown key "${key}"`, { key }, `known keys: ${knownKeyNames().join(', ')} — or pass a numeric key code`);
-      await inputKey(serial, code, timeoutMs);
-      return toolText(`sent key "${key}" (code ${code}) to ${serial}`, { serial, key, code });
-    },
+  // ------------------------------------------- adb UI control & device ops --
+  // These mirror the browser-mcp affordance model (snapshot / find / click by
+  // target / press / goto) so the same workflow applies to a real device, and
+  // every screen action targets parsed uiautomator nodes instead of guessed
+  // pixel coordinates.
+  p.registerActionTool(
+    'adb_ui',
+    'Selector-driven UI control over the parsed uiautomator hierarchy (the browser-control model on a real device): dump — snapshot the UI to a structured element tree (text, content-desc, resource-id, class, clickable and centre/bounds for every node; the foundation for selector-based control); find — matching nodes by text, content-desc, resource-id, or class (substring or exact), with centre coordinates; tap — tap a node BY SELECTOR (dump, resolve, tap its centre; self-correcting versus guessed pixel coordinates); set_text — focus a field by selector and type into it (honest limitation: input APPENDS and cannot reliably select-all across keyboards, so clear the field first if a replace is required).',
+    [
+      p.actionMember({
+        actions: ['dump'],
+        fields: { serial: serialArg, limit: z.number().int().min(1).max(400).default(200), timeoutMs: z.number().int().min(1000).max(60000).default(20000) },
+        run: async ({ serial, limit, timeoutMs }) => {
+          const nodes = await dumpUi(serial, timeoutMs);
+          const shown = nodes.slice(0, limit);
+          return toolText(
+            `UI dump ${serial}: ${nodes.length} node(s)${nodes.length > shown.length ? ` (showing ${shown.length})` : ''}\n` +
+              shown.map((n) => `[${n.centerX},${n.centerY}] ${n.className.split('.').pop()}${n.text ? ` text="${n.text}"` : ''}${n.desc ? ` desc="${n.desc}"` : ''}${n.resourceId ? ` id=${n.resourceId}` : ''}${n.clickable ? ' CLICKABLE' : ''}`).join('\n'),
+            { serial, total: nodes.length, shown: shown.length, truncated: nodes.length > shown.length, nodes: shown.map(summarize) },
+          );
+        },
+      }),
+      p.actionMember({
+        actions: ['find'],
+        fields: {
+          serial: serialArg,
+          text: z.string().min(1).optional(),
+          desc: z.string().min(1).optional(),
+          id: z.string().min(1).optional(),
+          className: z.string().min(1).optional(),
+          contains: z.boolean().default(true).describe('substring match (default); set false for exact equality'),
+          timeoutMs: z.number().int().min(1000).max(60000).default(20000),
+        },
+        run: async ({ serial, text, desc, id, className, contains, timeoutMs }) => {
+          const t = targetFrom({ text, desc, id, className, contains });
+          if (!hasSelector(t)) return toolError('BAD_ARGS', 'adb_ui find needs at least one of text, desc, id, or className', {}, 'pass text, desc (content-description), id (resource-id), or className to search for');
+          const nodes = await dumpUi(serial, timeoutMs);
+          const found = findUiNodes(nodes, t);
+          return toolText(
+            found.length ? `${found.length} match(es) on ${serial}:\n` + found.map((n) => `[${n.centerX},${n.centerY}] ${n.className.split('.').pop()}${n.text ? ` text="${n.text}"` : ''}${n.desc ? ` desc="${n.desc}"` : ''} click=${n.clickable}`).join('\n') : `no elements match on ${serial}`,
+            { serial, count: found.length, matches: found.map(summarize) },
+          );
+        },
+      }),
+      p.actionMember({
+        actions: ['tap'],
+        fields: {
+          serial: serialArg,
+          text: z.string().min(1).optional(),
+          desc: z.string().min(1).optional(),
+          id: z.string().min(1).optional(),
+          className: z.string().min(1).optional(),
+          contains: z.boolean().default(true),
+          index: z.number().int().min(0).optional().describe('which match to tap when several match (0-based); defaults to the first clickable'),
+          timeoutMs: z.number().int().min(1000).max(60000).default(20000),
+        },
+        run: async ({ serial, text, desc, id, className, contains, index, timeoutMs }) => {
+          const t = targetFrom({ text, desc, id, className, contains });
+          if (!hasSelector(t)) return toolError('BAD_ARGS', 'adb_ui tap needs at least one of text, desc, id, or className', {}, 'identify the element with text/desc/id/className; run adb_ui dump first to see the tree');
+          const nodes = await dumpUi(serial, timeoutMs);
+          const found = findUiNodes(nodes, t);
+          if (found.length === 0) {
+            const hints = nodes.filter((n) => n.clickable && (n.text || n.desc)).slice(0, 12).map((n) => (n.text || n.desc));
+            return toolError('BAD_ARGS', `no element matches the selector on ${serial}`, { selector: t }, `pick one of the on-screen controls: ${hints.join(' | ') || 'no labelled controls found — the screen may be animating or secure; retry after adb_screen screencap confirms the state'}`);
+          }
+          const clickableFirst = [...found].sort((a, b) => Number(b.clickable) - Number(a.clickable));
+          const chosen = index !== undefined ? found[index] : clickableFirst[0];
+          if (!chosen) return toolError('BAD_ARGS', `index ${index} is out of range: ${found.length} match(es)`, { index, count: found.length });
+          await inputTap(serial, chosen.centerX, chosen.centerY, timeoutMs);
+          return toolText(
+            `tapped ${chosen.className.split('.').pop()} at [${chosen.centerX},${chosen.centerY}] on ${serial}${chosen.text ? ` text="${chosen.text}"` : ''}${chosen.desc ? ` desc="${chosen.desc}"` : ''}${found.length > 1 ? ` (${found.length} matched, tapped ${index ?? 'first-clickable'})` : ''}`,
+            { serial, center: [chosen.centerX, chosen.centerY], matched: found.length, node: summarize(chosen) },
+          );
+        },
+      }),
+      p.actionMember({
+        actions: ['set_text'],
+        fields: {
+          serial: serialArg,
+          text: z.string().min(1).optional(),
+          desc: z.string().min(1).optional(),
+          id: z.string().min(1).optional(),
+          className: z.string().min(1).optional(),
+          contains: z.boolean().default(true),
+          value: z.string().min(1).describe('text to type into the focused field ([A-Za-z0-9 ._-] only)'),
+          timeoutMs: z.number().int().min(1000).max(60000).default(20000),
+        },
+        run: async ({ serial, text, desc, id, className, contains, value, timeoutMs }) => {
+          const t = targetFrom({ text, desc, id, className, contains });
+          if (!hasSelector(t)) return toolError('BAD_ARGS', 'adb_ui set_text needs a selector for the field', {}, 'identify the input field with text/desc/id/className');
+          const nodes = await dumpUi(serial, timeoutMs);
+          const found = findUiNodes(nodes, t);
+          if (found.length === 0) return toolError('BAD_ARGS', `no field matches the selector on ${serial}`, { selector: t }, 'run adb_ui dump to find the input node, then retry');
+          await setTextField(serial, found[0], value, timeoutMs);
+          return toolText(`typed ${value.length} chars into ${found[0].className.split('.').pop()} on ${serial} (appended)`, { serial, node: summarize(found[0]), typed: value.length });
+        },
+      }),
+    ],
   );
 
-  p.define(
-    'adb_current_app',
-    'Report the foreground package and activity (browser "get url/title" equivalent) via dumpsys window mCurrentFocus — use it to confirm where you are before/after a navigation.',
-    { serial: serialArg, timeoutMs: tm15 },
-    async ({ serial, timeoutMs }) => {
-      const app = await currentApp(serial, timeoutMs);
-      return toolText(`${serial} foreground: ${app.package ?? 'unknown'}/${app.activity ?? '?'}`, { serial, package: app.package, activity: app.activity, focus: app.focus });
-    },
+  p.registerActionTool(
+    'adb_files',
+    'Device filesystem access: ls — list a device directory (name/type/size/mode/mtime entries; parses ls -l; absolute device path, e.g. /sdcard/DCIM/Camera); pull — copy a file FROM the device to an absolute local path (streamed via adb pull; verifies the local file afterwards; refuses an existing localPath unless overwrite:true); push — copy a local file TO the device (streamed via adb push; requires an existing absolute localPath and an absolute device remotePath). push changes the device and requires the intent description.',
+    [
+      p.actionMember({
+        actions: ['ls'],
+        fields: { serial: serialArg, remotePath: z.string().min(1), timeoutMs: tm15 },
+        run: async ({ serial, remotePath, timeoutMs }) => {
+          const entries = await listDir(serial, remotePath, timeoutMs);
+          return toolText(`${entries.length} entr(y|ies) in ${remotePath}:\n` + entries.map((e) => `${e.type}  ${String(e.size).padStart(10)}B  ${e.mtime}  ${e.name}`).join('\n'), { serial, remotePath, count: entries.length, entries });
+        },
+      }),
+      p.actionMember({
+        actions: ['pull'],
+        fields: { serial: serialArg, remotePath: z.string().min(1), localPath: z.string().min(1), overwrite: z.boolean().optional().describe('Replace the file if it already exists (default false)'), timeoutMs: z.number().int().min(1000).max(600000).default(60000) },
+        run: async ({ serial, remotePath, localPath, overwrite, timeoutMs }) => {
+          requireAbsolute(localPath, 'localPath');
+          if (overwrite !== true && existsSync(localPath)) {
+            throw new ControlError('BAD_ARGS', `Local destination already exists: ${localPath}. Pass overwrite:true to replace it.`, { localPath });
+          }
+          const r = await pullFile(serial, remotePath, localPath, timeoutMs);
+          return toolText(`pulled ${remotePath} -> ${localPath} (${r.bytes} bytes)`, { serial, remotePath, localPath, bytes: r.bytes });
+        },
+      }),
+      p.actionMember({
+        actions: ['push'],
+        fields: { serial: serialArg, localPath: z.string().min(1), remotePath: z.string().min(1), timeoutMs: z.number().int().min(1000).max(600000).default(60000) },
+        requiresDescription: ['push'],
+        run: async ({ serial, localPath, remotePath, timeoutMs }) => {
+          requireAbsolute(localPath, 'localPath');
+          const r = await pushFile(serial, localPath, remotePath, timeoutMs);
+          return toolText(`pushed ${localPath} -> ${remotePath} (${r.bytes} bytes)`, { serial, localPath, remotePath, bytes: r.bytes });
+        },
+      }),
+    ],
   );
 
-  p.define(
-    'adb_open_app',
-    'Launch an installed app by package via the launcher intent (monkey), which cannot be MIME-hijacked. Verifies the launch and returns the app output.',
-    { serial: serialArg, package: z.string().min(1), timeoutMs: tm15 },
-    async ({ serial, package: pkg, timeoutMs }) => {
-      const r = await launchApp(serial, pkg, timeoutMs);
-      if (!r.ok) return toolError('REMOTE_ERROR', `launch of ${pkg} did not confirm: ${r.output.slice(0, 200)}`, { package: pkg, output: r.output }, 'confirm the package is installed with adb_apps and that it has a launcher activity');
-      return toolText(`launched ${pkg} on ${serial}`, { serial, package: pkg, output: r.output });
-    },
+  p.registerActionTool(
+    'adb_screen',
+    'Screen capture and recording to absolute local paths: screencap — capture the device screen to a PNG (screencap -p streamed via exec-out; validates the PNG signature AND the trailing IEND chunk before writing; refuses an existing outputPath unless overwrite:true); screenrecord — a bounded silent video clip (max 180s/run) to an MP4. Honest limits: Android screenrecord captures NO audio, and live streaming needs a scrcpy bridge, which this server does not provide.',
+    [
+      p.actionMember({
+        actions: ['screencap'],
+        fields: { serial: serialArg, outputPath: z.string().min(1), overwrite: z.boolean().optional().describe('Replace the file if it already exists (default false)'), timeoutMs: tm15 },
+        run: async ({ serial, outputPath, overwrite, timeoutMs }) => {
+          requireAbsolute(outputPath, 'outputPath');
+          if (overwrite !== true && existsSync(outputPath)) {
+            throw new ControlError('BAD_ARGS', `Output already exists: ${outputPath}. Pass overwrite:true to replace it.`, { outputPath });
+          }
+          const png = await screencapPng(serial, timeoutMs);
+          writeFileSync(outputPath, png);
+          return toolText(`wrote ${png.length} bytes of PNG to ${outputPath}`, { serial, outputPath, bytes: png.length });
+        },
+      }),
+      p.actionMember({
+        actions: ['screenrecord'],
+        fields: { serial: serialArg, outputPath: z.string().min(1), durationMs: z.number().int().min(500).max(180000).default(5000), bitRateMbps: z.number().int().min(1).max(60).default(4), timeoutMs: z.number().int().min(3000).max(240000).default(30000) },
+        run: async ({ serial, outputPath, durationMs, bitRateMbps, timeoutMs }) => {
+          requireAbsolute(outputPath, 'outputPath');
+          const eff = Math.min(240000, Math.max(timeoutMs, durationMs + 30000));
+          const r = await recordScreen(serial, outputPath, durationMs, bitRateMbps, eff);
+          return toolText(`recorded ${r.durationMs}ms clip -> ${r.localPath} (${r.bytes} bytes) — ${r.note}`, { serial, outputPath, bytes: r.bytes, durationMs: r.durationMs, note: r.note });
+        },
+      }),
+    ],
   );
 
-  p.define(
-    'adb_open_url',
-    'Open an http(s) URL (browser "goto" equivalent). Only http(s) is accepted, and browserPackage pins the handler so a rogue MIME registration cannot swallow the link.',
-    { serial: serialArg, url: z.string().min(4), browserPackage: z.string().min(1).optional(), timeoutMs: tm15 },
-    async ({ serial, url, browserPackage, timeoutMs }) => {
-      const r = await openUrl(serial, url, browserPackage, timeoutMs);
-      if (!r.ok) return toolError('REMOTE_ERROR', `adb_open_url ${url.slice(0, 80)} did not confirm: ${r.output.slice(0, 200)}`, { url: url.slice(0, 80), output: r.output }, browserPackage ? 'the browserPackage may not handle VIEW — try without it or check adb_apps' : 'pass browserPackage (e.g. com.android.chrome) to pin a handler');
-      return toolText(`opened ${url.slice(0, 80)} on ${serial}${browserPackage ? ` via ${browserPackage}` : ''}`, { serial, url, browserPackage: browserPackage ?? null, output: r.output });
-    },
-  );
-
-  p.define(
-    'adb_ls',
-    'List a device directory (filesystem access) into name/type/size/mode/mtime entries — parses ls -l. Absolute device path (e.g. /sdcard/DCIM/Camera).',
-    { serial: serialArg, remotePath: z.string().min(1), timeoutMs: tm15 },
-    async ({ serial, remotePath, timeoutMs }) => {
-      const entries = await listDir(serial, remotePath, timeoutMs);
-      return toolText(`${entries.length} entr(y|ies) in ${remotePath}:\n` + entries.map((e) => `${e.type}  ${String(e.size).padStart(10)}B  ${e.mtime}  ${e.name}`).join('\n'), { serial, remotePath, count: entries.length, entries });
-    },
-  );
-
-  p.define(
-    'adb_pull',
-    'Copy a file FROM the device to an absolute local path (streamed via adb pull; verifies the local file afterwards). Refuses an existing localPath unless overwrite:true.',
-    { serial: serialArg, remotePath: z.string().min(1), localPath: z.string().min(1), overwrite: z.boolean().optional().describe('Replace the file if it already exists (default false)'), timeoutMs: z.number().int().min(1000).max(600000).default(60000) },
-    async ({ serial, remotePath, localPath, overwrite, timeoutMs }) => {
-      requireAbsolute(localPath, 'localPath');
-      if (overwrite !== true && existsSync(localPath)) {
-        throw new ControlError('BAD_ARGS', `Local destination already exists: ${localPath}. Pass overwrite:true to replace it.`, { localPath });
-      }
-      const r = await pullFile(serial, remotePath, localPath, timeoutMs);
-      return toolText(`pulled ${remotePath} -> ${localPath} (${r.bytes} bytes)`, { serial, remotePath, localPath, bytes: r.bytes });
-    },
-  );
-
-  p.define(
-    'adb_push',
-    'Copy a local file TO the device (streamed via adb push). Requires an existing absolute localPath and an absolute device remotePath.',
-    { serial: serialArg, localPath: z.string().min(1), remotePath: z.string().min(1), timeoutMs: z.number().int().min(1000).max(600000).default(60000) },
-    async ({ serial, localPath, remotePath, timeoutMs }) => {
-      requireAbsolute(localPath, 'localPath');
-      const r = await pushFile(serial, localPath, remotePath, timeoutMs);
-      return toolText(`pushed ${localPath} -> ${remotePath} (${r.bytes} bytes)`, { serial, localPath, remotePath, bytes: r.bytes });
-    },
-  );
-
-  p.define(
-    'adb_apps',
-    'Inventory installed packages (app inventory). scope: all | system | third_party.',
-    { serial: serialArg, scope: z.enum(['all', 'system', 'third_party']).default('all'), timeoutMs: tm15 },
-    async ({ serial, scope, timeoutMs }) => {
-      const pkgs = await listApps(serial, scope as AppsScope, timeoutMs);
-      return toolText(`${pkgs.length} ${scope} package(s) on ${serial}:\n` + pkgs.join('\n'), { serial, scope, count: pkgs.length, packages: pkgs });
-    },
-  );
-
-  p.define(
-    'adb_settings',
-    'Read (no value) or write (with value) an Android settings key in the system|secure|global namespace. A write reads the value back and returns both, so success is measured, not assumed.',
-    { serial: serialArg, namespace: z.enum(['system', 'secure', 'global']), key: z.string().min(1), value: z.string().optional(), timeoutMs: tm15 },
-    async ({ serial, namespace, key, value, timeoutMs }) => {
-      if (value === undefined) {
-        const v = await getSetting(serial, namespace as SettingsNs, key, timeoutMs);
-        return toolText(`${namespace}/${key} = ${v === null ? '(unset)' : v}`, { serial, namespace, key, value: v });
-      }
-      const r = await putSetting(serial, namespace as SettingsNs, key, value, timeoutMs);
-      return toolText(`settings put ${namespace}/${key}: wrote "${r.written}", read-back "${r.readBack}"`, { serial, namespace, key, written: r.written, readBack: r.readBack, matched: r.readBack === r.written });
-    },
-  );
-
-  p.define(
+  p.registerActionTool(
     'adb_media',
-    'Control the active media session (audio playback): play, pause, play-pause, next, previous, stop, rewind, fast-forward, volume_up/down/mute. Uses cmd media_session dispatch (routes to the live session) with a keyevent fallback, then returns the resulting now-playing state.',
-    { serial: serialArg, action: z.enum(['play', 'pause', 'play-pause', 'next', 'previous', 'stop', 'rewind', 'fast-forward', 'volume_up', 'volume_down', 'mute']), timeoutMs: tm15 },
-    async ({ serial, action, timeoutMs }) => {
-      const r = await mediaControl(serial, action, timeoutMs);
-      return toolText(`media ${action} on ${serial} via ${r.via}; now ${r.nowPlaying.active ? 'PLAYING' : 'not playing'}${r.nowPlaying.title ? `: ${r.nowPlaying.title}` : ''}`, { serial, action, via: r.via, nowPlaying: r.nowPlaying });
-    },
-  );
-
-  p.define(
-    'adb_media_state',
-    'Read the device media session: whether something is playing and its state/title/artist/package (best-effort; formats vary by OEM).',
-    { serial: serialArg, timeoutMs: tm15 },
-    async ({ serial, timeoutMs }) => {
-      const np = await nowPlaying(serial, timeoutMs);
-      return toolText(np.active ? `playing${np.title ? `: ${np.title}` : ''}${np.artist ? ` — ${np.artist}` : ''}${np.package ? ` (${np.package})` : ''}` : `no active media session on ${serial}`, { serial, ...np });
-    },
-  );
-
-  p.define(
-    'adb_screenrecord',
-    'Record a bounded silent video clip of the screen (screenrecord, max 180s/run) to an absolute local MP4 path. Honest: Android screenrecord captures NO audio; live streaming needs a scrcpy bridge, which this tool does not provide.',
-    { serial: serialArg, outputPath: z.string().min(1), durationMs: z.number().int().min(500).max(180000).default(5000), bitRateMbps: z.number().int().min(1).max(60).default(4), timeoutMs: z.number().int().min(3000).max(240000).default(30000) },
-    async ({ serial, outputPath, durationMs, bitRateMbps, timeoutMs }) => {
-      requireAbsolute(outputPath, 'outputPath');
-      const eff = Math.min(240000, Math.max(timeoutMs, durationMs + 30000));
-      const r = await recordScreen(serial, outputPath, durationMs, bitRateMbps, eff);
-      return toolText(`recorded ${r.durationMs}ms clip -> ${r.localPath} (${r.bytes} bytes) — ${r.note}`, { serial, outputPath, bytes: r.bytes, durationMs: r.durationMs, note: r.note });
-    },
-  );
-
-  p.define(
-    'adb_preset',
-    'Run a common one-shot device action so operators need not memorise key codes or shell incantations: home, back, recents, notification_shade, quick_settings, collapse_shade, camera_rear, camera_front. camera_front opens the camera and performs the selector-driven flip to the front lens, re-reading the hierarchy to CONFIRM it (not assume).',
-    { serial: serialArg, preset: z.enum(UI_PRESETS), timeoutMs: z.number().int().min(1000).max(60000).default(20000) },
-    async ({ serial, preset, timeoutMs }) => {
-      const r = await runUiPreset(serial, preset as UiPreset, timeoutMs);
-      if (!r.ok) return toolError('REMOTE_ERROR', `preset "${preset}" ran but was not verified: ${r.detail}`, { preset, observed: r.observed }, 'capture adb_screencap or adb_ui_dump to see the real on-screen state before retrying');
-      return toolText(`preset ${preset}: ${r.detail}${r.observed ? ` — ${r.observed}` : ''}`, { serial, ...r });
-    },
-  );
-
-  // ------------------------------------------------------------ power ops --
+    'Control the active media session (audio playback) — cmd media_session dispatch routes to the live session with a keyevent fallback, and every control returns the resulting now-playing state: play, pause, play-pause, next, previous, stop, rewind, fast-forward, volume_up, volume_down, mute. The state action reads the session (whether something is playing and its state/title/artist/package — best-effort; formats vary by OEM).',
+    [
+      p.actionMember({
+        // Same 11-value action enum the old adb_media exposed in one flat
+        // schema — kept verbatim; the parameters are shared, so one branch.
+        actions: ['play', 'pause', 'play-pause', 'next', 'previous', 'stop', 'rewind', 'fast-forward', 'volume_up', 'volume_down', 'mute'],
+        fields: { serial: serialArg, timeoutMs: tm15 },
+        run: async ({ action, serial, timeoutMs }) => {
+          const r = await mediaControl(serial, action, timeoutMs);
+          return toolText(`media ${action} on ${serial} via ${r.via}; now ${r.nowPlaying.active ? 'PLAYING' : 'not playing'}${r.nowPlaying.title ? `: ${r.nowPlaying.title}` : ''}`, { serial, action, via: r.via, nowPlaying: r.nowPlaying });
+        },
+      }),
+      p.actionMember({
+        actions: ['state'],
+        fields: { serial: serialArg, timeoutMs: tm15 },
+        run: async ({ serial, timeoutMs }) => {
+          const np = await nowPlaying(serial, timeoutMs);
+          return toolText(np.active ? `playing${np.title ? `: ${np.title}` : ''}${np.artist ? ` — ${np.artist}` : ''}${np.package ? ` (${np.package})` : ''}` : `no active media session on ${serial}`, { serial, ...np });
+        },
+      }),
+    ],
+  );  // ------------------------------------------------------------ power ops --
   const powerShape = {
     action: z.enum(['reboot', 'shutdown']).describe('reboot = the box comes back up; shutdown = it stays off until reached on site or woken'),
     host: z.string().optional(),

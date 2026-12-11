@@ -25,7 +25,7 @@ export interface AdbBinResolution {
   // What to spawn: an absolute path, or the bare 'adb' meaning "resolve via PATH".
   bin: string;
   source: 'env' | 'sdk' | 'path';
-  // Every absolute candidate probed, in order. Surfaced honestly so adb_status
+  // Every absolute candidate probed, in order. Surfaced honestly so adb_device status
   // can show what was looked for even when nothing was found.
   checked: string[];
 }

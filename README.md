@@ -58,7 +58,7 @@ backslash sequences, not the original bytes - a corrupted-but-visible write
 beats an invisible reordering - and `file_patch` fails to *match* (and
 therefore refuses) when an `oldString` carries escapes that are not literally
 in the file. For byte-exact work use `file_download`/`file_upload`, which
-stream and never decode; `adb_pull`/`adb_push` are byte-exact the same way.
+stream and never decode; `adb_files` pull/push are byte-exact the same way.
 
 | code | when it is raised |
 |------|-------------------|
@@ -98,9 +98,9 @@ Nothing is asserted that was not observed:
   (`net_probe`, `wol_wake`, `arp_table`, `cdp_discover`) and the
   adb tools keep working with no config at all.
 
-## Tools (67)
+## Tools (49)
 
-*Count = the registered tool surface: `p.define` + `p.noArgs` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
+*Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
 **Host discovery**
 - `host_list` — the sticky host registry (name, addresses, os, observed identity
@@ -211,38 +211,47 @@ tools refuse rather than guess which session to drive.
 **Android** (`adb`) — these mirror the browser-control model (*snapshot → find →
 click-by-target → verify*) so the same muscle memory drives a real device, and
 every screen action targets parsed `uiautomator` nodes rather than guessed
-pixels.
-- `adb_status` — is `adb` there, which version, which devices (honestly
-  `available: false` when the CLI is not installed).
-- Core — `adb_exec` (shell), `adb_screencap` (PNG signature **and** trailing IEND
-  required), `adb_tap`, `adb_swipe`, `adb_type` (`[A-Za-z0-9 ._-]`, spaces as
-  `%s`), `adb_key` (named keys `home`/`back`/`recents`/`media_*`/`dpad_*` or a
-  numeric code), `adb_root` (a device refusing root is reported, not hidden).
-- UI control — `adb_ui_dump` (structured element tree), `adb_ui_find` (by text /
-  content-desc / resource-id / class), `adb_ui_tap` (tap a node **by selector**,
-  self-correcting versus coordinate guessing), `adb_ui_set_text` (focus-by-
-  selector + type; appends and cannot reliably clear — stated, not hidden).
-- Navigation — `adb_current_app` (foreground package/activity), `adb_open_app`
-  (launch by package), `adb_open_url` (http(s) only; `browserPackage` pins the
-  handler so a rogue MIME registration cannot hijack the link).
-- Presets — `adb_preset`: `home`, `back`, `recents`, `notification_shade`,
-  `quick_settings`, `collapse_shade`, `camera_rear`, `camera_front` (the last
-  opens the camera and performs the selector flip, then re-reads the hierarchy to
-  **confirm** it landed rather than assuming it did).
-- Files — `adb_ls`, `adb_pull`, `adb_push` (streamed; the local file is verified
+pixels. The 25 single-action tools consolidated into 7 action tools sharing one
+schema shape: `{ description?, args: { action, ... } }`, where `description` is
+the operator-facing intent line — optional in the schema, **required for the
+state-changing actions** (`adb_device root`, `adb_device settings`,
+`adb_files push`): a call without it is refused before anything runs. Every
+action keeps its former parameters, description substance, and result shape.
+- `adb_device` — device state, inventory, and control: `status` (is `adb`
+  there, which version, which devices — honestly `available: false` when the
+  CLI is not installed), `state` (a compact health snapshot: battery
+  level/status/plugged/temperature, wakefulness + screen/doze state, airplane
+  mode, brightness, free space on `/data` — each section read independently,
+  and one the dump cannot yield is `null` and listed as unavailable, never
+  guessed), `current_app` (foreground package/activity), `root` (a device
+  refusing root is reported, not hidden), `apps` (all | system | third_party),
+  `open_app` (launch by package), `open_url` (http(s) only; `browserPackage`
+  pins the handler so a rogue MIME registration cannot hijack the link),
+  `settings` (get/put `system|secure|global`; a put **reads the value back**
+  and reports whether it matched the write), `key` (named keys
+  `home`/`back`/`recents`/`media_*`/`dpad_*` or a numeric code), and `preset`
+  (`home`, `back`, `recents`, `notification_shade`, `quick_settings`,
+  `collapse_shade`, `camera_rear`, `camera_front` — the last opens the camera
+  and performs the selector flip, then re-reads the hierarchy to **confirm** it
+  landed rather than assuming it did).
+- `adb_input` — `tap`, `swipe`, `type` (`[A-Za-z0-9 ._-]`, spaces as `%s`).
+- `adb_ui` — `dump` (structured element tree), `find` (by text / content-desc /
+  resource-id / class), `tap` (tap a node **by selector**, self-correcting
+  versus coordinate guessing), `set_text` (focus-by-selector + type; appends
+  and cannot reliably clear — stated, not hidden).
+- `adb_files` — `ls`, `pull`, `push` (streamed; the local file is verified
   after a pull).
-- Inventory & settings — `adb_apps` (all | system | third_party), `adb_settings`
-  (get/put `system|secure|global`; a put **reads the value back** and reports
-  whether it matched the write).
-- Media & video — `adb_media` (control the active session via
-  `cmd media_session dispatch` with a keyevent fallback), `adb_media_state`
-  (now-playing, best-effort), `adb_screenrecord` (bounded silent clip, ≤180 s).
-  Honest limits: `screenrecord` captures **no audio** on Android, and live video
-  streaming needs a scrcpy bridge — neither is claimed.
-- Device state — `adb_device_state`: a compact health snapshot (battery level/status/
-  plugged/temperature, wakefulness + screen/doze state, airplane mode, brightness, and
-  free space on `/data`) in one call; each section is read independently, and one the
-  dump cannot yield is `null` and listed as unavailable, never guessed.
+- `adb_screen` — `screencap` (PNG signature **and** trailing IEND required),
+  `screenrecord` (bounded silent clip, ≤180 s). Honest limits: `screenrecord`
+  captures **no audio** on Android, and live video streaming needs a scrcpy
+  bridge — neither is claimed.
+- `adb_media` — `play` / `pause` / `play-pause` / `next` / `previous` / `stop` /
+  `rewind` / `fast-forward` / `volume_up` / `volume_down` / `mute` control the
+  active session via `cmd media_session dispatch` with a keyevent fallback;
+  `state` reads now-playing (best-effort).
+- `adb_exec` — shell on the device, kept **standalone** rather than folded into
+  another tool: a command-executing surface is the one surface that should not
+  hide as a branch of a multi-action tool.
 
 > The Windows-desktop browser-equivalent — a real UIAutomation element tree over
 > RDP instead of blind `rdp_click x,y` — is deliberate future work; the Android
@@ -304,7 +313,7 @@ pixels.
 
 ```
 src/index.ts            stdio MCP server (stdout is JSON-RPC only; stderr is the log)
-src/tools/registry.ts   the 67 tools + the audited pipeline: zod -> safety gate -> transport
+src/tools/registry.ts   the 49 tools + the audited pipeline: zod -> safety gate -> transport
 src/config/             TOML config: schema (zod, .strict()), loader, secret resolution
 src/transports/ssh.ts       ssh2 exec, persistent shell sessions (in-band sentinel), SFTP streaming
 src/transports/fileops.ts   pure file-management builders/parsers (find+grep, PowerShell, patch) — no transport
@@ -387,7 +396,7 @@ proof this server can open a session — as above that path is not implemented, 
 `host_status` is a network/policy report, never a "RDP works" claim.
 
 **ADB** — `adb` is invoked as argv arrays, never through `cmd.exe`. A missing binary
-is `adb_status → available: false` and `CAPABILITY_UNAVAILABLE` on the operations
+is `adb_device status → available: false` and `CAPABILITY_UNAVAILABLE` on the operations
 that need it; screencaps that lack a PNG signature or the trailing IEND chunk are
 rejected instead of written as unopenable files; a killed child keeps its partial
 output and reports the signal. UI tools parse `uiautomator` XML into a node tree so
@@ -537,7 +546,7 @@ transport; set a password or change NLA from the console.
   registers koffi struct type descriptors for the bridge (e.g. `msrdpex.ts`), but no
   target DLL is touched until a call needs one — that is what the lazy-FFI invariant
   protects.
-- **adb is optional.** Absent, `adb_status` answers `available: false` with the
+- **adb is optional.** Absent, `adb_device status` answers `available: false` with the
   reason and the adb tools answer `CAPABILITY_UNAVAILABLE`; nothing else is affected.
 - Local networking tools shell out to Windows built-ins (`ping.exe`, `arp.exe`,
   `cmdkey.exe`, `powershell`); `cdp_discover` additionally needs an elevated
@@ -636,7 +645,7 @@ is refused outright — powering the control origin takes the server and every
 transport with it.
 
 Everything that can destroy data asks first: transfers refuse an existing destination
-on either end without `overwrite: true`; `adb_type` refuses anything outside
+on either end without `overwrite: true`; `adb_input` type refuses anything outside
 `[A-Za-z0-9 ._-]` so no control character reaches a shell; the destination pre-check
 quotes a POSIX remote path with POSIX escaping, so `/tmp/$(reboot)` is matched as a
 literal filename rather than executed (SFTP paths never go through a shell at all); a

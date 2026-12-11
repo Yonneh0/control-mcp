@@ -7,7 +7,7 @@ import { resolveAdbBin, type AdbBinResolution } from './adbPath.js';
 // One shared hint for every adb-missing path, so an operator is told exactly how
 // to fix it rather than only that adb "is not installed".
 const ADB_INSTALL_HINT =
-  'install Android platform-tools and put it on PATH, or set CONTROL_MCP_ADB_PATH to the adb binary; run adb_status to see which path control-mcp resolved';
+  'install Android platform-tools and put it on PATH, or set CONTROL_MCP_ADB_PATH to the adb binary; run adb_device status to see which path control-mcp resolved';
 
 export interface AdbDevice {
   serial: string;
@@ -89,7 +89,7 @@ function adbBin(): AdbBinResolution {
   if (!cachedAdbBin) cachedAdbBin = resolveAdbBin();
   return cachedAdbBin;
 }
-// Exposed for adb_status: the concrete binary + how it was found + what was probed.
+// Exposed for adb_device status: the concrete binary + how it was found + what was probed.
 export function adbBinInfo(): AdbBinResolution {
   return adbBin();
 }
@@ -366,7 +366,7 @@ function needCoordinates(name: string, values: number[]): void {
 }
 
 function needDuration(durationMs: number): void {
-  // Mirror the public adb_swipe schema bound (1..60000). An unbounded value is
+  // Mirror the public adb_input swipe schema bound (1..60000). An unbounded value is
   // not a typo we can honour: the device keeps swiping long after the local adb
   // client has been killed at timeoutMs, so the refusal belongs here.
   if (!Number.isSafeInteger(durationMs) || durationMs < 1 || durationMs > 60000) {
@@ -413,7 +413,7 @@ export async function inputText(serial: string, text: string, timeoutMs = 15000)
       'BAD_ARGS',
       'input text must stay within [A-Za-z0-9 ._-]; control characters are refused',
       { text },
-      'special characters cannot be typed by `input text` safely: send them with adb_key (e.g. delete, tab) or omit them',
+      'special characters cannot be typed by `input text` safely: send them with adb_device key (e.g. delete, tab) or omit them',
     );
   }
   await runInput(serial, `input text ${text.replace(/ /g, '%s')}`, 'input text', timeoutMs);
@@ -585,7 +585,7 @@ export async function dumpUi(serial: string, timeoutMs = 20000): Promise<UiNode[
       'REMOTE_ERROR',
       `uiautomator produced no hierarchy: ${(r.stdout + ' ' + r.stderr).trim().slice(0, 200) || 'empty'}`,
       { serial },
-      'the UI may still be animating or a secure screen blocks capture — wait and retry, or use adb_screencap to see the state',
+      'the UI may still be animating or a secure screen blocks capture — wait and retry, or use adb_screen screencap to see the state',
     );
   }
   const nodes = parseUiHierarchy(r.stdout.slice(start));
@@ -666,7 +666,7 @@ export async function tapNode(serial: string, node: UiNode, timeoutMs = 15000): 
 // Browser-mcp "fill" equivalent: focus a field by tapping it, then type.
 // Honest limitation: `input text` APPENDS to the focused field; it cannot
 // reliably select-all across OEM keyboards, so callers wanting a clean value
-// should clear the field first (e.g. via adb_key dpad/backspace) or use a
+// should clear the field first (e.g. via adb_device key dpad/backspace) or use a
 // field that starts empty. This never silently claims a replace it did not do.
 export async function setTextField(
   serial: string,
@@ -678,9 +678,9 @@ export async function setTextField(
   if (!INPUT_SAFE.test(text)) {
     throw new ControlError(
       'BAD_ARGS',
-      'field text must stay within [A-Za-z0-9 ._-]; use adb_key for special characters',
+      'field text must stay within [A-Za-z0-9 ._-]; use adb_device key for special characters',
       { text },
-      'characters outside [A-Za-z0-9 ._-] cannot be typed into the field: use adb_key for them or strip them from the value',
+      'characters outside [A-Za-z0-9 ._-] cannot be typed into the field: use adb_device key for them or strip them from the value',
     );
   }
   await inputTap(serial, node.centerX, node.centerY, timeoutMs);
@@ -751,7 +751,7 @@ export async function openUrl(serial: string, url: string, browserPackage?: stri
     );
   }
   if (!/^https?:\/\//i.test(url)) {
-    throw new ControlError('BAD_ARGS', 'only http(s) URLs are accepted by adb_open_url', { url: url.slice(0, 60) });
+    throw new ControlError('BAD_ARGS', 'only http(s) URLs are accepted by adb_device open_url', { url: url.slice(0, 60) });
   }
   // Quoted for the DEVICE shell: & ? = # $ ( ) ` | are data here, not syntax.
   // quoteShellArg keeps the whole URL a single word on the device's `am`.

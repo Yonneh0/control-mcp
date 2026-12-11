@@ -757,9 +757,9 @@ describe('config inline password reaches the transport without touching the stor
 });
 
 // D6 refusal guards, pinned as tests:
-//  * F5 - rdp_screenshot / adb_screencap / adb_pull must refuse an existing
-//    local destination unless overwrite:true (file_download's contract), and
-//    the refusal must leave the existing bytes untouched.
+//  * F5 - rdp_screenshot / adb_screen screencap / adb_files pull must refuse an
+//    existing local destination unless overwrite:true (file_download's
+//    contract), and the refusal must leave the existing bytes untouched.
 //  * F6 - net_probe and host_remember must reject a leading-dash address as
 //    BAD_ARGS before anything spawns or stores it.
 // Pattern follows test/net-probe-shape.test.ts: a fake MCP server captures
@@ -773,6 +773,22 @@ vi.mock('../src/transports/netprobe.js', async (importOriginal) => {
 });
 
 type Tool = { description: string; inputSchema: Record<string, any>; cb: (args: any) => Promise<any> };
+
+// The overwrite field lives at the top level of a raw-shape tool, or inside a
+// discriminated-union branch of a merged action tool ({description, args}).
+function overwriteFieldOf(schema: unknown): { parse: (v: unknown) => unknown } {
+  const s = schema as { shape?: Record<string, unknown> };
+  if (s.shape && 'args' in s.shape) {
+    const args = s.shape.args as { options?: unknown; _zod?: { def?: { options?: unknown } } };
+    const options = (args.options ?? args._zod?.def?.options) as Array<{ shape?: Record<string, unknown> }> | undefined;
+    for (const opt of options ?? []) {
+      const f = opt.shape?.overwrite as { parse: (v: unknown) => unknown } | undefined;
+      if (f) return f;
+    }
+    throw new Error('no union branch carries an overwrite field');
+  }
+  return (schema as { overwrite: { parse: (v: unknown) => unknown } }).overwrite;
+}
 
 describe('D6 refusal guards', () => {
   let tools: Map<string, Tool>;
@@ -807,16 +823,18 @@ describe('D6 refusal guards', () => {
     else process.env.CONTROL_MCP_HOSTS_PATH = prevHosts;
   });
 
-  const overwriteCases: Array<{ tool: string; args: Record<string, any>; pathArg: string }> = [
-    { tool: 'rdp_screenshot', args: { host: 'testbox', outputPath: '' }, pathArg: 'outputPath' },
-    { tool: 'adb_screencap', args: { serial: 'EMU', outputPath: '' }, pathArg: 'outputPath' },
-    { tool: 'adb_pull', args: { serial: 'EMU', remotePath: '/sdcard/x', localPath: '' }, pathArg: 'localPath' },
+  const overwriteCases: Array<{ tool: string; build: (target: string) => Record<string, any>; pathArg: string }> = [
+    { tool: 'rdp_screenshot', build: (t) => ({ host: 'testbox', outputPath: t }), pathArg: 'outputPath' },
+    // Merged action tools: the payload nests under args (lead ruling); the
+    // overwrite guard lives on the action member's schema.
+    { tool: 'adb_screen', build: (t) => ({ args: { action: 'screencap', serial: 'EMU', outputPath: t } }), pathArg: 'outputPath' },
+    { tool: 'adb_files', build: (t) => ({ args: { action: 'pull', serial: 'EMU', remotePath: '/sdcard/x', localPath: t } }), pathArg: 'localPath' },
   ];
   for (const c of overwriteCases) {
     it(`${c.tool} refuses an existing destination with BAD_ARGS and leaves the bytes untouched`, async () => {
       const target = join(dir, 'target.bin');
       writeFileSync(target, 'PRE-EXISTING');
-      const res = await tools.get(c.tool)!.cb({ ...c.args, [c.pathArg]: target });
+      const res = await tools.get(c.tool)!.cb(c.build(target));
       expect(res.isError).toBe(true);
       expect(res.structuredContent.code).toBe('BAD_ARGS');
       expect(res.structuredContent.message).toContain('overwrite:true');
@@ -826,10 +844,10 @@ describe('D6 refusal guards', () => {
     });
 
     it(`${c.tool} exposes overwrite as an optional boolean in the schema`, () => {
-      const shape = tools.get(c.tool)!.inputSchema;
-      expect(shape.overwrite.parse(undefined)).toBeUndefined();
-      expect(shape.overwrite.parse(true)).toBe(true);
-      expect(() => shape.overwrite.parse('yes')).toThrow();
+      const overwrite = overwriteFieldOf(tools.get(c.tool)!.inputSchema);
+      expect(overwrite.parse(undefined)).toBeUndefined();
+      expect(overwrite.parse(true)).toBe(true);
+      expect(() => overwrite.parse('yes')).toThrow();
     });
   }
 

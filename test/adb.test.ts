@@ -1517,7 +1517,7 @@ describe('dumpsys parser edges', () => {
 
 // listDevices must not fail open: a failed or incomplete `adb devices`
 // enumeration is not an empty device list. Before this guard, a dead adb
-// server, a kill, or a timeout surfaced to adb_status as "0 device(s)" -
+// server, a kill, or a timeout surfaced to adb_device status as "0 device(s)" -
 // an optimistic zero where the honest answer is "the enumeration failed".
 // The child_process stub mirrors test/adb-hardening.test.ts: no adb binary
 // and no device is ever touched.
