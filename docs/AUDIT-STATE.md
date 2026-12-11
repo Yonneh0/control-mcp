@@ -99,6 +99,7 @@ $env:CONTROL_MCP_DISABLE_MAIN='1'; & $N node_modules\vitest\vitest.mjs --run tes
 | **WIN_PATH** | `safety.ts` | Drive-root handling in the optional `WIN_PATH` prefix. **CLOSED this round** (auditor2) as a verified documented residual: `safety.ts:52-64` states the over-refusal ("a program at such a path whose arguments merely BEGIN with a sink verb … is refused") and why it is fail-safe per AGENTS.md. No code change warranted. |
 | **ADB-GATE** | `src/tools/registry.ts` `adb_exec` | **OPEN — recorded during the adb consolidation (auditor2), lead-ruled preserved.** `adb_exec` executes device shell commands WITHOUT the `safetyGate`. The gate is host-scoped by construction (it requires a `ResolvedHost` with `transport: 'ssh'` and `host.os`); an adb device is not an SSH host, so the existing gate cannot wrap it — a category difference, not an oversight. Preserving today's ungated behavior exactly was the consolidation ruling; changing it is a design decision, not a mechanical change: an adb-side ruleset (which device commands are sinks — `pm clear`? `input keyevent POWER`? `adb root`?) plus refusal tests would be needed. Follow-up if desired: enumerate adb sink commands and decide. |
 | **DRYRUN-FOLLOWUP** | merged action tools (`registerActionTool`) | **OPEN — recorded during the adb consolidation (auditor2), lead declined for now.** A `dryRun` mode was raised and declined at consolidation time (the `{description, args}` wrapper is its natural home — a sibling field). A dry-run is a behavior change deserving its own argument (what "executed but not applied" means per action, which actions qualify, how the refusal surfaces) — deliberately not folded into the merge. Recorded so it is not lost. |
+| **CONFIRM-1** | `win_security`, `win_maintenance`, `file_write`, `file_patch` | **OPEN by decision — recorded by the lead; gates deliberately left unchanged, and this blocks nothing.** `power_cycle` and `host_power` are the only tools requiring `confirm:"yes"`; refusing a firewall profile, disabling Defender real-time protection, opening an inbound port, `install`, and truncating a remote file (`file_write` with empty content) require none, and `overwrite:true` is a clobber guard, not an intent confirmation. Adding gates is a behaviour change to callers' automation, so it was not done unilaterally in the middle of a name-consolidation campaign. Invariant pinned meanwhile: `requiresDescription` is an intent LABEL and is never a confirmation — a merge must not let the description ratchet be read as, or substituted for, a confirm gate. |
 
 ## CLOSED — do not re-report without contradicting evidence
 
@@ -203,7 +204,12 @@ the real failure.
   (`install.cpp:508-556`: `ExecutionTimeLimit=PT0S`, battery flags false, `StartWhenAvailable=true`,
   `RestartOnFailure Interval=PT1M Count=999`, BootTrigger, `S-1-5-18`/HighestAvailable). Behaviour that
   differs between deployed and `HEAD` includes bare `/` at REALPATH, which HEAD **rejects**. **Redeploy
-  needs the operator's build** — there is no C++ toolchain in this environment, so do not attempt it.
+  needs a C++ toolchain that does not exist in this environment.** ps-sshd is part of *this* repo, so its
+  source changes land unverified-by-compilation and their commit messages say so. Scope, so this is never
+  quoted as a blocker: that constrains the ps-sshd subproject only. It does not gate, delay, or invalidate
+  any part of the MCP-server audit, which is TypeScript and fully verifiable here — nobody is required to
+  build or deploy anything for this work to be correct. The only consequence is that no claim may be made
+  about deployed binaries beyond what was measured of the build actually running.
   MSI's live task was corrected by hand to 4 of 5 settings (restart-on-failure **missing**) as a stopgap;
   that hand-fix survives `upgrade` (which never touches the task definition) but a fresh `install` reverts it.
 - **Why `Set-ScheduledTask` silently drops `RestartOnFailure`** — a mystery in one lane, documented at
