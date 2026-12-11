@@ -261,10 +261,16 @@ describe('plumbing pin: toolText and toolError route through the sanitizer', () 
       escaped: 1,
       crlfNormalized: 0,
     });
-    // The error path carries the marker as well.
+    // The error path carries the marker as well. Counting semantics: the
+    // marker SUMS both surfaces — the message's ESC appears in the text block
+    // AND in structuredContent.message, so one source character yields
+    // escaped: 2 (one alteration per surface). This used to read 1 (the old
+    // text-only count); the union is deliberate: a structured-only alteration
+    // can no longer hide behind a clean text block, and an altered result's
+    // count never under-reports.
     const err = toolError('BAD_ARGS', 'oops\x1b');
     expect((err.structuredContent as { sanitized?: unknown }).sanitized).toEqual({
-      escaped: 1,
+      escaped: 2,
       crlfNormalized: 0,
     });
     // Clean error: no marker.
@@ -272,6 +278,42 @@ describe('plumbing pin: toolText and toolError route through the sanitizer', () 
     expect(
       (errClean.structuredContent as Record<string, unknown> | undefined)?.sanitized,
     ).toBeUndefined();
+  });
+
+  it('S4b: marks alterations that live ONLY in structuredContent (clean text, dirty extra)', () => {
+    // The text block is clean but the caller's extra carries forbidden bytes
+    // (e.g. remote stderr echoed into a structured field). The marker must
+    // still fire: a programmatic consumer reading structuredContent must never
+    // receive altered data without disclosure. Lead review, post-1dcb2f1.
+    const r = toolText('clean output', { stderr: 'A\u001bB', n: 2 });
+    expect(r.content[0].text).toBe('clean output');
+    expect((r.structuredContent as Record<string, unknown>).stderr).toBe('A\\x1bB');
+    expect((r.structuredContent as { sanitized?: unknown }).sanitized).toEqual({
+      escaped: 1,
+      crlfNormalized: 0,
+    });
+    // Nested objects and arrays are counted across the whole tree.
+    const nested = toolText('ok', { detail: { why: 'x\u0000y', list: ['p\u200bq'] } });
+    expect((nested.structuredContent as { sanitized?: unknown }).sanitized).toEqual({
+      escaped: 2,
+      crlfNormalized: 0,
+    });
+    // Clean extra + clean text: still NO marker (clean results byte-identical).
+    const cleanExtra = toolText('ok', { why: 'plain' });
+    expect(cleanExtra.structuredContent).toEqual({ why: 'plain' });
+    // Same hole on the error path: clean message, dirty detail.
+    const err = toolError('REMOTE_ERROR', 'host refused', { stderr: 'line\x07one' });
+    expect(err.content[0].text).toContain('host refused');
+    expect((err.structuredContent as { sanitized?: unknown }).sanitized).toEqual({
+      escaped: 1,
+      crlfNormalized: 0,
+    });
+    // CRLF inside structuredContent counts too, with zero escapes.
+    const crlf = toolText('ok', { blob: 'a\r\nb' });
+    expect((crlf.structuredContent as { sanitized?: unknown }).sanitized).toEqual({
+      escaped: 0,
+      crlfNormalized: 1,
+    });
   });
 });
 

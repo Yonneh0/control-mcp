@@ -51,12 +51,13 @@
 // stream; they never decode) or match against raw bytes with exec.
 //
 // Known gaps (admitted, not hidden):
-//   - sanitizeUnknown does NOT attach a summary to nested strings: a forbidden
-//     character inside structuredContent is escaped silently, while only the
-//     text block carries the "[… escaped]" note. The text block is where a
-//     consumer reads the event, and escaped strings are self-evidently altered
-//     (the escapes are visible ASCII), but the disclosure is not repeated per
-//     nested string.
+//   - sanitizeUnknown does NOT attach a per-string summary to nested strings:
+//     a forbidden character inside structuredContent is escaped as visible
+//     ASCII, while only the text block carries the "[… escaped]" note. The
+//     result-level `sanitized` marker DOES cover structured alterations (the
+//     counts are the union of the text and structured surfaces), so altered
+//     structuredContent is never undisclosed — but the disclosure is not
+//     repeated inside each nested string.
 //   - RULING (deliberate, recorded): private-use areas (\p{Co}) are NOT
 //     escaped. They render visibly (no cursor movement, no reordering) and
 //     fonts have legitimate PUA glyphs (emoji PUA, corporate fonts), so
@@ -186,6 +187,43 @@ export function sanitizeText(input: string): SanitizeOutcome {
  *  exists so a pathological value cannot blow the stack. */
 const MAX_DEPTH = 64;
 
+/** Running tally of what a recursive pass changed. */
+interface SanitizeTally {
+  escaped: number;
+  crlfNormalized: number;
+}
+
+/** The recursive walker. `tally` is optional: sanitizeUnknown (the historical
+ *  entry point) ignores it, sanitizeUnknownReported accumulates through it. */
+function sanitizeUnknownInner(value: unknown, depth: number, tally?: SanitizeTally): unknown {
+  if (typeof value === 'string') {
+    const r = sanitizeText(value);
+    if (tally) {
+      tally.escaped += r.escapedCount;
+      tally.crlfNormalized += r.crlfNormalized;
+    }
+    return r.text;
+  }
+  if (depth >= MAX_DEPTH) return value;
+  if (Array.isArray(value)) return value.map((v) => sanitizeUnknownInner(v, depth + 1, tally));
+  if (value !== null && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value) as object | null;
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        const ck = sanitizeText(k);
+        if (tally) {
+          tally.escaped += ck.escapedCount;
+          tally.crlfNormalized += ck.crlfNormalized;
+        }
+        out[ck.text] = sanitizeUnknownInner(v, depth + 1, tally);
+      }
+      return out;
+    }
+  }
+  return value;
+}
+
 /** Recursively sanitize every string in a structured value (keys included —
  *  keys can originate from remote data too). Non-string leaves pass through
  *  untouched; arrays and plain objects are rebuilt, other objects (class
@@ -195,18 +233,26 @@ const MAX_DEPTH = 64;
  *  results are display/payload data, not an index, and collisions only occur
  *  when a key contained forbidden characters to begin with. */
 export function sanitizeUnknown(value: unknown, depth = 0): unknown {
-  if (typeof value === 'string') return sanitizeText(value).text;
-  if (depth >= MAX_DEPTH) return value;
-  if (Array.isArray(value)) return value.map((v) => sanitizeUnknown(v, depth + 1));
-  if (value !== null && typeof value === 'object') {
-    const proto = Object.getPrototypeOf(value) as object | null;
-    if (proto === Object.prototype || proto === null) {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[sanitizeText(k).text] = sanitizeUnknown(v, depth + 1);
-      }
-      return out;
-    }
-  }
-  return value;
+  return sanitizeUnknownInner(value, depth);
+}
+
+export interface SanitizeReport {
+  /** The sanitized value — same rebuild rules as sanitizeUnknown. */
+  value: unknown;
+  /** Forbidden codepoints escaped across the WHOLE tree (string values and
+   *  object keys). 0 when nothing was altered. */
+  escaped: number;
+  /** CRLF pairs normalised to LF across the whole tree. 0 when none. */
+  crlfNormalized: number;
+}
+
+/** sanitizeUnknown, but reporting what it changed, so a caller can disclose
+ *  the alteration on the surface a programmatic consumer reads. The funnel
+ *  (errors.ts) derives its `sanitized` marker from text OR structured with
+ *  this — remote bytes reaching structuredContent used to be escaped with no
+ *  marker at all when the text block happened to be clean. */
+export function sanitizeUnknownReported(value: unknown): SanitizeReport {
+  const tally: SanitizeTally = { escaped: 0, crlfNormalized: 0 };
+  const out = sanitizeUnknownInner(value, 0, tally);
+  return { value: out, escaped: tally.escaped, crlfNormalized: tally.crlfNormalized };
 }
