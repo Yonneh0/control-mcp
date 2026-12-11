@@ -225,10 +225,12 @@ function needServiceName(name: string): string {
   return name.replace(/'/g, "''");
 }
 
-// Services whose stop/restart would drop the transport the operator is riding:
-// sshd/ssh-agent carry the SSH path; TerminalService (RDP) and WinRM carry the
-// other remote paths that may host a control session. The registry handler
-// refuses stop/restart on these BEFORE running anything (start is harmless).
+// Services that carry the transport the operator is riding: sshd/ssh-agent carry
+// the SSH path; TerminalService (RDP) and WinRM carry the other remote paths that
+// may host a control session. The registry handler refuses stop/restart/start on
+// these BEFORE running anything — a control-path service is refused per service,
+// not per verb (start included; the generic safety regexes cover only literal
+// `Stop-Service <name>` shapes).
 export const SELF_SEVER_SERVICES: readonly string[] = ['sshd', 'ssh-agent', 'termservice', 'terminalservices', 'winrm'];
 
 export function isSelfSeverService(name: string): boolean {
@@ -288,10 +290,10 @@ export function serviceChangeCommand(name: string, action: 'start' | 'stop' | 'r
   return psCommand(
     `$ErrorActionPreference='Stop'
 $svc = @(Get-Service -Name '${esc}' | Where-Object { $_.Name -eq '${esc}' })
-if ($svc.Count -ne 1) { Write-Error "win_service: the ${action} target did not resolve to exactly one service by exact name (matched $($svc.Count)) - nothing was changed" }
+if ($svc.Count -ne 1) { Write-Error "win_maintenance: the ${action} target did not resolve to exactly one service by exact name (matched $($svc.Count)) - nothing was changed" }
 ${verb} -InputObject $svc[0]
 $rb = @(Get-Service -Name '${esc}' | Where-Object { $_.Name -eq '${esc}' })
-if ($rb.Count -ne 1) { Write-Error "win_service: ${action} ran but the service is not readable afterwards (matched $($rb.Count)) - read-back unverified" }
+if ($rb.Count -ne 1) { Write-Error "win_maintenance: ${action} ran but the service is not readable afterwards (matched $($rb.Count)) - read-back unverified" }
 $ci = @(Get-CimInstance Win32_Service -Property Name,StartMode | Where-Object { $_.Name -eq '${esc}' })
 [PSCustomObject]@{ Name = $rb[0].Name; DisplayName = $rb[0].DisplayName; Status = $rb[0].Status.ToString(); StartType = $(if ($ci.Count -gt 0) { $ci[0].StartMode } else { $null }) } | ConvertTo-Json -Compress`,
   );

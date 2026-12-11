@@ -38,7 +38,7 @@ import { purgeDue, type PurgeOutcome } from '../keys/purge.js';
 // When a PowerShell command run over ssh fails, stderr can carry the echoed
 // script, the CLIXML framing a redirected Write-Error produces, and the real
 // error text all at once. Slicing the first 200 chars then shows framing/echo and
-// buries the reason — e.g. win_service's "nothing was changed" guard sentence.
+// buries the reason — e.g. win_maintenance's "nothing was changed" guard sentence.
 // Prefer a line that names a known failure, else the last non-empty non-CLIXML
 // line; fall back to a leading slice only when stderr is nothing but framing.
 function psErrorReason(text: string, max = 240): string {
@@ -1047,194 +1047,201 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     if (h.os !== 'windows') throw new ControlError('CAPABILITY_UNAVAILABLE', `${h.name} is ${h.os}; these controls are Windows-only`, { host: h.name, os: h.os });
   };
 
-  p.define(
-    'win_firewall',
-    'Windows Firewall control over SSH PowerShell. action: status (all profiles), set_profile (name + enabled, reads state back), add_allow_rule (inbound Allow for a port; reads the rule back), remove_rule (idempotent, verified). Mutations need an elevated session token; effective privilege and the measured read-back are always reported.',
-    {
-      host: z.string().optional(),
-      action: z.enum(['status', 'set_profile', 'add_allow_rule', 'remove_rule']),
-      name: z.enum(['Domain', 'Private', 'Public']).optional().describe('profile for set_profile'),
-      enabled: z.boolean().optional().describe('target state for set_profile'),
-      ruleName: z.string().min(1).max(200).optional().describe('rule DisplayName for add_allow_rule / remove_rule'),
-      port: z.number().int().min(1).max(65535).optional(),
-      protocol: z.enum(['tcp', 'udp']).optional(),
-      timeoutMs: z.number().int().min(100).max(120000).default(30000),
-    },
-    async ({ host, action, name, enabled, ruleName, port, protocol, timeoutMs }) => {
-      const h = p.requireHost(host);
-      requireWindows(h);
-      if (action === 'status') {
-        const res = await p.runChecked(h, 'win_firewall', firewallStatusCommand(), timeoutMs);
-        if (res.code !== 0) return toolError('REMOTE_ERROR', `firewall status failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name });
-        const profiles = extractJson(res.stdout);
-        return toolText(`win_firewall ${h.name}: ${JSON.stringify(profiles ?? res.stdout.trim())}`, { host: h.name, profiles });
-      }
-      if (action === 'set_profile' && (name === undefined || enabled === undefined)) {
-        throw new ControlError('BAD_ARGS', 'set_profile needs name and enabled', { action });
-      }
-      if (action === 'add_allow_rule' && (!ruleName || port === undefined)) {
-        throw new ControlError('BAD_ARGS', 'add_allow_rule needs ruleName and port (protocol defaults to tcp)', { action });
-      }
-      if (action === 'remove_rule' && !ruleName) throw new ControlError('BAD_ARGS', 'remove_rule needs ruleName', { action });
-      const command =
-        action === 'set_profile' ? firewallSetProfileCommand(name as string, enabled as boolean)
-        : action === 'add_allow_rule' ? firewallAddRuleCommand(ruleName as string, port as number, protocol ?? 'tcp')
-        : firewallRemoveRuleCommand(ruleName as string);
-      const res = await p.runChecked(h, 'win_firewall', command, timeoutMs);
-      const privilege = await winPriv(h);
-      const readBack = res.stdout.trim().slice(0, 300);
-      if (res.code !== 0) {
-        return toolError('REMOTE_ERROR', `firewall ${action} failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — check the arguments' : 'this mutation needs an elevated session token on the target; a standard-integrity token cannot change the firewall, and the read-back above shows the unchanged state');
-      }
-      if (action === 'remove_rule') {
-        const rb = res.stdout.trim();
-        // The builder emits REMOVED or STILL_PRESENT. A zero exit with the rule
-        // still present is NOT a success — report it as failed, not success-shaped.
-        const removed = /REMOVED/.test(rb) && !/STILL_PRESENT/.test(rb);
-        if (!removed) {
-          return toolError('REMOTE_ERROR', `firewall remove_rule "${ruleName}" on ${h.name}: the rule is still present after Remove-NetFirewallRule (read-back: ${rb.slice(0, 120) || 'empty'})`, { host: h.name, action, removed: false, privilege }, 'the rule may live under a different DisplayName than the one matched, or the token could not delete it (a non-elevated token cannot); inspect win_firewall status first');
-        }
-        return toolText(`win_firewall remove_rule "${ruleName}" on ${h.name} [privilege: ${privilege}]: removed (verified absent)`, { host: h.name, action, removed: true, privilege });
-      }
-      return toolText(`win_firewall ${action} on ${h.name} [privilege: ${privilege}]; read-back: ${readBack}`, { host: h.name, action, privilege, result: extractJson(res.stdout), readBack });
-    },
+  p.registerActionTool(
+    'win_security',
+    'Windows Firewall and Defender control over SSH PowerShell. firewall actions: status_firewall (all profiles), set_profile (name + enabled, reads state back), add_allow_rule (inbound Allow for a port; reads the rule back), remove_rule (idempotent, verified). defender actions: status_defender (real-time / signature version / scan-overdue snapshot), realtime_set (on|off, reads the boolean back), signature_update (Update-MpSignature, reads the version back; scans are intentionally NOT started here — they run for minutes and would outlive a tool timeout). Mutations need an elevated session token; effective privilege and the measured read-back are always reported, so a success is always measured and a token that cannot elevate is reported, not hidden.',
+    [
+      p.actionMember({
+        actions: ['status_firewall', 'set_profile', 'add_allow_rule', 'remove_rule'],
+        requiresDescription: ['set_profile', 'add_allow_rule', 'remove_rule'],
+        fields: {
+          host: z.string().optional(),
+          name: z.enum(['Domain', 'Private', 'Public']).optional().describe('profile for set_profile'),
+          enabled: z.boolean().optional().describe('target state for set_profile'),
+          ruleName: z.string().min(1).max(200).optional().describe('rule DisplayName for add_allow_rule / remove_rule'),
+          port: z.number().int().min(1).max(65535).optional(),
+          protocol: z.enum(['tcp', 'udp']).optional(),
+          timeoutMs: z.number().int().min(100).max(120000).default(30000),
+        },
+        run: async ({ host, action, name, enabled, ruleName, port, protocol, timeoutMs }) => {
+          const h = p.requireHost(host);
+          requireWindows(h);
+          if (action === 'status_firewall') {
+            const res = await p.runChecked(h, 'win_security', firewallStatusCommand(), timeoutMs);
+            if (res.code !== 0) return toolError('REMOTE_ERROR', `firewall status failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name });
+            const profiles = extractJson(res.stdout);
+            return toolText(`win_security status_firewall ${h.name}: ${JSON.stringify(profiles ?? res.stdout.trim())}`, { host: h.name, profiles });
+          }
+          if (action === 'set_profile' && (name === undefined || enabled === undefined)) {
+            throw new ControlError('BAD_ARGS', 'set_profile needs name and enabled', { action });
+          }
+          if (action === 'add_allow_rule' && (!ruleName || port === undefined)) {
+            throw new ControlError('BAD_ARGS', 'add_allow_rule needs ruleName and port (protocol defaults to tcp)', { action });
+          }
+          if (action === 'remove_rule' && !ruleName) throw new ControlError('BAD_ARGS', 'remove_rule needs ruleName', { action });
+          const command =
+            action === 'set_profile' ? firewallSetProfileCommand(name as string, enabled as boolean)
+            : action === 'add_allow_rule' ? firewallAddRuleCommand(ruleName as string, port as number, protocol ?? 'tcp')
+            : firewallRemoveRuleCommand(ruleName as string);
+          const res = await p.runChecked(h, 'win_security', command, timeoutMs);
+          const privilege = await winPriv(h);
+          const readBack = res.stdout.trim().slice(0, 300);
+          if (res.code !== 0) {
+            return toolError('REMOTE_ERROR', `firewall ${action} failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — check the arguments' : 'this mutation needs an elevated session token on the target; a standard-integrity token cannot change the firewall, and the read-back above shows the unchanged state');
+          }
+          if (action === 'remove_rule') {
+            const rb = res.stdout.trim();
+            // The builder emits REMOVED or STILL_PRESENT. A zero exit with the rule
+            // still present is NOT a success — report it as failed, not success-shaped.
+            const removed = /REMOVED/.test(rb) && !/STILL_PRESENT/.test(rb);
+            if (!removed) {
+              return toolError('REMOTE_ERROR', `firewall remove_rule "${ruleName}" on ${h.name}: the rule is still present after Remove-NetFirewallRule (read-back: ${rb.slice(0, 120) || 'empty'})`, { host: h.name, action, removed: false, privilege }, 'the rule may live under a different DisplayName than the one matched, or the token could not delete it (a non-elevated token cannot); inspect win_security status_firewall first');
+            }
+            return toolText(`win_security remove_rule "${ruleName}" on ${h.name} [privilege: ${privilege}]: removed (verified absent)`, { host: h.name, action, removed: true, privilege });
+          }
+          return toolText(`win_security ${action} on ${h.name} [privilege: ${privilege}]; read-back: ${readBack}`, { host: h.name, action, privilege, result: extractJson(res.stdout), readBack });
+        },
+      }),
+      p.actionMember({
+        actions: ['status_defender', 'realtime_set', 'signature_update'],
+        requiresDescription: ['realtime_set', 'signature_update'],
+        fields: {
+          host: z.string().optional(),
+          on: z.boolean().optional().describe('real-time protection target for realtime_set'),
+          timeoutMs: z.number().int().min(100).max(120000).default(30000),
+        },
+        run: async ({ host, action, on, timeoutMs }) => {
+          const h = p.requireHost(host);
+          requireWindows(h);
+          if (action === 'status_defender') {
+            const res = await p.runChecked(h, 'win_security', defenderStatusCommand(), timeoutMs);
+            if (res.code !== 0) return toolError('REMOTE_ERROR', `defender status failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name });
+            const status = extractJson(res.stdout);
+            return toolText(`win_security status_defender ${h.name}: ${JSON.stringify(status ?? res.stdout.trim())}`, { host: h.name, status });
+          }
+          if (action === 'realtime_set' && on === undefined) {
+            throw new ControlError('BAD_ARGS', 'realtime_set needs on:true|false — refusing to guess, because the wrong guess would disable real-time protection', { action });
+          }
+          const desired = action === 'realtime_set' ? (on as boolean) : undefined;
+          const command = action === 'realtime_set' ? defenderRealtimeSetCommand(desired as boolean) : defenderSignatureUpdateCommand();
+          const res = await p.runChecked(h, 'win_security', command, timeoutMs);
+          const privilege = await winPriv(h);
+          const readBack = res.stdout.trim().slice(0, 200);
+          if (res.code !== 0) {
+            return toolError('REMOTE_ERROR', `defender ${action} failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — check the arguments' : 'this mutation needs an elevated session token on the target');
+          }
+          if (action === 'realtime_set') {
+            // Only a literal true/false read-back proves the state. Coercing empty
+            // or garbage to `false` would falsely "match" an on:false request and
+            // report protection off when nothing was actually read.
+            const raw = readBack.trim().toLowerCase();
+            const actual = raw === 'true' ? true : raw === 'false' ? false : null;
+            const matched = actual === null ? null : actual === desired;
+            const outcome =
+              matched === true ? ' (matched)' :
+              matched === false ? ' (DID NOT MATCH)' :
+              ' (read-back was not a boolean; the protection state is NOT verified)';
+            return toolText(`win_security realtime_set ${desired} on ${h.name} [privilege: ${privilege}]; read-back RealTimeProtectionEnabled=${readBack || '<empty>'}${outcome}`, { host: h.name, action, desired, actual, matched, readBack, privilege });
+          }
+          return toolText(`win_security signature_update on ${h.name} [privilege: ${privilege}]; new AV signature: ${readBack}`, { host: h.name, action, signatureVersion: readBack, privilege });
+        },
+      }),
+    ],
   );
 
-  p.define(
-    'win_defender',
-    'Windows Defender control over SSH PowerShell. action: status (real-time / signature version / scan-overdue snapshot), realtime_set (on|off, reads the boolean back), signature_update (Update-MpSignature, reads the version back). Scans are intentionally NOT started here — they run for minutes and would outlive a tool timeout. Mutations need an elevated session token; privilege and read-back are always reported.',
-    {
-      host: z.string().optional(),
-      action: z.enum(['status', 'realtime_set', 'signature_update']),
-      on: z.boolean().optional().describe('real-time protection target for realtime_set'),
-      timeoutMs: z.number().int().min(100).max(120000).default(30000),
-    },
-    async ({ host, action, on, timeoutMs }) => {
-      const h = p.requireHost(host);
-      requireWindows(h);
-      if (action === 'status') {
-        const res = await p.runChecked(h, 'win_defender', defenderStatusCommand(), timeoutMs);
-        if (res.code !== 0) return toolError('REMOTE_ERROR', `defender status failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name });
-        const status = extractJson(res.stdout);
-        return toolText(`win_defender ${h.name}: ${JSON.stringify(status ?? res.stdout.trim())}`, { host: h.name, status });
-      }
-      if (action === 'realtime_set' && on === undefined) {
-        throw new ControlError('BAD_ARGS', 'realtime_set needs on:true|false — refusing to guess, because the wrong guess would disable real-time protection', { action });
-      }
-      const desired = action === 'realtime_set' ? (on as boolean) : undefined;
-      const command = action === 'realtime_set' ? defenderRealtimeSetCommand(desired as boolean) : defenderSignatureUpdateCommand();
-      const res = await p.runChecked(h, 'win_defender', command, timeoutMs);
-      const privilege = await winPriv(h);
-      const readBack = res.stdout.trim().slice(0, 200);
-      if (res.code !== 0) {
-        return toolError('REMOTE_ERROR', `defender ${action} failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — check the arguments' : 'this mutation needs an elevated session token on the target');
-      }
-      if (action === 'realtime_set') {
-        // Only a literal true/false read-back proves the state. Coercing empty
-        // or garbage to `false` would falsely "match" an on:false request and
-        // report protection off when nothing was actually read.
-        const raw = readBack.trim().toLowerCase();
-        const actual = raw === 'true' ? true : raw === 'false' ? false : null;
-        const matched = actual === null ? null : actual === desired;
-        const outcome =
-          matched === true ? ' (matched)' :
-          matched === false ? ' (DID NOT MATCH)' :
-          ' (read-back was not a boolean; the protection state is NOT verified)';
-        return toolText(`win_defender realtime_set ${desired} on ${h.name} [privilege: ${privilege}]; read-back RealTimeProtectionEnabled=${readBack || '<empty>'}${outcome}`, { host: h.name, action, desired, actual, matched, readBack, privilege });
-      }
-      return toolText(`win_defender signature_update on ${h.name} [privilege: ${privilege}]; new AV signature: ${readBack}`, { host: h.name, action, signatureVersion: readBack, privilege });
-    },
-  );
-
-  p.define(
-    'win_update',
-    'Windows Update over SSH. action: status (pending count + top titles + usoclient availability via the Update COM API) and the asynchronous triggers scan|download|install via usoclient — these kick the Update session and return immediately (usoclient\'s own exit code is unreliable, so verify progress with status). No automatic reboot. Reads work on any token; triggers need an elevated session token.',
-    {
-      host: z.string().optional(),
-      action: z.enum(['status', 'scan', 'download', 'install']),
-      timeoutMs: z.number().int().min(100).max(120000).default(60000),
-    },
-    async ({ host, action, timeoutMs }) => {
-      const h = p.requireHost(host);
-      requireWindows(h);
-      if (action === 'status') {
-        const res = await p.runChecked(h, 'win_update', updateStatusCommand(), timeoutMs);
-        const parsed = extractJson(res.stdout) as { PendingCount?: number; Top?: string[]; Usoclient?: boolean; error?: string } | null;
-        if (parsed && parsed.error) return toolError('REMOTE_ERROR', `win_update status: ${parsed.error}`, { host: h.name, usoclient: parsed.Usoclient });
-        if (!parsed) return toolError('REMOTE_ERROR', `win_update status returned no parseable result: ${res.stdout.trim().slice(0, 160)}`, { host: h.name });
-        return toolText(`${h.name}: ${parsed.PendingCount ?? '?'} pending update(s); usoclient=${parsed.Usoclient}${parsed.Top?.length ? `\n` + parsed.Top.map((t) => `- ${t}`).join('\n') : ''}`, { host: h.name, pendingCount: parsed.PendingCount, usoclient: parsed.Usoclient, top: parsed.Top });
-      }
-      const res = await p.runChecked(h, 'win_update', updateTriggerCommand(action), timeoutMs);
-      const privilege = await winPriv(h);
-      if (res.code !== 0) {
-        return toolError('REMOTE_ERROR', `win_update ${action}: the command failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — usoclient may still have failed to start the session; check win_update status' : 'this trigger needs an elevated session token on the target');
-      }
-      const m = /USO_EXIT=(-?\d+)/.exec(res.stdout);
-      if (!m) {
-        return toolError('REMOTE_ERROR', `win_update ${action}: usoclient produced no completion marker, so the trigger is unconfirmed.`, { host: h.name, action, privilege }, 'check win_update status (usoclient=true/false); if usoclient is present, retry, then verify progress with win_update status');
-      }
-      const exitTok = m[1];
-      // Honest framing: usoclient was invoked and returned, but the Update
-      // session it starts is asynchronous and its progress is NOT observable
-      // from here — so this reports invocation, not a verified trigger.
-      return toolText(`win_update ${action}: usoclient invoked on ${h.name} (USO_EXIT=${exitTok}) [privilege: ${privilege}] — the trigger was NOT verified (usoclient is asynchronous); confirm with win_update status`, { host: h.name, action, usoclientExit: exitTok, privilege, invoked: true, verified: false, stdout: res.stdout.trim().slice(0, 200) });
-    },
-  );
-
-  p.define(
-    'win_service',
-    'Inspect and start/stop/restart Windows services over SSH PowerShell. action: status (all services, or one via service, optionally filtered by state; Name/DisplayName/Status/StartType, StartType joined from one Get-CimInstance Win32_Service pass). start/stop/restart ALWAYS read the service back and report the measured Status plus effective privilege — the read-back, not the exit code, decides whether the action is confirmed. Refuses stop/restart of services that carry the control path (sshd, ssh-agent, termservice, terminalservices, winrm) with TRANSPORT_SEVERED_RISK before running anything; start of those is allowed.',
-    {
-      host: z.string().optional(),
-      action: z.enum(['status', 'start', 'stop', 'restart']),
-      service: z.string().min(1).max(200).optional().describe('service name (required for start/stop/restart; optional -Name filter for status)'),
-      state: z.enum(['running', 'stopped']).optional().describe('status filter on current Status'),
-      timeoutMs: z.number().int().min(100).max(120000).default(30000),
-    },
-    async ({ host, action, service, state, timeoutMs }) => {
-      const h = p.requireHost(host);
-      requireWindows(h);
-      if (action === 'status') {
-        const res = await p.runChecked(h, 'win_service', serviceStatusCommand(service, state), timeoutMs);
-        if (res.code !== 0) return toolError('REMOTE_ERROR', `win_service status failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, service, state }, 'Get-Service/Get-CimInstance may be blocked or the service filter wrong; retry with no service filter to see the full list');
-        const parsed = extractJson(res.stdout);
-        const services: Array<Record<string, unknown>> = parsed === null ? [] : Array.isArray(parsed) ? parsed as Array<Record<string, unknown>> : [parsed as Record<string, unknown>];
-        const running = services.filter((s) => String(s.Status ?? '').toLowerCase() === 'running').length;
-        const stopped = services.filter((s) => String(s.Status ?? '').toLowerCase() === 'stopped').length;
-        const other = services.length - running - stopped;
-        const summary = `win_service status on ${h.name}: ${services.length} service(s) — running=${running} stopped=${stopped}${other > 0 ? ' other=' + other : ''}`;
-        const one = services.length === 1 ? services[0] : null;
-        return toolText(
-          one
-            ? `${summary}\n${String(one.Name ?? '?')} "${String(one.DisplayName ?? '')}" — ${String(one.Status ?? '?')} (StartType=${String(one.StartType ?? 'unknown')})`
-            : summary,
-          { host: h.name, action: 'status', count: services.length, services },
-        );
-      }
-      if (!service) throw new ControlError('BAD_ARGS', `${action} needs a service name`, { action });
-      if (isSelfSeverService(service)) {
-        throw new ControlError(
-          'TRANSPORT_SEVERED_RISK',
-          `win_service refuses to ${action} "${service}" on ${h.name} — it carries the ssh path`,
-          { host: h.name, service },
-          'stopping it drops your control path; use the console (or RDP) on the box, or run the raw Stop/Restart-Service through exec with override=sever-transport if you truly mean it',
-        );
-      }
-      const res = await p.runChecked(h, 'win_service', serviceChangeCommand(service, action), timeoutMs);
-      const privilege = await winPriv(h);
-      const rb = extractJson(res.stdout);
-      const rec = rb !== null && typeof rb === 'object' ? (Array.isArray(rb) ? (rb.length === 1 ? rb[0] : null) : rb) : null;
-      const actual = rec && typeof (rec as Record<string, unknown>).Status === 'string' ? (rec as Record<string, unknown>).Status as string : null;
-      if (res.code !== 0) {
-        return toolError('REMOTE_ERROR', `win_service ${action} "${service}" on ${h.name} failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, service, privilege }, isPrivileged(privilege) ? 'the token is elevated — the service may have dependents (stop/restart refuses without -Force), may be disabled, or the name may not match; run win_service status first' : 'this mutation typically needs an elevated session token on the target; a standard-integrity token cannot start/stop most services');
-      }
-      if (action === 'restart') {
-        return toolText(`win_service restart "${service}" on ${h.name} [privilege: ${privilege}]: command completed (exit 0); read-back Status=${actual ?? '<unparsed>'} — verify this is the state you want (no match is claimed for restart)`, { host: h.name, action, service, actual, privilege });
-      }
-      const desired = action === 'start' ? 'Running' : 'Stopped';
-      const matched = actual !== null && actual.toLowerCase() === desired.toLowerCase();
-      return toolText(`win_service ${action} "${service}" on ${h.name} [privilege: ${privilege}]: read-back Status=${actual ?? '<unparsed>'} ${matched ? '(confirmed)' : '(DID NOT MATCH — verify)'}`, { host: h.name, action, service, desired, actual, matched, privilege });
-    },
+  p.registerActionTool(
+    'win_maintenance',
+    'Windows Update and service control over SSH PowerShell. update actions: status_update (pending count + top titles + usoclient availability via the Update COM API) and the asynchronous triggers scan|download|install via usoclient — these kick the Update session and return immediately (usoclient\'s own exit code is unreliable, so verify progress with status_update; the trigger result reports invocation, NOT verification). No automatic reboot. Reads work on any token; triggers need an elevated session token. service actions: status_service (all services, or one via service, optionally filtered by state; Name/DisplayName/Status/StartType, StartType joined from one Get-CimInstance Win32_Service pass). start/stop/restart ALWAYS read the service back and report the measured Status plus effective privilege — the read-back, not the exit code, decides whether the action is confirmed (restart reports the read-back status but claims NO match). Refuses stop/restart/start of services that carry the control path (sshd, ssh-agent, termservice, terminalservices, winrm) with TRANSPORT_SEVERED_RISK before running anything — a control-path service is refused per service, not per verb.',
+    [
+      p.actionMember({
+        actions: ['status_update', 'scan', 'download', 'install'],
+        requiresDescription: ['scan', 'download', 'install'],
+        fields: {
+          host: z.string().optional(),
+          timeoutMs: z.number().int().min(100).max(120000).default(60000),
+        },
+        run: async ({ host, action, timeoutMs }) => {
+          const h = p.requireHost(host);
+          requireWindows(h);
+          if (action === 'status_update') {
+            const res = await p.runChecked(h, 'win_maintenance', updateStatusCommand(), timeoutMs);
+            const parsed = extractJson(res.stdout) as { PendingCount?: number; Top?: string[]; Usoclient?: boolean; error?: string } | null;
+            if (parsed && parsed.error) return toolError('REMOTE_ERROR', `win_maintenance status_update: ${parsed.error}`, { host: h.name, usoclient: parsed.Usoclient });
+            if (!parsed) return toolError('REMOTE_ERROR', `win_maintenance status_update returned no parseable result: ${res.stdout.trim().slice(0, 160)}`, { host: h.name });
+            return toolText(`${h.name}: ${parsed.PendingCount ?? '?'} pending update(s); usoclient=${parsed.Usoclient}${parsed.Top?.length ? `\n` + parsed.Top.map((t) => `- ${t}`).join('\n') : ''}`, { host: h.name, pendingCount: parsed.PendingCount, usoclient: parsed.Usoclient, top: parsed.Top });
+          }
+          const res = await p.runChecked(h, 'win_maintenance', updateTriggerCommand(action), timeoutMs);
+          const privilege = await winPriv(h);
+          if (res.code !== 0) {
+            return toolError('REMOTE_ERROR', `win_maintenance ${action}: the command failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — usoclient may still have failed to start the session; check win_maintenance status_update' : 'this trigger needs an elevated session token on the target');
+          }
+          const m = /USO_EXIT=(-?\d+)/.exec(res.stdout);
+          if (!m) {
+            return toolError('REMOTE_ERROR', `win_maintenance ${action}: usoclient produced no completion marker, so the trigger is unconfirmed.`, { host: h.name, action, privilege }, 'check win_maintenance status_update (usoclient=true/false); if usoclient is present, retry, then verify progress with status_update');
+          }
+          const exitTok = m[1];
+          // Honest framing: usoclient was invoked and returned, but the Update
+          // session it starts is asynchronous and its progress is NOT observable
+          // from here — so this reports invocation, not a verified trigger.
+          return toolText(`win_maintenance ${action}: usoclient invoked on ${h.name} (USO_EXIT=${exitTok}) [privilege: ${privilege}] — the trigger was NOT verified (usoclient is asynchronous); confirm with win_maintenance status_update`, { host: h.name, action, usoclientExit: exitTok, privilege, invoked: true, verified: false, stdout: res.stdout.trim().slice(0, 200) });
+        },
+      }),
+      p.actionMember({
+        actions: ['status_service', 'start', 'stop', 'restart'],
+        requiresDescription: ['start', 'stop', 'restart'],
+        fields: {
+          host: z.string().optional(),
+          service: z.string().min(1).max(200).optional().describe('service name (required for start/stop/restart; optional -Name filter for status_service)'),
+          state: z.enum(['running', 'stopped']).optional().describe('status filter on current Status'),
+          timeoutMs: z.number().int().min(100).max(120000).default(30000),
+        },
+        run: async ({ host, action, service, state, timeoutMs }) => {
+          const h = p.requireHost(host);
+          requireWindows(h);
+          if (action === 'status_service') {
+            const res = await p.runChecked(h, 'win_maintenance', serviceStatusCommand(service, state), timeoutMs);
+            if (res.code !== 0) return toolError('REMOTE_ERROR', `win_maintenance status_service failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, service, state }, 'Get-Service/Get-CimInstance may be blocked or the service filter wrong; retry with no service filter to see the full list');
+            const parsed = extractJson(res.stdout);
+            const services: Array<Record<string, unknown>> = parsed === null ? [] : Array.isArray(parsed) ? parsed as Array<Record<string, unknown>> : [parsed as Record<string, unknown>];
+            const running = services.filter((s) => String(s.Status ?? '').toLowerCase() === 'running').length;
+            const stopped = services.filter((s) => String(s.Status ?? '').toLowerCase() === 'stopped').length;
+            const other = services.length - running - stopped;
+            const summary = `win_maintenance status_service on ${h.name}: ${services.length} service(s) — running=${running} stopped=${stopped}${other > 0 ? ' other=' + other : ''}`;
+            const one = services.length === 1 ? services[0] : null;
+            return toolText(
+              one
+                ? `${summary}\n${String(one.Name ?? '?')} "${String(one.DisplayName ?? '')}" — ${String(one.Status ?? '?')} (StartType=${String(one.StartType ?? 'unknown')})`
+                : summary,
+              { host: h.name, action: 'status_service', count: services.length, services },
+            );
+          }
+          if (!service) throw new ControlError('BAD_ARGS', `${action} needs a service name`, { action });
+          if (isSelfSeverService(service)) {
+            throw new ControlError(
+              'TRANSPORT_SEVERED_RISK',
+              `win_maintenance refuses to ${action} "${service}" on ${h.name} — it carries the ssh path`,
+              { host: h.name, service },
+              'stopping it drops your control path; use the console (or RDP) on the box, or run the raw Stop/Restart-Service through exec with override=sever-transport if you truly mean it',
+            );
+          }
+          // status_service returned above, so action is one of the three change verbs here.
+          const res = await p.runChecked(h, 'win_maintenance', serviceChangeCommand(service, action as 'start' | 'stop' | 'restart'), timeoutMs);
+          const privilege = await winPriv(h);
+          const rb = extractJson(res.stdout);
+          const rec = rb !== null && typeof rb === 'object' ? (Array.isArray(rb) ? (rb.length === 1 ? rb[0] : null) : rb) : null;
+          const actual = rec && typeof (rec as Record<string, unknown>).Status === 'string' ? (rec as Record<string, unknown>).Status as string : null;
+          if (res.code !== 0) {
+            return toolError('REMOTE_ERROR', `win_maintenance ${action} "${service}" on ${h.name} failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, service, privilege }, isPrivileged(privilege) ? 'the token is elevated — the service may have dependents (stop/restart refuses without -Force), may be disabled, or the name may not match; run win_maintenance status_service first' : 'this mutation typically needs an elevated session token on the target; a standard-integrity token cannot start/stop most services');
+          }
+          if (action === 'restart') {
+            return toolText(`win_maintenance restart "${service}" on ${h.name} [privilege: ${privilege}]: command completed (exit 0); read-back Status=${actual ?? '<unparsed>'} — verify this is the state you want (no match is claimed for restart)`, { host: h.name, action, service, actual, privilege });
+          }
+          const desired = action === 'start' ? 'Running' : 'Stopped';
+          const matched = actual !== null && actual.toLowerCase() === desired.toLowerCase();
+          return toolText(`win_maintenance ${action} "${service}" on ${h.name} [privilege: ${privilege}]: read-back Status=${actual ?? '<unparsed>'} ${matched ? '(confirmed)' : '(DID NOT MATCH — verify)'}`, { host: h.name, action, service, desired, actual, matched, privilege });
+        },
+      }),
+    ],
   );
 
   p.define(
@@ -1267,67 +1274,78 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   );
 
   // ---------------------------------------------------------------- shells --
-  p.define(
-    'shell_open',
-    'Open a persistent interactive shell session on a host over SSH and return its session id; auth or network failures are reported honestly (AUTH_FAILED/HOST_UNREACHABLE).',
-    { host: z.string().optional() },
-    async ({ host }) => {
-      const h = p.requireHost(host);
-      p.requireOs(h, 'shell_open');
-      const s = await ssh.openShell(h, h.address);
-      return toolText(`shell session ${s.id} open on ${h.name}`, { id: s.id, host: s.host, address: s.address, user: s.user });
-    },
-  );
-
-  p.define(
-    'shell_run',
-    'Run one command inside an open shell session (it keeps cwd and env). Commands run with stdin redirected from /dev/null — there is no interactive stdin (this also makes completion detection reliable for commands like nested ssh that would otherwise consume the tty). A timeout does NOT discard the session: the next shell_run interrupts the stuck foreground job and resynchronises to a clean prompt, preserving cwd/env; only a shell that refuses to be interrupted (a SIGINT-ignoring hang) needs shell_close + shell_open. Unknown/dead session ids fail with SESSION_GONE, and the safety gate applies like exec.',
-    {
-      id: z.string().min(1).describe('Session id from shell_open'),
-      command: z.string().min(1),
-      timeoutMs: z.number().int().min(100).max(120000).default(30000),
-      override: z.enum(['sever-transport']).optional().describe('Set to "sever-transport" to run a command the safety gate refused'),
-    },
-    async ({ id, command, timeoutMs, override }) => {
-      const sess = ssh.getSession(id);
-      if (!sess) throw new ControlError('SESSION_GONE', `No such shell session: ${id} (list them with shell_list)`);
-      const h = p.requireHost(sess.host);
-      await p.safetyGate(h, 'shell_run', command, override);
-      const res = await ssh.runInShell(id, command, timeoutMs);
-      if (res.timedOut) {
-        return toolError(
-          'TIMEOUT',
-          `shell_run on ${id} did not complete before the timeout; this command's output/exit cannot be attributed. The session is KEPT — the next shell_run interrupts the stuck command and resynchronises (cwd/env preserved).\nLast output:\n${res.output}`,
-          { id, closed: res.closed, timedOut: true },
-          'retry shell_run on the same id to recover it (it interrupts the leftover command first); if it keeps timing out the job ignores Ctrl-C or is still streaming — shell_close then shell_open a fresh session.',
-        );
-      }
-      const note = res.resynced ? '[session resynchronised after a previous timeout; cwd/env preserved]\n' : '';
-      return toolText(note + res.output, { id, closed: res.closed, output: res.output, resynced: res.resynced });
-    },
-  );
-
-  p.noArgs(
-    'shell_list',
-    'List open shell sessions (id, host, open/closed, and whether one needs resynchronisation after a timeout) so ids can be found and reused; an empty list honestly means none are open.',
-    () => {
-      const list = ssh.listSessions();
-      return toolText(
-        list.map((s) => `${s.id} ${s.host} ${s.closed ? 'closed' : 'open'}${s.needsResync ? ' [recoverable-after-timeout]' : ''} last-used=${new Date(s.lastUsedAt).toISOString()}`).join('\n') || 'no shell sessions are open',
-        { sessions: list },
-      );
-    },
-  );
-
-  p.define(
-    'shell_close',
-    'Close an open shell session by id and free its channel; returns SESSION_GONE when the id is unknown or already closed.',
-    { id: z.string().min(1) },
-    async ({ id }) => {
-      const closed = await ssh.closeShell(id);
-      if (!closed) throw new ControlError('SESSION_GONE', `Shell session ${id} is not open (already closed or never existed)`);
-      return toolText(`closed ${id}`, { id, closed: true });
-    },
+  // Four tools become one (the per-verb shell tools — open/run/list/close —
+  // collapse into a single `shell` action tool). Per-action field profiles
+  // stay schema-exact — open takes only host, run takes id/command/timeoutMs/
+  // override, list takes nothing, close takes id — so the merged tool is not
+  // vaguer than what it absorbed. The lifecycle promises (resynced,
+  // needsResync surfacing, the TIMEOUT "session is KEPT" contract,
+  // refusal-before-remote-call ordering) are pinned by
+  // test/shell-tools-characterization.test.ts.
+  p.registerActionTool(
+    'shell',
+    'One managed shell tool. open — open a persistent interactive shell session on a host over SSH and return its session id; auth or network failures are reported honestly (AUTH_FAILED/HOST_UNREACHABLE). run — run one command inside an open session (it keeps cwd and env); commands run with stdin redirected from /dev/null — there is no interactive stdin (this also makes completion detection reliable for commands like nested ssh that would otherwise consume the tty). A timeout does NOT discard the session: the next run interrupts the stuck foreground job and resynchronises to a clean prompt, preserving cwd/env; only a shell that refuses to be interrupted (a SIGINT-ignoring hang) needs close then open. Unknown/dead session ids fail with SESSION_GONE, and the safety gate applies like exec. list — list open sessions (id, host, open/closed, and whether one needs resynchronisation after a timeout) so ids can be found and reused; an empty list honestly means none are open. close — close a session by id and free its channel; SESSION_GONE when the id is unknown or already closed.',
+    [
+      p.actionMember({
+        actions: ['open'],
+        fields: { host: z.string().optional() },
+        requiresDescription: ['open'],
+        run: async ({ host }) => {
+          const h = p.requireHost(host);
+          p.requireOs(h, 'shell open');
+          const s = await ssh.openShell(h, h.address);
+          return toolText(`shell session ${s.id} open on ${h.name}`, { id: s.id, host: s.host, address: s.address, user: s.user });
+        },
+      }),
+      p.actionMember({
+        actions: ['run'],
+        fields: {
+          id: z.string().min(1).describe("Session id from the shell tool's open action"),
+          command: z.string().min(1),
+          timeoutMs: z.number().int().min(100).max(120000).default(30000),
+          override: z.enum(['sever-transport']).optional().describe('Set to "sever-transport" to run a command the safety gate refused'),
+        },
+        requiresDescription: ['run'],
+        run: async ({ id, command, timeoutMs, override }) => {
+          const sess = ssh.getSession(id);
+          if (!sess) throw new ControlError('SESSION_GONE', `No such shell session: ${id} (list them with the shell tool's list action)`);
+          const h = p.requireHost(sess.host);
+          await p.safetyGate(h, 'shell', command, override);
+          const res = await ssh.runInShell(id, command, timeoutMs);
+          if (res.timedOut) {
+            return toolError(
+              'TIMEOUT',
+              `shell run on ${id} did not complete before the timeout; this command's output/exit cannot be attributed. The session is KEPT — the next run interrupts the stuck command and resynchronises (cwd/env preserved).\nLast output:\n${res.output}`,
+              { id, closed: res.closed, timedOut: true },
+              'retry the run on the same id to recover it (it interrupts the leftover command first); if it keeps timing out the job ignores Ctrl-C or is still streaming — close the session and open a fresh one.',
+            );
+          }
+          const note = res.resynced ? '[session resynchronised after a previous timeout; cwd/env preserved]\n' : '';
+          return toolText(note + res.output, { id, closed: res.closed, output: res.output, resynced: res.resynced });
+        },
+      }),
+      p.actionMember({
+        actions: ['list'],
+        fields: {},
+        run: () => {
+          const list = ssh.listSessions();
+          return toolText(
+            list.map((s) => `${s.id} ${s.host} ${s.closed ? 'closed' : 'open'}${s.needsResync ? ' [recoverable-after-timeout]' : ''} last-used=${new Date(s.lastUsedAt).toISOString()}`).join('\n') || 'no shell sessions are open',
+            { sessions: list },
+          );
+        },
+      }),
+      p.actionMember({
+        actions: ['close'],
+        fields: { id: z.string().min(1) },
+        requiresDescription: ['close'],
+        run: async ({ id }) => {
+          const closed = await ssh.closeShell(id);
+          if (!closed) throw new ControlError('SESSION_GONE', `Shell session ${id} is not open (already closed or never existed)`);
+          return toolText(`closed ${id}`, { id, closed: true });
+        },
+      }),
+    ],
   );
 
   // ----------------------------------------------------------------- files --

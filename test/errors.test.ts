@@ -104,8 +104,7 @@ const HINT_CODES: Array<{ code: ErrCode }> = CODE_NAMES.map((code) => ({ code })
 const RECOVERY_CONCEPTS = [
   'host_status',
   'host_list',
-  'shell_open',
-  'shell_list',
+  'shell',
   'tools/list',
   'wol_wake',
   'arp_table',

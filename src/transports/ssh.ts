@@ -44,7 +44,7 @@ export interface ShellSession {
    *  what lets a session recover after a timeout: a late marker from an earlier,
    *  unfinished command can never be mistaken for the next command's. */
   cmdSeq: number;
-  /** Set when a command timed out. The next shell_run first interrupts the stuck
+  /** Set when a command timed out. The next shell run first interrupts the stuck
    *  foreground job (Ctrl-C) and resynchronises to a clean prompt, discarding
    *  stale output; cwd/env are preserved, so the session is reused rather than
    *  discarded. Cleared once a clean prompt is confirmed. */
@@ -756,7 +756,7 @@ export class SshTransport {
           'SESSION_GONE',
           `Shell session ${sessionId} is still busy after an interrupt — the earlier timed-out command did not stop, so its output/exit cannot be attributed and further commands would queue behind it.`,
           { sessionId },
-          'close this session with shell_close and open a fresh one; the stuck command may ignore Ctrl-C or still be streaming output, so do not keep sending commands here.',
+          'close this session with the shell tool\'s close action and open a fresh one; the stuck command may ignore Ctrl-C or still be streaming output, so do not keep sending commands here.',
         );
       }
       resynced = true;

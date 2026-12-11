@@ -23,10 +23,18 @@ the live-count ratchet in `test/tool-contract.test.ts`.
 
 > Post-capture update: the file consolidation (8 file tools -> `file_find` +
 > `file_transfer`, with `file_read`/`file_write`/`file_patch` standing alone) took the
-> registry to **46**; `README.md` "## Tools (46)" and the ratchet in
-> `test/tool-contract.test.ts` pin it. Characterization tests for the five absorbed
-> tools landed first in `test/file-tools-characterization.test.ts` (verified green
-> against the pre-merge tree), so the merge cannot flatten a payload silently.
+> registry to **46**, the win consolidation (`win_firewall`/`win_defender`/
+> `win_update`/`win_service` -> `win_security` + `win_maintenance`, with
+> `win_events_query` staying atomic) took it to **44**, and the shell consolidation
+> (`shell_open`/`shell_run`/`shell_list`/`shell_close` -> one `shell` tool with
+> open/run/list/close actions) took it to **41**; `README.md` "## Tools (41)"
+> and the ratchet in `test/tool-contract.test.ts` pin it. Characterization tests for
+> the absorbed tools landed first in `test/file-tools-characterization.test.ts`,
+> `test/win-tools-characterization.test.ts`, and `test/shell-tools-characterization.test.ts`
+> (each verified green against the pre-merge tree), so no merge can flatten a payload
+> silently. From the shell unit on, that order is a standing rule: every remaining
+> unit lands its characterization tests as their own commit, green against the
+> pre-merge tree, before the merge commit.
 
 ## Gates (no `node` on PATH)
 
@@ -151,13 +159,16 @@ the real failure.
   call them — to improve wording on already-invalid calls. Locked by the schema-exactness ratchet.
 - **Static scan of every `throw new ControlError(` for a known code** — skipped: hint-less throws are
   legitimate because `DEFAULT_HINTS` backfills every code; the runtime completeness pin is the signal.
-- **`monitor_*` merge and `file_glob`+`file_list` merge** — declined on payload-coherence grounds
-  (different result shapes, not different verbs). Tool count 67, down from 69.
+- **`monitor_*` merge** — declined on payload-coherence grounds (different result shapes, not
+  different verbs). The **`file_glob`+`file_list` merge** was declined here and later landed as
+  the `file_find` action tool (list/glob/search) in the file-domain consolidation. Tool count 67,
+  down from 69.
 - **D2 diagnosis chain** — the corruption hypothesis was **MEASURED FALSE**. Do not resurrect it.
 - **Gate indirection** — the self-sever gate matches the **command string**; a launcher (`powershell
-  -File …`, `bash /tmp/x.sh`) shows it only the launcher, and `file_upload`/`file_write`/`file_patch` can
-  place a script body without ever passing the gate. Documented in `AGENTS.md`; we do **not** attempt to
-  parse script bodies. A clean gate result is never approval of what a script does inside.
+  -File …`, `bash /tmp/x.sh`) shows it only the launcher, and `file_transfer` (upload)/
+  `file_write`/`file_patch` can place a script body without ever passing the gate. Documented in
+  `AGENTS.md`; we do **not** attempt to parse script bodies. A clean gate result is never approval
+  of what a script does inside.
 
 ## Measured NON-reproductions and negative results (so they aren't hunted again)
 

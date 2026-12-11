@@ -101,7 +101,7 @@ Nothing is asserted that was not observed:
   (`net_probe`, `wol_wake`, `arp_table`, `cdp_discover`) and the
   adb tools keep working with no config at all.
 
-## Tools (46)
+## Tools (41)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -142,9 +142,13 @@ field that can't be measured is `null` + a warning, never a guess)
   the command with the rights it has and access-denied comes back from the target.
 
 **Shell sessions** (persistent, cwd/env kept)
-- `shell_open` / `shell_run` / `shell_list` / `shell_close`. `shell_run` is
-  sentinel-delimited and safety-gated like `exec`; a session with a command already
-  in flight refuses a second one.
+- `shell` — one tool, four actions: `open` (returns the session id), `run`
+  (sentinel-delimited and safety-gated like `exec`; a session with a command
+  already in flight refuses a second one), `list` (id, host, open/closed, and
+  whether one needs resynchronisation), `close`. A timed-out `run` KEEPS the
+  session: the next `run` interrupts the stuck command and resynchronises
+  (cwd/env preserved) — only a shell that refuses to be interrupted needs
+  `close` then `open`.
 
 **Files** (SFTP discovery and byte-exact transfer)
 - `file_find` — three discovery actions. Every action takes its root as `path`
@@ -269,23 +273,27 @@ action keeps its former parameters, description substance, and result shape.
 > side is the complete model today.
 
 **Windows host admin** (over SSH PowerShell; admin effect measured, state read back)
-- `win_firewall` — `status` | `set_profile` (name + enabled) | `add_allow_rule`
-  (inbound Allow for a port) | `remove_rule`; a mutation reads the setting/rule back
-  and the result states the effective privilege, so a standard-integrity token is
-  reported, not shown as a silent success.
-- `win_defender` — `status` (real-time / signature version / scan-overdue) |
-  `realtime_set` (on/off, reads the boolean back) | `signature_update`. Scans are not
-  started here (they outlive a tool timeout).
-- `win_update` — `status` (pending count + top titles + `usoclient` availability via
-  the Update COM API) and async `scan`/`download`/`install` via `usoclient`; no auto
-  reboot, and progress is verified with `status` (usoclient's own exit code is unreliable).
-- `win_service` — `status` (list, or one service, with Name/DisplayName/Status/StartType,
-  `StartType` taken from `Win32_Service.StartMode`) | `start` / `stop` / `restart`. A
-  change resolves the target by **exact** name — never a wildcard, so `sshd*` cannot fan
-  out to other services — refuses with "nothing was changed" if it does not match exactly
-  one, then reads the state back and lets the **read-back**, not the exit code, decide
-  whether it succeeded. It refuses to stop/restart the services that carry this very SSH
-  path (`sshd`, `termservice`, `winrm`, …).
+- `win_security` — Windows Firewall + Defender. firewall: `status_firewall` |
+  `set_profile` (name + enabled) | `add_allow_rule` (inbound Allow for a port) |
+  `remove_rule` (idempotent, verified); defender: `status_defender` (real-time /
+  signature version / scan-overdue) | `realtime_set` (on/off, reads the boolean
+  back) | `signature_update`. A mutation reads the setting/rule back and the result
+  states the effective privilege, so a standard-integrity token is reported, not
+  shown as a silent success. Scans are not started here (they outlive a tool timeout).
+- `win_maintenance` — Windows Update + services. update: `status_update` (pending
+  count + top titles + `usoclient` availability via the Update COM API) and async
+  `scan`/`download`/`install` via `usoclient`; the trigger result reports
+  invocation, NOT verification (usoclient is asynchronous and its own exit code is
+  unreliable), and progress is verified with `status_update`. No auto reboot.
+  services: `status_service` (list, or one service, with Name/DisplayName/Status/
+  StartType, `StartType` taken from `Win32_Service.StartMode`) | `start` / `stop` /
+  `restart`. A change resolves the target by **exact** name — never a wildcard, so
+  `sshd*` cannot fan out to other services — refuses with "nothing was changed" if
+  it does not match exactly one, then reads the state back and lets the
+  **read-back**, not the exit code, decide whether it succeeded (restart reports the
+  read-back status but claims no match). It refuses stop/restart/start of the
+  services that carry this very SSH path (`sshd`, `termservice`, `winrm`, …) — a
+  control-path service is refused per service, not per verb.
 - `win_events_query` — a bounded historical `Get-WinEvent` query (log + levels + count)
   over a base64 side-channel so a UTF-16 OEM event message survives; zero matching events
   and an undecodable payload are reported **differently**, never a silent "0 events".
@@ -324,7 +332,7 @@ action keeps its former parameters, description substance, and result shape.
 
 ```
 src/index.ts            stdio MCP server (stdout is JSON-RPC only; stderr is the log)
-src/tools/registry.ts   the 46 tools + the audited pipeline: zod -> safety gate -> transport
+src/tools/registry.ts   the 41 tools + the audited pipeline: zod -> safety gate -> transport
 src/config/             TOML config: schema (zod, .strict()), loader, secret resolution
 src/transports/ssh.ts       ssh2 exec, persistent shell sessions (in-band sentinel), SFTP streaming
 src/transports/fileops.ts   pure file-management builders/parsers (find+grep, PowerShell, patch) — no transport
@@ -606,7 +614,7 @@ python harness/mcp_stdio_harness.py node build/index.js --call host_list '{}'
 
 ## Safety
 
-`exec`, `admin_exec`, and `shell_run` pass every command through
+`exec`, `admin_exec`, and `shell`'s `run` action pass every command through
 `safety.checkCommand` before anything reaches a host. The guard refuses commands that
 stop or reconfigure a transport-carrying service with `TRANSPORT_SEVERED_RISK`. On
 Windows both pattern sets always apply — stopping `TermService` severs an RDP session

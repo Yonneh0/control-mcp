@@ -17,7 +17,7 @@ export const DEFAULT_HINTS: Record<ErrCode, string> = {
   TIMEOUT:
     'the command outlived its timeout and the channel closed; the remote process may still be running. Raise timeoutMs, or start it detached (nohup, systemd-run, or schtasks) and poll for its result instead of blocking the call.',
   SESSION_GONE:
-    'that shell session id is unknown or already closed (its channel died with the underlying connection); open a fresh one with shell_open and reuse the id it returns, or list live ones with shell_list.',
+    'that shell session id is unknown or already closed (its channel died with the underlying connection); open a fresh one with the shell tool\'s open action and reuse the id it returns, or list live ones with its list action.',
   BAD_ARGS:
     'arguments were rejected before any remote action ran; fix the field named in the message. Local paths must be absolute, remote paths must suit the host OS, and destructive options such as overwrite must be set explicitly. tools/list shows each exact schema.',
   REMOTE_ERROR:
