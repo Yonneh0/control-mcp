@@ -224,7 +224,7 @@ against a temp `CONTROL_MCP_HOSTS_PATH` and counting `registerTool` calls: **30*
 | power+wol+status | 3 | 1 | `this commit` |
 | net | 2 | 1 | `this commit` |
 | win | 3 | 1 | pending (unit 3) |
-| adb | 7 | 6 | pending (unit 4) |
+| adb | 7 | 6 | `this commit` (adb_screen into adb_media) |
 | status -> host_probe `overview` | 1 | folded | pending (unit 5) |
 
 

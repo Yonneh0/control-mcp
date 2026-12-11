@@ -101,7 +101,7 @@ Nothing is asserted that was not observed:
    (`net`), the adb tools, and `power` (action "wake" — a
    MAC alone needs no host record) keep working with no config at all.
 
-## Tools (25)
+## Tools (24)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -274,14 +274,16 @@ action keeps its former parameters, description substance, and result shape.
   and cannot reliably clear — stated, not hidden).
 - `adb_files` — `ls`, `pull`, `push` (streamed; the local file is verified
   after a pull).
-- `adb_screen` — `screencap` (PNG signature **and** trailing IEND required),
-  `screenrecord` (bounded silent clip, ≤180 s). Honest limits: `screenrecord`
-  captures **no audio** on Android, and live video streaming needs a scrcpy
-  bridge — neither is claimed.
-- `adb_media` — `play` / `pause` / `play-pause` / `next` / `previous` / `stop` /
-  `rewind` / `fast-forward` / `volume_up` / `volume_down` / `mute` control the
-  active session via `cmd media_session dispatch` with a keyevent fallback;
-  `state` reads now-playing (best-effort).
+- `adb_media` — device media + screen capture in one action enum: `play` /
+  `pause` / `play-pause` / `next` / `previous` / `stop` / `rewind` /
+  `fast-forward` / `volume_up` / `volume_down` / `mute` control the active
+  session via `cmd media_session dispatch` with a keyevent fallback; `state`
+  reads now-playing (best-effort). Screen capture and recording to absolute
+  local paths: `screencap` (PNG signature **and** trailing IEND required;
+  refuses an existing destination unless overwrite:true) | `screenrecord`
+  (bounded silent clip, ≤180 s). Honest limits: `screenrecord` captures
+  **no audio** on Android, and live video streaming needs a scrcpy bridge —
+  neither is claimed.
 - `adb_exec` — shell on the device, kept **standalone** rather than folded into
   another tool: a command-executing surface is the one surface that should not
   hide as a branch of a multi-action tool.

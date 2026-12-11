@@ -760,7 +760,7 @@ describe('config inline password reaches the transport without touching the stor
 });
 
 // D6 refusal guards, pinned as tests:
-//  * F5 - rdp_input screenshot / adb_screen screencap / adb_files pull must
+//  * F5 - rdp_input screenshot / adb_media screencap / adb_files pull must
 //    refuse an existing local destination unless overwrite:true (file_transfer
 //    download's contract), and the refusal must leave the existing bytes untouched.
 //  * F6 - net (action "probe") and host_registry (remember) must reject a leading-dash address as
@@ -830,7 +830,7 @@ describe('D6 refusal guards', () => {
     { tool: 'rdp_input', build: (t) => ({ args: { action: 'screenshot', host: 'testbox', outputPath: t } }), pathArg: 'outputPath' },
     // Merged action tools: the payload nests under args (lead ruling); the
     // overwrite guard lives on the action member's schema.
-    { tool: 'adb_screen', build: (t) => ({ args: { action: 'screencap', serial: 'EMU', outputPath: t } }), pathArg: 'outputPath' },
+    { tool: 'adb_media', build: (t) => ({ args: { action: 'screencap', serial: 'EMU', outputPath: t } }), pathArg: 'outputPath' },
     { tool: 'adb_files', build: (t) => ({ args: { action: 'pull', serial: 'EMU', remotePath: '/sdcard/x', localPath: t } }), pathArg: 'localPath' },
   ];
   for (const c of overwriteCases) {

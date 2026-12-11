@@ -415,14 +415,15 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
         expect(keys[0], `${name}: description present but not first`).toBe('description');
       }
     }
-    // 7 adb + 2 file action tools (file_find, file_transfer) + 5 stragglers
-    // (exec, admin_exec, file_write, file_patch, key_rotate) + 1 win action
-    // tool (win — win_security and win_maintenance merged into it) + 1 shell
-    // action tool (shell) + 1 rdp action tool (rdp_input) + 1 monitor action
-    // tool (monitor) + 1 power action tool (power) + 2 host action tools
-    // (host_probe, host_registry) + 1 net action tool (net). Ratchet UP as
-    // each merge unit lands.
-    expect(descriptionFirst).toBe(22);
+    // 6 adb (adb_screen merged into adb_media — screencap/screenrecord are
+    // now actions of it) + 2 file action tools (file_find, file_transfer)
+    // + 5 stragglers (exec, admin_exec, file_write, file_patch, key_rotate)
+    // + 1 win action tool (win — win_security and win_maintenance merged
+    // into it) + 1 shell action tool (shell) + 1 rdp action tool (rdp_input)
+    // + 1 monitor action tool (monitor) + 1 power action tool (power) + 2
+    // host action tools (host_probe, host_registry) + 1 net action tool
+    // (net). Ratchet UP as each merge unit lands.
+    expect(descriptionFirst).toBe(21);
     // Not-yet-merged tools awaiting their unit's description field. The shell
     // merge removed 3 pending tools; the rdp merge removed 4 more; the monitor
     // merge removed 3 (monitor_start/monitor_stop/monitor_events — monitor_list
@@ -543,6 +544,22 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // zod defaults still apply inside branches (direct-cb dispatch bypasses them).
     const media = parse('adb_media', { args: { action: 'state', serial: 'EMU' } });
     expect((media.data as { args: { timeoutMs: number } } | undefined)?.args.timeoutMs).toBe(15000);
+    // unit 4: screencap/screenrecord joined adb_media — parameters absorbed
+    // verbatim: outputPath required on both; the record bounds/defaults ride
+    // with the action (durationMs 500..180000 default 5000, bitRateMbps
+    // 1..60 default 4, timeoutMs 3000..240000 default 30000 — NOT tm15).
+    expect(parse('adb_media', { args: { action: 'screencap', serial: 'EMU', outputPath: 'C:\\shot.png' } }).success).toBe(true);
+    expect(parse('adb_media', { args: { action: 'screencap', serial: 'EMU' } }).success).toBe(false);
+    expect(parse('adb_media', { args: { action: 'screenrecord', serial: 'EMU', outputPath: 'C:\\clip.mp4' } }).success).toBe(true);
+    expect(parse('adb_media', { args: { action: 'screenrecord', serial: 'EMU', outputPath: 'C:\\clip.mp4', durationMs: 499 } }).success).toBe(false);
+    expect(parse('adb_media', { args: { action: 'screenrecord', serial: 'EMU', outputPath: 'C:\\clip.mp4', durationMs: 180001 } }).success).toBe(false);
+    expect(parse('adb_media', { args: { action: 'screenrecord', serial: 'EMU', outputPath: 'C:\\clip.mp4', bitRateMbps: 0 } }).success).toBe(false);
+    expect(parse('adb_media', { args: { action: 'screenrecord', serial: 'EMU', outputPath: 'C:\\clip.mp4', bitRateMbps: 61 } }).success).toBe(false);
+    const rec = parse('adb_media', { args: { action: 'screenrecord', serial: 'EMU', outputPath: 'C:\\clip.mp4' } });
+    const recArgs = (rec.data as { args: { durationMs: number; bitRateMbps: number; timeoutMs: number } } | undefined)?.args;
+    expect(recArgs?.durationMs).toBe(5000);
+    expect(recArgs?.bitRateMbps).toBe(4);
+    expect(recArgs?.timeoutMs).toBe(30000);
     // the intent line is capped at 200 characters.
     expect(parse('adb_device', { description: 'x'.repeat(201), args: { action: 'state', serial: 'EMU' } }).success).toBe(false);
   });
@@ -573,11 +590,12 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     await call('adb_files', { args: { action: 'ls', serial: 'EMU', remotePath: '/sdcard', timeoutMs: 15000 } });
     expect(listDir).toHaveBeenCalledWith('EMU', '/sdcard', 15000);
 
-    // adb_screen screencap (was adb_screencap): PNG written to the absolute path.
+    // adb_media screencap (was adb_screencap, then adb_screen before the
+    // unit-4 merge): PNG written to the absolute path.
     const shotDir = mkdtempSync(join(tmpdir(), 'ctl-adb-smoke-'));
     try {
       const out = join(shotDir, 'shot.png');
-      const shot = await call('adb_screen', { args: { action: 'screencap', serial: 'EMU', outputPath: out, timeoutMs: 15000 } });
+      const shot = await call('adb_media', { args: { action: 'screencap', serial: 'EMU', outputPath: out, timeoutMs: 15000 } });
       expect(screencapPng).toHaveBeenCalledWith('EMU', 15000);
       expect(readFileSync(out)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
       expect(textOf(shot)).toContain('wrote 4 bytes');

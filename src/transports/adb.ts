@@ -585,7 +585,7 @@ export async function dumpUi(serial: string, timeoutMs = 20000): Promise<UiNode[
       'REMOTE_ERROR',
       `uiautomator produced no hierarchy: ${(r.stdout + ' ' + r.stderr).trim().slice(0, 200) || 'empty'}`,
       { serial },
-      'the UI may still be animating or a secure screen blocks capture — wait and retry, or use adb_screen screencap to see the state',
+      'the UI may still be animating or a secure screen blocks capture — wait and retry, or use adb_media screencap to see the state',
     );
   }
   const nodes = parseUiHierarchy(r.stdout.slice(start));

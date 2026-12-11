@@ -2576,7 +2576,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         fields: { serial: serialArg, preset: z.enum(UI_PRESETS), timeoutMs: z.number().int().min(1000).max(60000).default(20000) },
         run: async ({ serial, preset, timeoutMs }) => {
           const r = await runUiPreset(serial, preset as UiPreset, timeoutMs);
-          if (!r.ok) return toolError('REMOTE_ERROR', `preset "${preset}" ran but was not verified: ${r.detail}`, { preset, observed: r.observed }, 'capture adb_screen screencap or adb_ui dump to see the real on-screen state before retrying');
+          if (!r.ok) return toolError('REMOTE_ERROR', `preset "${preset}" ran but was not verified: ${r.detail}`, { preset, observed: r.observed }, 'capture adb_media screencap or adb_ui dump to see the real on-screen state before retrying');
           return toolText(`preset ${preset}: ${r.detail}${r.observed ? ` — ${r.observed}` : ''}`, { serial, ...r });
         },
       }),
@@ -2685,7 +2685,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           const found = findUiNodes(nodes, t);
           if (found.length === 0) {
             const hints = nodes.filter((n) => n.clickable && (n.text || n.desc)).slice(0, 12).map((n) => (n.text || n.desc));
-            return toolError('BAD_ARGS', `no element matches the selector on ${serial}`, { selector: t }, `pick one of the on-screen controls: ${hints.join(' | ') || 'no labelled controls found — the screen may be animating or secure; retry after adb_screen screencap confirms the state'}`);
+            return toolError('BAD_ARGS', `no element matches the selector on ${serial}`, { selector: t }, `pick one of the on-screen controls: ${hints.join(' | ') || 'no labelled controls found — the screen may be animating or secure; retry after adb_media screencap confirms the state'}`);
           }
           const clickableFirst = [...found].sort((a, b) => Number(b.clickable) - Number(a.clickable));
           const chosen = index !== undefined ? found[index] : clickableFirst[0];
@@ -2759,10 +2759,35 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     ],
   );
 
+  // Unit 4 of the consolidation campaign: the screen capture/recording
+  // actions joined the media tool — parameters, bounds, defaults, and bodies
+  // verbatim from the absorbed tool. Note the two timeoutMs schemas differ
+  // by design (tm15 for screencap; the record-shaped 3000..240000 /
+  // default-30000 for screenrecord): kept per action exactly as absorbed,
+  // nothing averaged. adb_input/adb_ui stay separate by ruling (both expose
+  // `tap`; forcing that merge would be a public-vocabulary change).
   p.registerActionTool(
-    'adb_screen',
-    'Screen capture and recording to absolute local paths: screencap — capture the device screen to a PNG (screencap -p streamed via exec-out; validates the PNG signature AND the trailing IEND chunk before writing; refuses an existing outputPath unless overwrite:true); screenrecord — a bounded silent video clip (max 180s/run) to an MP4. Honest limits: Android screenrecord captures NO audio, and live streaming needs a scrcpy bridge, which this server does not provide.',
+    'adb_media',
+    'Control the active media session (audio playback) — cmd media_session dispatch routes to the live session with a keyevent fallback, and every control returns the resulting now-playing state: play, pause, play-pause, next, previous, stop, rewind, fast-forward, volume_up, volume_down, mute. The state action reads the session (whether something is playing and its state/title/artist/package — best-effort; formats vary by OEM). Screen capture and recording to absolute local paths: screencap — capture the device screen to a PNG (screencap -p streamed via exec-out; validates the PNG signature AND the trailing IEND chunk before writing; refuses an existing outputPath unless overwrite:true); screenrecord — a bounded silent video clip (max 180s/run) to an MP4. Honest limits: Android screenrecord captures NO audio, and live streaming needs a scrcpy bridge, which this server does not provide.',
     [
+      p.actionMember({
+        // Same 11-value action enum the old adb_media exposed in one flat
+        // schema — kept verbatim; the parameters are shared, so one branch.
+        actions: ['play', 'pause', 'play-pause', 'next', 'previous', 'stop', 'rewind', 'fast-forward', 'volume_up', 'volume_down', 'mute'],
+        fields: { serial: serialArg, timeoutMs: tm15 },
+        run: async ({ action, serial, timeoutMs }) => {
+          const r = await mediaControl(serial, action, timeoutMs);
+          return toolText(`media ${action} on ${serial} via ${r.via}; now ${r.nowPlaying.active ? 'PLAYING' : 'not playing'}${r.nowPlaying.title ? `: ${r.nowPlaying.title}` : ''}`, { serial, action, via: r.via, nowPlaying: r.nowPlaying });
+        },
+      }),
+      p.actionMember({
+        actions: ['state'],
+        fields: { serial: serialArg, timeoutMs: tm15 },
+        run: async ({ serial, timeoutMs }) => {
+          const np = await nowPlaying(serial, timeoutMs);
+          return toolText(np.active ? `playing${np.title ? `: ${np.title}` : ''}${np.artist ? ` — ${np.artist}` : ''}${np.package ? ` (${np.package})` : ''}` : `no active media session on ${serial}`, { serial, ...np });
+        },
+      }),
       p.actionMember({
         actions: ['screencap'],
         fields: { serial: serialArg, outputPath: z.string().min(1), overwrite: z.boolean().optional().describe('Replace the file if it already exists (default false)'), timeoutMs: tm15 },
@@ -2784,31 +2809,6 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           const eff = Math.min(240000, Math.max(timeoutMs, durationMs + 30000));
           const r = await recordScreen(serial, outputPath, durationMs, bitRateMbps, eff);
           return toolText(`recorded ${r.durationMs}ms clip -> ${r.localPath} (${r.bytes} bytes) — ${r.note}`, { serial, outputPath, bytes: r.bytes, durationMs: r.durationMs, note: r.note });
-        },
-      }),
-    ],
-  );
-
-  p.registerActionTool(
-    'adb_media',
-    'Control the active media session (audio playback) — cmd media_session dispatch routes to the live session with a keyevent fallback, and every control returns the resulting now-playing state: play, pause, play-pause, next, previous, stop, rewind, fast-forward, volume_up, volume_down, mute. The state action reads the session (whether something is playing and its state/title/artist/package — best-effort; formats vary by OEM).',
-    [
-      p.actionMember({
-        // Same 11-value action enum the old adb_media exposed in one flat
-        // schema — kept verbatim; the parameters are shared, so one branch.
-        actions: ['play', 'pause', 'play-pause', 'next', 'previous', 'stop', 'rewind', 'fast-forward', 'volume_up', 'volume_down', 'mute'],
-        fields: { serial: serialArg, timeoutMs: tm15 },
-        run: async ({ action, serial, timeoutMs }) => {
-          const r = await mediaControl(serial, action, timeoutMs);
-          return toolText(`media ${action} on ${serial} via ${r.via}; now ${r.nowPlaying.active ? 'PLAYING' : 'not playing'}${r.nowPlaying.title ? `: ${r.nowPlaying.title}` : ''}`, { serial, action, via: r.via, nowPlaying: r.nowPlaying });
-        },
-      }),
-      p.actionMember({
-        actions: ['state'],
-        fields: { serial: serialArg, timeoutMs: tm15 },
-        run: async ({ serial, timeoutMs }) => {
-          const np = await nowPlaying(serial, timeoutMs);
-          return toolText(np.active ? `playing${np.title ? `: ${np.title}` : ''}${np.artist ? ` — ${np.artist}` : ''}${np.package ? ` (${np.package})` : ''}` : `no active media session on ${serial}`, { serial, ...np });
         },
       }),
     ],
