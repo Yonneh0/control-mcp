@@ -288,6 +288,15 @@ struct Conn {
     // as ordinary session closes (S5, audit cycle 1).
     bool authed = false;
 
+    // True once auth_state_unreadable has been audited on this connection. The
+    // trust file being unreadable denies every key (fail closed) and each
+    // denial also audits auth_key_unknown; auditing the state on every attempt
+    // would double the trail for a brute force against a broken trust file.
+    // One state event per connection carries the evidence; the per-attempt
+    // events keep the attempt count. Same one-shot shape as audit.cpp's
+    // rotation_warned.
+    bool authz_state_audited = false;
+
     // SFTP home directory for this connection: the directory holding the
     // authorized_keys file that authenticated it (documented mapping; see
     // sftp_path.h). '.' and '' resolve here.
@@ -384,9 +393,17 @@ static int cb_auth_pubkey(ssh_session, const char* user, struct ssh_key_struct* 
         // Fail closed exactly as before — an unreadable trust state denies
         // every key — but say so in the trail: "no keys match" and "the trust
         // file is gone/unreadable" are different incidents, and the old code
-        // reported both as auth_key_unknown.
-        audit(*conn, "auth_state_unreadable",
-              {{"user", user ? user : ""}, {"key_sha256", hex}});
+        // reported both as auth_key_unknown. Once per connection, not once per
+        // attempt: a brute force against a broken trust file would otherwise
+        // emit this alongside every auth_key_unknown (two events per attempt).
+        // The first event carries the same user + key-hash evidence; the
+        // per-attempt auth_key_unknown events keep the attempt count either
+        // way, and denial behaviour is unchanged.
+        if (!conn->authz_state_audited) {
+            conn->authz_state_audited = true;
+            audit(*conn, "auth_state_unreadable",
+                  {{"user", user ? user : ""}, {"key_sha256", hex}});
+        }
     }
     for (const auto& entry : authorized_hashes) {
         if (entry.first == hex) {
