@@ -667,6 +667,61 @@ describe('recordScreen bounds and command line', () => {
   });
 });
 
+// --- missing adb binary: capability absence, never an empty result -----------
+// Precedent: listDevices and screencapPng above map ENOENT to
+// CAPABILITY_UNAVAILABLE + the install hint. Before this guard, pullFile /
+// pushFile classified a spawn failure as REMOTE_ERROR "pull ... failed"
+// (blaming the device for a missing LOCAL binary, with no hint), and
+// recordScreen described it as "process killed or timed out; the clip may be
+// truncated". A missing binary must read as a capability absence on every
+// path, and a kill must still read as a kill — not the reverse.
+
+describe('spawnWait null-exit paths: missing adb is never an empty result', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-adb-enoent-'));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('pullFile maps ENOENT to CAPABILITY_UNAVAILABLE with the install hint', async () => {
+    h.script = { spawnError: { message: 'spawn adb ENOENT', code: 'ENOENT' } };
+    const e = await rejection(() => pullFile('SER', '/sdcard/x.bin', join(dir, 'p1.bin')));
+    expect(String(e?.code)).toBe('CAPABILITY_UNAVAILABLE');
+    expect(String(e?.message)).toMatch(/did not complete/);
+    expect(e?.hint).toMatch(/platform-tools|CONTROL_MCP_ADB_PATH/);
+  });
+
+  it('pushFile maps ENOENT to CAPABILITY_UNAVAILABLE with the install hint', async () => {
+    const src = join(dir, 'src.bin');
+    writeFileSync(src, 'abcd');
+    h.script = { spawnError: { message: 'spawn adb ENOENT', code: 'ENOENT' } };
+    const e = await rejection(() => pushFile('SER', src, '/sdcard/p.bin'));
+    expect(String(e?.code)).toBe('CAPABILITY_UNAVAILABLE');
+    expect(String(e?.message)).toMatch(/did not complete/);
+    expect(e?.hint).toMatch(/platform-tools|CONTROL_MCP_ADB_PATH/);
+  });
+
+  it('recordScreen maps ENOENT to CAPABILITY_UNAVAILABLE, not a truncated-clip story', async () => {
+    h.script = { spawnError: { message: 'spawn adb ENOENT', code: 'ENOENT' } };
+    const e = await rejection(() => recordScreen('SER', join(dir, 'clip.mp4'), 5000, 4, 30000));
+    expect(String(e?.code)).toBe('CAPABILITY_UNAVAILABLE');
+    expect(String(e?.message)).toMatch(/could not start/);
+    expect(e?.hint).toMatch(/platform-tools|CONTROL_MCP_ADB_PATH/);
+  });
+
+  it('a killed pull (no spawn error) stays REMOTE_ERROR, not a capability absence', async () => {
+    h.script = { code: null, signal: 'SIGKILL' };
+    const e = await rejection(() => pullFile('SER', '/sdcard/x.bin', join(dir, 'p2.bin')));
+    expect(String(e?.code)).toBe('REMOTE_ERROR');
+    expect(String(e?.message)).toMatch(/did not complete/);
+    expect(e?.hint).toBeUndefined();
+  });
+
+  it('an ordinary adb failure still reads as the old REMOTE_ERROR "failed" shape', async () => {
+    h.script = { code: 1, stderr: 'device not found' };
+    const e = await rejection(() => pullFile('SER', '/sdcard/x.bin', join(dir, 'p3.bin')));
+    expect(String(e?.code)).toBe('REMOTE_ERROR');
+    expect(String(e?.message)).toMatch(/pull .* failed: device not found/);
+  });
+});
+
 // --- keys, taps, swipes -----------------------------------------------------
 
 describe('resolveKeyCode / inputKey', () => {

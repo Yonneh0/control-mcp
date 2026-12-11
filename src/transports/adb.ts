@@ -220,6 +220,29 @@ function noExitCodeError(op: string, serial: string, out: SpawnOut): ControlErro
   );
 }
 
+// Shared handling for spawnWait results with code === null and no timeout:
+// the child never exited cleanly. A spawn failure (ENOENT — the adb binary is
+// missing) is a capability absence, not a remote failure: match the
+// listDevices/screencapPng precedent so "pull failed" never blames the device
+// for a missing LOCAL binary, and the install hint rides along.
+function spawnWaitNullExitError(
+  op: string,
+  detail: Record<string, unknown>,
+  stderr: string,
+  spawnErrorCode: string | undefined,
+): ControlError {
+  const why = stderr.trim();
+  const missing =
+    spawnErrorCode === 'ENOENT' ||
+    (spawnErrorCode === undefined && why.includes('ENOENT'));
+  return new ControlError(
+    missing ? 'CAPABILITY_UNAVAILABLE' : 'REMOTE_ERROR',
+    `${op} did not complete: ${why || 'adb process died without an exit code'}`,
+    detail,
+    missing ? ADB_INSTALL_HINT : undefined,
+  );
+}
+
 function needSerial(serial: string): string {
   if (typeof serial !== 'string') {
     throw new ControlError('BAD_ARGS', 'adb serial must be a string', { received: typeof serial });
@@ -827,7 +850,7 @@ export async function listDir(serial: string, remotePath: string, timeoutMs = 15
 
 // adb pull / push stream the file themselves (we only observe exit status), so
 // unlike shell commands these never load a binary into memory.
-function spawnWait(argv: string[], timeoutMs: number): Promise<{ code: number | null; signal: string | null; stderr: string; timedOut: boolean }> {
+function spawnWait(argv: string[], timeoutMs: number): Promise<{ code: number | null; signal: string | null; stderr: string; timedOut: boolean; spawnErrorCode?: string }> {
   return new Promise((resolve) => {
     const cmd = argv[0] === 'adb' ? adbBin().bin : argv[0];
     const child = spawn(cmd, argv.slice(1), { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -835,6 +858,7 @@ function spawnWait(argv: string[], timeoutMs: number): Promise<{ code: number | 
     let err = '';
     let timedOut = false;
     let settled = false;
+    let spawnErrorCode: string | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     child.stderr.on('data', (d: Buffer) => {
       if (stderrLen < STDERR_CAP) {
@@ -847,7 +871,7 @@ function spawnWait(argv: string[], timeoutMs: number): Promise<{ code: number | 
       settled = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      resolve({ code, signal, stderr: err, timedOut });
+      resolve({ code, signal, stderr: err, timedOut, spawnErrorCode });
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -859,6 +883,10 @@ function spawnWait(argv: string[], timeoutMs: number): Promise<{ code: number | 
     }, timeoutMs);
     child.once('error', (e) => {
       err += `\n${e.message}`;
+      // Capture the code (e.g. 'ENOENT' when adb is missing) the same way
+      // spawnAdb does, so callers branch on the code instead of sniffing
+      // stderr text alone.
+      spawnErrorCode = errCodeOf(e) || undefined;
       finish(null, null);
     });
     child.once('close', () => finish(child.exitCode, child.signalCode));
@@ -873,6 +901,13 @@ export async function pullFile(serial: string, remotePath: string, localPath: st
   const lp = needLocalPath(localPath, 'localPath');
   mkdirSync(dirname(lp), { recursive: true });
   const res = await spawnWait(['adb', '-s', serial, 'pull', rp, lp], timeoutMs);
+  // Null exit code without a timeout: the child never exited cleanly (spawn
+  // failure such as ENOENT, or a kill). Classify it the listDevices way —
+  // missing adb is a capability absence with the install hint, not a remote
+  // failure and never a silent "nothing pulled".
+  if (res.code === null && !res.timedOut) {
+    throw spawnWaitNullExitError(`pull ${rp}`, { serial, remotePath: rp }, res.stderr, res.spawnErrorCode);
+  }
   if (res.code !== 0 || res.timedOut) {
     throw new ControlError(res.timedOut ? 'TIMEOUT' : 'REMOTE_ERROR', `pull ${rp} failed: ${res.stderr.trim().slice(0, 200) || 'adb pull exit ' + res.code}`, { serial, remotePath: rp });
   }
@@ -890,6 +925,12 @@ export async function pushFile(serial: string, localPath: string, remotePath: st
   const lp = needLocalPath(localPath, 'localPath');
   if (!existsSync(lp)) throw new ControlError('BAD_ARGS', `local file does not exist: ${lp}`, { localPath: lp });
   const res = await spawnWait(['adb', '-s', serial, 'push', lp, rp], timeoutMs);
+  // Same classification as pullFile: null exit without timeout is a spawn
+  // failure (missing adb → CAPABILITY_UNAVAILABLE + hint) or a kill — never
+  // a silent "pushed 0 bytes" success.
+  if (res.code === null && !res.timedOut) {
+    throw spawnWaitNullExitError(`push -> ${rp}`, { serial, remotePath: rp }, res.stderr, res.spawnErrorCode);
+  }
   if (res.code !== 0 || res.timedOut) {
     throw new ControlError(res.timedOut ? 'TIMEOUT' : 'REMOTE_ERROR', `push -> ${rp} failed: ${res.stderr.trim().slice(0, 200) || 'adb push exit ' + res.code}`, { serial, remotePath: rp });
   }
@@ -1076,9 +1117,13 @@ export async function recordScreen(
   const r = await adbExec(serial, shell, timeoutMs);
   if (r.code !== 0) {
     await adbExec(serial, `rm -f ${remote}`, 10000).catch(() => undefined);
-    // A null code means the process was killed (no exit code observed) — the
-    // clip is likely truncated, so it must not be reported as a complete
-    // recording. Only a clean exit 0 is a success.
+    // Two null-code causes, told apart by adbExec's own `missing` flag: a
+    // spawn failure (adb binary absent) is a capability absence with the
+    // install hint — NOT a truncated-clip story. A genuine kill/timeout keeps
+    // the truncation wording below.
+    if (r.missing) {
+      throw new ControlError('CAPABILITY_UNAVAILABLE', 'screenrecord could not start: the adb binary is missing (ENOENT)', { serial }, ADB_INSTALL_HINT);
+    }
     if (r.code === null) throw new ControlError('REMOTE_ERROR', 'screenrecord produced no exit code (process killed or timed out); the clip may be truncated', { serial, seconds });
     throw new ControlError('REMOTE_ERROR', `screenrecord failed: ${(r.stderr || r.stdout).trim().slice(0, 200) || 'exit ' + r.code}`, { serial, seconds });
   }
