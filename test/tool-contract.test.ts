@@ -9,7 +9,7 @@
 // are untouched.
 import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -447,5 +447,60 @@ describe('d1e5866 mechanism 4 (characterization): the phantom-token regex bounda
     // be reported as a phantom — a false positive the scanner cannot avoid
     // without parser-grade extraction (the documented rejection, file header).
     expect([...('Adb_exec'.matchAll(SNAKE_RE))].map((m) => m[0])).toEqual(['db_exec']);
+  });
+});
+
+// ps-sshd audit-event documentation ratchet (unit after b6cff11). The README's
+// audit-event list was claimed "complete against a grep" twice — once in the
+// tree, once in the 8a81bf4 commit message — and both times the claim was not
+// backed by a mechanical grep: the list still lacked shell_request,
+// subsystem_open and subsystem_open_failed. This ratchet IS that grep, run by
+// the suite: every literal audit()/audit_append() event name in the ps-sshd
+// C++ sources must be named in the ps-sshd README.
+//
+// Coverage, stated honestly:
+//  - The 5 variable-derived names in cb_auth_pubkey (auth_probe_ok,
+//    auth_probe_rejected, auth_success, auth_key_unknown,
+//    auth_state_rejected) are assigned through `event = ...`, not literals, so
+//    this ratchet CANNOT check them; they stay README-documented but unpinned.
+//  - KNOWN WEAKNESS (accepted, written down): a name that appears ANYWHERE in
+//    the README — prose elsewhere, not the event list — satisfies this. It
+//    pins "documented somewhere in the operator-facing doc", not "documented
+//    in the event list".
+//  - The literal-name count is pinned at the bottom so the next reader can
+//    tell whether coverage went up or down when the C++ side grows.
+
+describe('ps-sshd audit-event documentation consistency', () => {
+  it('every literal audit()/audit_append() event name appears in the ps-sshd README', () => {
+    const srcDir = join(REPO_ROOT, 'src', 'ps-sshd', 'src');
+    const readme = readFileSync(join(REPO_ROOT, 'src', 'ps-sshd', 'README.md'), 'utf8');
+    // Same call shape the generator used (gen-audit-events.cjs): `audit(` or
+    // `audit_append(` followed by receiver argument(s), then a quoted
+    // lower_snake literal, within one call. Bounded so a far-away quoted
+    // string cannot latch on; spans newlines so a wrapped call still matches.
+    const callRe = /audit(?:_append)?\(\s*[^,)]{0,160}?,\s*"([a-z_]{2,})"/g;
+    const found = new Map<string, string[]>();
+    for (const f of readdirSync(srcDir).sort()) {
+      if (!/\.(?:cpp|h)$/.test(f)) continue;
+      const text = readFileSync(join(srcDir, f), 'utf8');
+      for (const m of text.matchAll(callRe)) {
+        const name = m[1];
+        const line = text.slice(0, m.index).split('\n').length;
+        if (!found.has(name)) found.set(name, []);
+        found.get(name)!.push(`${f}:${line}`);
+      }
+    }
+    // Non-empty + anchor guards (same discipline as trackedTsFiles): a scan
+    // that finds nothing is a broken scanner, not a clean bill.
+    expect(found.size, 'audit-event scan found nothing — scanner broken or call shape changed').toBeGreaterThan(0);
+    expect(found.has('connection_established'), 'anchor event missing — scanner missed a known call site').toBe(true);
+    const undocumented = [...found.entries()]
+      .filter(([name]) => !readme.includes(name))
+      .map(([name, sites]) => `${name} emitted at ${sites.join(', ')} but not named in src/ps-sshd/README.md`);
+    expect(undocumented.sort()).toEqual([]);
+    // Coverage ratchet: the literal-name count this test pins. A future audit
+    // call moves this number; the edit must be deliberate, and the diff shows
+    // coverage changing. (The 5 variable-derived names are NOT counted.)
+    expect(found.size, 'literal audit-event count changed — update this ratchet deliberately').toBe(20);
   });
 });
