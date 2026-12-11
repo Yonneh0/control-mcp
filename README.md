@@ -98,10 +98,10 @@ Nothing is asserted that was not observed:
   (`hosts.json`) keeps every host already referenced or remembered working. Only
   hosts that exist *nowhere else* are unknown, and referencing
   `user@address` on any host tool registers one on the spot. The local tools
-  (`net_probe`, `wol_wake`, `arp_table`, `cdp_discover`) and the
+  (`net_probe`, `wol_wake`, `net_local`) and the
   adb tools keep working with no config at all.
 
-## Tools (31)
+## Tools (30)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -213,10 +213,13 @@ clumsily)
   required there; its absence is a BAD_ARGS refusal named after the tcp action).
 - `wol_wake` — magic packet, fanned out to every IPv4 interface's directed broadcast
   plus `255.255.255.255`, with a per-target sent/failed result.
-- `arp_table` — this machine's ARP cache, for cross-checking MACs before waking.
-- `cdp_discover` — raw-socket CDP listener on one adapter; raw sockets typically
-  need an elevated control-mcp process, and a listener that cannot start answers
-  `REMOTE_ERROR` rather than an empty scan.
+- `net_local` — discovery on the control machine itself (actions `arp` / `cdp`):
+  this machine's ARP cache, for cross-checking MACs before waking; and a raw-socket
+  CDP listener on one adapter. Both keep their honest emptiness — an empty ARP table
+  means the arp command yielded nothing parseable, zero neighbours means none were
+  observed — and a CDP listener that cannot start (raw sockets typically need an
+  elevated control-mcp process) answers `CAPABILITY_UNAVAILABLE` as a LOCAL failure
+  of this machine, never an empty scan and never a verdict about a target.
 
 **RDP** (Windows)
 - `rdp_connect` (`connect` / `disconnect` / `status`) — creates the in-process
@@ -591,8 +594,8 @@ transport; set a password or change NLA from the console.
 - **adb is optional.** Absent, `adb_device status` answers `available: false` with the
   reason and the adb tools answer `CAPABILITY_UNAVAILABLE`; nothing else is affected.
 - Local networking tools shell out to Windows built-ins (`ping.exe`, `arp.exe`,
-  `cmdkey.exe`, `powershell`); `cdp_discover` additionally needs an elevated
-  control-mcp process for its raw socket.
+  `cmdkey.exe`, `powershell`); `net_local` (cdp action) additionally needs an
+  elevated control-mcp process for its raw socket.
 
 ## Build, typecheck, test
 

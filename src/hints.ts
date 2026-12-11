@@ -9,7 +9,7 @@ export const DEFAULT_HINTS: Record<ErrCode, string> = {
   AUTH_FAILED:
     'the host answered but rejected the credential; confirm the user in config.toml is the account that accepts this key/password and that privateKeyPath/password/passwordEnv resolve. A blank-password Windows account is deliberately unreachable over the network. Re-check with host_probe (action "status").',
   HOST_UNREACHABLE:
-    'nothing answered this address; confirm the box is powered (wake its MAC from arp_table via wol_wake) and that address/alternateAddresses are right. A timeout means firewalled or down; a connection-refused means the host is up but nothing listens on that port. host_probe gives a per-interface verdict.',
+    'nothing answered this address; confirm the box is powered (wake its MAC from net_local (action "arp") via wol_wake) and that address/alternateAddresses are right. A timeout means firewalled or down; a connection-refused means the host is up but nothing listens on that port. host_probe gives a per-interface verdict.',
   CAPABILITY_UNAVAILABLE:
     'this action is not configured or not possible for the target; host_probe explains why (RDP not declared, adb not installed, in-process MsRdpEx cannot hold a session). Configure the capability in config.toml or use the supported fallback named in the message.',
   TRANSPORT_SEVERED_RISK:

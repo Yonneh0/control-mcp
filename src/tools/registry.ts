@@ -1989,7 +1989,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
               'BAD_ARGS',
               `power cycle ${h.name}: wake=true but no MAC is known for this host — pass mac, or register it with host_registry (action "remember", mac:...).`,
               { host: h.name },
-              'get the MAC from the box itself (ip link / Get-NetAdapter) or from arp_table while it is up, then host_registry (action "remember") to store it',
+              'get the MAC from the box itself (ip link / Get-NetAdapter) or from net_local (action "arp") while it is up, then host_registry (action "remember") to store it',
             );
           }
           const { snapshot, duplicate } = await p.powerOps.start({
@@ -2066,32 +2066,44 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     },
   );
 
-  p.noArgs(
-    'arp_table',
-    'Read this machine ARP route cache (address to MAC) so MACs and addresses can be cross-checked; an empty table honestly means the arp command yielded nothing parseable.',
-    async () => {
-      const entries = await localArpTable();
-      return toolText(
-        entries.map((e) => `${e.address} ${e.mac ?? '(no mac)'}${e.iface ? ' on ' + e.iface : ''}`).join('\n') || 'arp table is empty',
-        { entries },
-      );
-    },
-  );
-
-  p.define(
-    'cdp_discover',
-    'Listen with a raw-socket CDP listener on a network interface (Get-NetAdapter InterfaceIndex) for Windows CDP neighbor frames up to timeoutMs; an empty result honestly means no neighbors were observed, and a listener that cannot run fails with CAPABILITY_UNAVAILABLE.',
-    {
-      interfaceIndex: z.number().int().min(0).max(32),
-      timeoutMs: z.number().int().min(1000).max(50000).default(15000),
-    },
-    async ({ interfaceIndex, timeoutMs }) => {
-      const neighbors = await p.listenCdpGuarded(interfaceIndex, timeoutMs);
-      if (neighbors === null) {
-        return toolError('CAPABILITY_UNAVAILABLE', 'the raw-socket CDP listener (powershell) could not start or exited abnormally on the control machine (this is a local failure, not a target failure); raw sockets typically need an elevated control-mcp process.', { interfaceIndex, timeoutMs }, 'run control-mcp elevated, or skip CDP discovery if raw-socket capture is not available here');
-      }
-      return toolText(`cdp interface ${interfaceIndex}: ${neighbors.length} neighbor(s)`, { interfaceIndex, timeoutMs, neighbors });
-    },
+  // The two former local-probe tools (this machine's ARP cache and the
+  // raw-socket CDP listener) merged into one action tool. Neither probes a
+  // remote host — both read the CONTROL machine itself — and both keep their
+  // verbatim emptiness semantics: an empty ARP table means "nothing parseable",
+  // zero CDP neighbours means "none observed", and a CDP listener that cannot
+  // run reports a LOCAL failure (CAPABILITY_UNAVAILABLE), never a verdict about
+  // a target. timeoutMs stays per-member: cdp keeps its 15000 default with the
+  // 1000..50000 bounds, arp takes none — deliberately not unified.
+  p.registerActionTool(
+    'net_local',
+    'Local network discovery on the control machine itself — both actions read THIS machine, never a target. arp: read this machine ARP route cache (address to MAC) so MACs and addresses can be cross-checked; an empty table honestly means the arp command yielded nothing parseable. cdp: listen with a raw-socket CDP listener on a network interface (Get-NetAdapter InterfaceIndex) for Windows CDP neighbor frames up to timeoutMs; an empty result honestly means no neighbors were observed, and a listener that cannot run fails with CAPABILITY_UNAVAILABLE — a local condition of the control machine (raw sockets typically need an elevated control-mcp process), never a verdict about the target.',
+    [
+      p.actionMember({
+        actions: ['arp'],
+        fields: {},
+        run: async () => {
+          const entries = await localArpTable();
+          return toolText(
+            entries.map((e) => `${e.address} ${e.mac ?? '(no mac)'}${e.iface ? ' on ' + e.iface : ''}`).join('\n') || 'arp table is empty',
+            { entries },
+          );
+        },
+      }),
+      p.actionMember({
+        actions: ['cdp'],
+        fields: {
+          interfaceIndex: z.number().int().min(0).max(32),
+          timeoutMs: z.number().int().min(1000).max(50000).default(15000),
+        },
+        run: async ({ interfaceIndex, timeoutMs }) => {
+          const neighbors = await p.listenCdpGuarded(interfaceIndex, timeoutMs);
+          if (neighbors === null) {
+            return toolError('CAPABILITY_UNAVAILABLE', 'the raw-socket CDP listener (powershell) could not start or exited abnormally on the control machine (this is a local failure, not a target failure); raw sockets typically need an elevated control-mcp process.', { interfaceIndex, timeoutMs }, 'run control-mcp elevated, or skip CDP discovery if raw-socket capture is not available here');
+          }
+          return toolText(`cdp interface ${interfaceIndex}: ${neighbors.length} neighbor(s)`, { interfaceIndex, timeoutMs, neighbors });
+        },
+      }),
+    ],
   );
 
   // ------------------------------------------------------------------- rdp --

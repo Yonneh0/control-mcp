@@ -366,8 +366,8 @@ export function parseArpLinux(text: string): ArpEntry[] {
   for (const line of text.split(/\r?\n/)) {
     // net-tools `arp -an` prefixes every entry with "? (IP) at "; busybox and
     // `arp -n` sometimes emit a bare leading IP. Accept both. The old pattern
-    // required a leading digit and matched NEITHER, so arp_table was silently
-    // empty on every real Linux host.
+    // required a leading digit and matched NEITHER, so the ARP reader was
+    // silently empty on every real Linux host.
     const m = /^\??\s*\(?([0-9.]+)\)?\s+at\s+(?:<incomplete>|([0-9a-fA-F:]{17})).*?\bon\s+(\S+)/.exec(line);
     if (m) out.push({ address: m[1], mac: m[2]?.toUpperCase() ?? null, iface: m[3], source: 'arp' });
   }

@@ -387,15 +387,18 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
   // the top-level description is free to be the intent line like everywhere
   // else. Bucket ratchet: descriptionFirst grows and pendingDescription
   // shrinks with every consolidation unit; exact counts so a NEW tool missing
-  // the field fails here too.
+  // the field fails here too. The third bucket (tools without a schema at all)
+  // was RETIRED when its last member, arp_table, merged into net_local — the
+  // identity is now two buckets; a schema-less tool reappearing fails loudly
+  // below instead of resurrecting the dead bucket.
   it('every registered tool puts description first; bucket ratchet exact', () => {
     let descriptionFirst = 0;
     let pendingDescription = 0;
-    let noSchema = 0;
     for (const [name, t] of tools) {
       if (t.inputSchema === undefined) {
-        noSchema++;
-        continue;
+        expect.fail(
+          `tool "${name}" registered without an inputSchema — the noSchema bucket was retired in the net merge; give it a schema or extend this ratchet deliberately`,
+        );
       }
       const shape = shapeOf(t.inputSchema) ?? {};
       const keys = Object.keys(shape);
@@ -416,8 +419,9 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // tools (win_security, win_maintenance) + 1 shell action tool (shell)
     // + 1 rdp action tool (rdp_input) + 1 monitor action tool (monitor)
     // + 1 power action tool (power) + 2 host action tools (host_probe,
-    // host_registry). Ratchet UP as each merge unit lands.
-    expect(descriptionFirst).toBe(22);
+    // host_registry) + 1 net action tool (net_local). Ratchet UP as each
+    // merge unit lands.
+    expect(descriptionFirst).toBe(23);
     // Not-yet-merged tools awaiting their unit's description field. The shell
     // merge removed 3 pending tools; the rdp merge removed 4 more; the monitor
     // merge removed 3 (monitor_start/monitor_stop/monitor_events — monitor_list
@@ -426,13 +430,10 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // tool, which carries description first); the host merge removed 3 more
     // (host_status and host_metrics joined host_probe, host_forget joined
     // host_registry — host_remember was the exempt one, host_list the noArgs
-    // one): 11 - 3 = 8.
-    expect(pendingDescription).toBe(8);
-    // noArgs tools (no inputSchema at all): arp_table. host_list LEFT this
-    // bucket in the host merge (host_registry carries an inputSchema);
-    // monitor_list left earlier: 2 - 1 = 1.
-    expect(noSchema).toBe(1);
-    expect(descriptionFirst + pendingDescription + noSchema).toBe(tools.size);
+    // one); the net merge removed the last flat-schema straggler from this
+    // bucket (cdp_discover joined net_local): 8 - 1 = 7.
+    expect(pendingDescription).toBe(7);
+    expect(descriptionFirst + pendingDescription).toBe(tools.size);
   });
 
   it('no action tool advertises more than 8 union branches (lead cap)', () => {
