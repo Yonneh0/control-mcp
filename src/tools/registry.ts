@@ -792,7 +792,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
         .string()
         .max(HOST_DESCRIPTION_MAX)
         .optional()
-        .describe(`Free-text note shown on every status surface, e.g. "Development Linux Inference Server (CUDA)" (max ${HOST_DESCRIPTION_MAX} chars)`),
+        .describe(`Free-text note persisted on the host record and shown on every status surface, e.g. "Development Linux Inference Server (CUDA)" (max ${HOST_DESCRIPTION_MAX} chars). Describes WHAT THIS HOST IS for operators — not what a call or session is doing: call-purpose text does not belong here; it is stored verbatim and read by every later status query.`),
       usage: z
         .enum(HOST_USAGES)
         .optional()
@@ -946,6 +946,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     'exec',
     'Run a shell command on a host over SSH and report stdout/stderr/exit code/truncation; commands that would stop the service carrying the live transport are refused with TRANSPORT_SEVERED_RISK unless override is "sever-transport".',
     {
+      description: z.string().min(1).max(200).describe(INTENT_DESCRIPTION),
       host: z.string().optional().describe('Host name or address'),
       command: z.string().min(1).describe('Shell command for the host platform'),
       timeoutMs: z.number().int().min(100).max(120000).default(30000).describe('Kill the command after this many ms'),
@@ -965,6 +966,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     'admin_exec',
     'Run a command over SSH expecting administrator effect. Elevation is NOT faked or added: control-mcp runs the command on the same SSH connection and first measures the effective privilege of that account (Windows: the session mandatory-integrity label - High S-1-16-12288 or System S-1-16-16384 both count as elevated; Linux: whether uid is 0). If the account is not privileged the command still runs with whatever rights it has and access-denied comes back from the target. Same safety gate as exec; there is no runas/UAC wrapper.',
     {
+      description: z.string().min(1).max(200).describe(INTENT_DESCRIPTION),
       host: z.string().optional().describe('Host name or address'),
       command: z.string().min(1).describe('Shell command for the host platform'),
       timeoutMs: z.number().int().min(100).max(120000).default(30000),
@@ -1579,6 +1581,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     'file_write',
     'Write (or append) text to a remote file over SFTP as UTF-8 and report the byte count. Without append, an existing destination is refused unless overwrite:true and a directory target is refused — the same guard as file_upload. For targeted edits use file_patch. This is a blind overwrite (no match check): text copied back from sanitized tool output can write escape sequences literally, so for byte-exact round-trips use file_download/file_upload instead.',
     {
+      description: z.string().min(1).max(200).describe(INTENT_DESCRIPTION),
       host: z.string().optional(),
       remotePath: z.string().min(1),
       content: z.string().default('').describe('Text to write as UTF-8; an empty string truncates the file (or appends nothing)'),
@@ -1662,6 +1665,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     'file_patch',
     'Apply targeted string edits to a remote text file (read -> patch -> write over SFTP). Each edit\'s oldString must match exactly once unless replaceAll:true; a 0-match or ambiguous match refuses the WHOLE patch, so no edit lands on its own. Binary files, files that are not valid UTF-8, and files over 8 MiB are refused rather than rewritten — patching decodes and re-encodes, so undecodable bytes would be permanently replaced.',
     {
+      description: z.string().min(1).max(200).describe(INTENT_DESCRIPTION),
       host: z.string().optional(),
       remotePath: z.string().min(1),
       edits: z
@@ -2652,6 +2656,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     'key_rotate',
     'Inspect or drive control-mcp managed SSH key rotation for one host. status: read-only lineage table (no connection is made). rotate: force a rotation now — ignores the 7-day age gate, injects the new public key remotely, and verifies with a real authentication attempt before any local commit. purge: remove retired keys past their retention window from the remote authorized_keys and the local lineage (respects purgeAt; the force variant is deliberately not exposed). Results are reported as measured: a skipped, partial, or failed rotation is never presented as a completed one.',
     {
+      description: z.string().min(1).max(200).describe(INTENT_DESCRIPTION),
       host: z.string().describe('Host name / keys-registry id, e.g. "x1-sshd"'),
       action: z.enum(['status', 'rotate', 'purge']).describe('status = lineage table (read-only); rotate = force rotation; purge = purge due retired keys'),
     },

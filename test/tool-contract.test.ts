@@ -358,19 +358,50 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     return typeof s.safeParse === 'function' ? s._zod?.def?.shape : (schema as Record<string, unknown>);
   };
 
-  it('every tool whose schema carries an args union declares description as its first key', () => {
-    // Lead ruling: the operator-facing intent line is the top-level FIRST key,
-    // outside args. (Unmerged stragglers keep their shapes and gain the same
-    // field in the follow-up commit; this assertion widens to every tool then.)
-    let checked = 0;
+  // Lead ruling: `description` is the operator-facing intent line and the
+  // FIRST schema key of every tool — with ONE exemption: host_remember's
+  // `description` is a PERSISTED operator note on the host record
+  // (registry.ts), not the call-intent field. It must not be renamed,
+  // reordered, or given a second field (renaming forges the on-disk host
+  // store to buy a nicer UI row); its describe() carries the guard instead.
+  // Bucket ratchet: descriptionFirst grows and pendingDescription shrinks
+  // with every consolidation unit; exact counts so a NEW tool missing the
+  // field fails here too.
+  const FIRST_KEY_EXEMPT = new Set(['host_remember']);
+
+  it('every registered tool puts description first (host_remember exempt); bucket ratchet exact', () => {
+    let descriptionFirst = 0;
+    let pendingDescription = 0;
+    let noSchema = 0;
     for (const [name, t] of tools) {
-      if (t.inputSchema === undefined) continue;
-      const shape = shapeOf(t.inputSchema);
-      if (!shape || !('args' in shape)) continue;
-      checked++;
-      expect(Object.keys(shape)[0], `${name}: first schema key`).toBe('description');
+      if (FIRST_KEY_EXEMPT.has(name)) continue;
+      if (t.inputSchema === undefined) {
+        noSchema++;
+        continue;
+      }
+      const shape = shapeOf(t.inputSchema) ?? {};
+      const keys = Object.keys(shape);
+      if (keys[0] === 'description') {
+        descriptionFirst++;
+        continue;
+      }
+      // Any tool that DOES carry a description must carry it first; one
+      // without is pending until its consolidation unit lands — and must
+      // not smuggle a description in at a non-first position meanwhile.
+      pendingDescription++;
+      if ('description' in shape) {
+        expect(keys[0], `${name}: description present but not first`).toBe('description');
+      }
     }
-    expect(checked, 'no action tools registered — capture is broken').toBeGreaterThan(0);
+    // 7 adb action tools + 5 stragglers (exec, admin_exec, file_write,
+    // file_patch, key_rotate). Ratchet UP as each merge unit lands.
+    expect(descriptionFirst).toBe(12);
+    // Not-yet-merged tools awaiting their unit's description field.
+    expect(pendingDescription).toBe(32);
+    // noArgs tools (no inputSchema at all): host_list, shell_list,
+    // monitor_list, arp_table — merged in later units.
+    expect(noSchema).toBe(4);
+    expect(descriptionFirst + pendingDescription + noSchema).toBe(tools.size - FIRST_KEY_EXEMPT.size);
   });
 
   it('no action tool advertises more than 8 union branches (lead cap)', () => {
