@@ -94,7 +94,7 @@ function exitLabel(res: ExecResult): string {
 // at its boundary (before registering a tracked cycle) as well: before this
 // hoist, a self-targeted tracked cycle registered synchronously and
 // only failed inside power() asynchronously, leaving a phantom in the tracked
-// list that power_status then reported as a running cycle.
+// list that the status action then reported as a running cycle.
 function selfTargetRefusal(host: ResolvedHost): ControlError | null {
   const me = localInfo();
   const localAddrs = new Set<string>(me.addresses.map((a) => a.address.toLowerCase()));
@@ -1854,46 +1854,6 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     },
   );
 
-  p.define(
-    'wol_wake',
-    'Send the Wake-on-LAN magic packet for a MAC address over the LAN and report per-target socket-send results — a successful send is NOT evidence the frame reached the NIC, and not evidence the machine woke. Pass address (the IP you expect it to answer on) and the server keeps a wake-watch on it: the call returns immediately with a watch id, power_status reports watching / awake (+Ns) / timeout, and a second wol_wake for the same MAC while that watch runs sends NOTHING (it returns the running snapshot instead). Without an explicit broadcast target it fans out to every IPv4 interface\'s directed broadcast plus 255.255.255.255; malformed MACs fail with BAD_ARGS.',
-    {
-      mac: z.string().min(1),
-      broadcast: z.string().optional(),
-      port: z.number().int().min(1).max(65535).optional(),
-      address: z.string().optional(),
-      observeMs: z.number().int().min(15000).max(900000).default(180000),
-      probeIntervalMs: z.number().int().min(1000).max(60000).default(5000),
-    },
-    async ({ mac, broadcast, port, address, observeMs, probeIntervalMs }) => {
-      if (address === undefined) {
-        const results = await sendWake(mac, { broadcast, port });
-        return toolText(
-          `${wolSummary(mac, results)}\nNo address given, so nothing is observing the result. Pass address=<the IP it should answer on> and the server watches it, reports through power_status, and refuses duplicate packets for you.`,
-          { mac, results, observed: false },
-        );
-      }
-      const { snapshot, duplicate } = await p.wakeWatch.start({
-        mac,
-        address,
-        broadcast,
-        port,
-        timeoutMs: observeMs,
-        intervalMs: probeIntervalMs,
-      });
-      if (duplicate) {
-        return toolText(
-          `wake ${mac}: NOT RE-SENT — a wake-watch is already running. ${wakeWatchText(snapshot)}\n→ poll power_status instead of sending more packets; a magic packet does not boot a machine faster.`,
-          { mac, duplicate: true, watch: snapshot, hint: 'poll power_status; re-send only after a watch reports timeout, and then with address so it stays observed' },
-        );
-      }
-      return toolText(
-        `${wolSummary(mac, snapshot.sendResults)}\n${wakeWatchText(snapshot)}\n${describeWakeWatchPolicy()}`,
-        { mac, results: snapshot.sendResults, watch: snapshot, duplicate: false },
-      );
-    },
-  );
-
   // The old tracked-cycle tool and the old fire-and-forget power tool merged
   // into one `power` tool (lead ruling): one
   // action enum — shutdown/reboot are the fire-and-forget path, cycle is the
@@ -1905,6 +1865,15 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   // internal 30000 — deliberately not unified (each member keeps the timeout
   // its own state machine needs; see also the win_security/win_maintenance
   // per-action timeout pattern).
+  //
+  // Second fold (campaign unit 1): the old wake-packet tool and the old
+  // cycle-status reader joined this tool as actions wake and status. confirm:"yes" stays exactly where it was —
+  // required on shutdown/reboot/cycle, NOT on wake (a magic packet is not
+  // destructive) and not on status (a read). The wake honesty payload (send-is-
+  // not-evidence, watching / awake +Ns / timeout, per-interface fan-out,
+  // malformed-MAC BAD_ARGS, duplicate-watch refusal) and the status 'silence is
+  // reported as silence, never off' wording moved verbatim into the members and
+  // the description.
   const powerRefusal = (action: 'shutdown' | 'reboot' | 'cycle', host?: string) =>
     toolError(
       'BAD_ARGS',
@@ -1916,12 +1885,12 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
             : 'a shutdown is only undone by rebooting on site or a wake packet'
       }, so it must be requested intentionally.`,
       { action, host: host ?? null },
-      `re-issue with confirm:"yes"${action === 'cycle' ? '; read the result with power_status' : ''}`,
+      `re-issue with confirm:"yes"${action === 'cycle' ? '; read the result with power (action "status")' : ''}`,
     );
 
   p.registerActionTool(
     'power',
-    'Power a LAN host — one action enum for every loud operation. shutdown/reboot are fire-and-forget: issue the stop command (windows: shutdown /s /t 5 or /r /t 5, linux: systemctl poweroff or reboot) and report the exit; the box stays off until reached on site or woken (shutdown), or comes back up (reboot). cycle is a TRACKED power cycle: issue the stop, watch the address go silent, send one magic packet for a shutdown (a reboot sends none - the host is expected to answer on its own), watch it answer again, and keep a timestamped timeline; read it with power_status, never re-issue it to check progress. All three actions are destructive and require confirm:"yes". All refuse any host whose address is localhost/loopback or matches the machine running control-mcp. Remotely observable silence is NOT power state, so the tracked timeline says silent / answered and never off / on: silence is equally consistent with powered off, asleep, wedged mid-shutdown, or off-network.',
+    'Power a LAN host — one action enum for every loud operation. shutdown/reboot are fire-and-forget: issue the stop command (windows: shutdown /s /t 5 or /r /t 5, linux: systemctl poweroff or reboot) and report the exit; the box stays off until reached on site or woken (shutdown), or comes back up (reboot). cycle is a TRACKED power cycle: issue the stop, watch the address go silent, send one magic packet for a shutdown (a reboot sends none - the host is expected to answer on its own), watch it answer again, and keep a timestamped timeline; read it with the status action, never re-issue it to check progress. shutdown/reboot/cycle are destructive and require confirm:"yes"; wake and status do not. wake sends the Wake-on-LAN magic packet for a MAC address over the LAN and reports per-target socket-send results — a successful send is NOT evidence the frame reached the NIC, and not evidence the machine woke; pass address (the IP you expect it to answer on) and the server keeps a wake-watch on it: the call returns immediately with a watch id, status reports watching / awake (+Ns) / timeout, and a second wake for the same MAC while that watch runs sends NOTHING (it returns the running snapshot instead); without an explicit broadcast target it fans out to every IPv4 interface\'s directed broadcast plus 255.255.255.255; malformed MACs fail with BAD_ARGS. status reads tracked power cycles and wake-watches: phase, the measured timeline (when the address went silent, when the magic packet went out, when it answered again), probe counts, and the verdict. Poll-based, never push — this is how you check a cycle instead of re-issuing it. Silence is reported as silence, never as "off"; empty output honestly means nothing is being tracked by this server process. shutdown/reboot/cycle refuse any host whose address is localhost/loopback or matches the machine running control-mcp. Remotely observable silence is NOT power state, so the tracked timeline says silent / answered and never off / on: silence is equally consistent with powered off, asleep, wedged mid-shutdown, or off-network.',
     [
       p.actionMember({
         actions: ['shutdown', 'reboot'],
@@ -1943,7 +1912,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           const tail =
             action === 'reboot'
               ? 'the box will come back up; re-probe with host_probe (action "status").'
-              : 'the box powers off; reach it again only by rebooting it on site, unless it answers a wake packet (see wol_wake or power action "cycle", and note the NIC must be armed).';
+              : 'the box powers off; reach it again only by rebooting it on site, unless it answers a wake packet (see power action "wake" or action "cycle", and note the NIC must be armed).';
           return toolText(
             `power ${h.name} (${action}): "${pw.command}" issued; ${exitLabel(pw.result)} -- ${tail} ${pw.note} Classification: ${hostClassification(h)}.`,
             { host: h.name, action, command: pw.command, exitCode: pw.result.code, signal: pw.result.signal, timedOut: pw.result.timedOut, stdout: pw.result.stdout, stderr: pw.result.stderr, truncated: pw.result.truncated, durationMs: pw.result.durationMs, note: pw.note, classification: usageOfResolvedHost(h) },
@@ -1973,8 +1942,9 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           // shared-address guard used to live only inside power(), which the
           // cycle reaches asynchronously from issue() — by then start() had
           // already registered the cycle, so a refused self-target left a
-          // phantom in power_status. Refuse here, before anything is
-          // registered; power() keeps the same guard as belt-and-braces.
+          // phantom entry that the status action would list. Refuse here,
+          // before anything is registered; power() keeps the same guard as
+          // belt-and-braces.
           const refusal = selfTargetRefusal(h);
           if (refusal !== null) throw refusal;
           if (mac !== undefined && mac !== '' && !wake) {
@@ -2019,8 +1989,8 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           });
           if (duplicate) {
             return toolText(
-              `power cycle ${h.name}: NOT RE-ISSUED — a cycle is already running. ${snapshot.verdict}\n→ read power_status ${h.name}; issuing another shutdown into a running cycle changes nothing except the risk.`,
-              { host: h.name, duplicate: true, cycle: snapshot, hint: `power_status ${h.name}` },
+              `power cycle ${h.name}: NOT RE-ISSUED — a cycle is already running. ${snapshot.verdict}\n→ read power (action "status") ${h.name}; issuing another shutdown into a running cycle changes nothing except the risk.`,
+              { host: h.name, duplicate: true, cycle: snapshot, hint: `power (action "status") ${h.name}` },
             );
           }
           const usage = usageOfResolvedHost(h);
@@ -2029,41 +1999,85 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
               ? `\nCAUTION: ${h.name} is classified production${usage.explicit ? '' : ' by default (never classified)'} — anything served on it stopped for the duration of this cycle.`
               : '';
           return toolText(
-            `power cycle ${h.name} started (${mode}${force ? ', forced' : ''}${mode === 'reboot' ? ', no wake (reboot mode)' : useMac ? `, wake via ${useMac}` : ', no wake'}): observing ${h.address} every ${probeIntervalMs}ms.\nclassification: ${hostClassification(h)}${caution}\n${describePowerCyclePolicy()}\nRead it with power_status ${h.name}.`,
+            `power cycle ${h.name} started (${mode}${force ? ', forced' : ''}${mode === 'reboot' ? ', no wake (reboot mode)' : useMac ? `, wake via ${useMac}` : ', no wake'}): observing ${h.address} every ${probeIntervalMs}ms.\nclassification: ${hostClassification(h)}${caution}\n${describePowerCyclePolicy()}\nRead it with power (action "status") ${h.name}.`,
             { host: h.name, cycle: snapshot, duplicate: false, classification: usage, description: h.description ?? null },
           );
         },
       }),
+      // The old wake-packet tool folded in as action `wake`. Per-member parameters preserved
+      // exactly (mac required; observeMs 180000/15000..900000; probeIntervalMs
+      // 5000/1000..60000) — deliberately not unified with the control members.
+      // No confirm gate: a magic packet is not destructive.
+      p.actionMember({
+        actions: ['wake'],
+        fields: {
+          mac: z.string().min(1),
+          broadcast: z.string().optional(),
+          port: z.number().int().min(1).max(65535).optional(),
+          address: z.string().optional(),
+          observeMs: z.number().int().min(15000).max(900000).default(180000),
+          probeIntervalMs: z.number().int().min(1000).max(60000).default(5000),
+        },
+        run: async ({ mac, broadcast, port, address, observeMs, probeIntervalMs }) => {
+          if (address === undefined) {
+            const results = await sendWake(mac, { broadcast, port });
+            return toolText(
+              `${wolSummary(mac, results)}\nNo address given, so nothing is observing the result. Pass address=<the IP it should answer on> and the server watches it, reports through power (action "status"), and refuses duplicate packets for you.`,
+              { mac, results, observed: false },
+            );
+          }
+          const { snapshot, duplicate } = await p.wakeWatch.start({
+            mac,
+            address,
+            broadcast,
+            port,
+            timeoutMs: observeMs,
+            intervalMs: probeIntervalMs,
+          });
+          if (duplicate) {
+            return toolText(
+              `wake ${mac}: NOT RE-SENT — a wake-watch is already running. ${wakeWatchText(snapshot)}\n→ poll power (action "status") instead of sending more packets; a magic packet does not boot a machine faster.`,
+              { mac, duplicate: true, watch: snapshot, hint: 'poll power (action "status"); re-send only after a watch reports timeout, and then with address so it stays observed' },
+            );
+          }
+          return toolText(
+            `${wolSummary(mac, snapshot.sendResults)}\n${wakeWatchText(snapshot)}\n${describeWakeWatchPolicy()}`,
+            { mac, results: snapshot.sendResults, watch: snapshot, duplicate: false },
+          );
+        },
+      }),
+      // The old cycle-status reader folded in as action `status`. Read-only, no confirm gate;
+      // the optional id filter and both honesty clauses are preserved verbatim.
+      p.actionMember({
+        actions: ['status'],
+        fields: {
+          id: z.string().optional(),
+        },
+        run: async ({ id }) => {
+          if (id !== undefined) {
+            const cycle = p.powerOps.snapshot(id);
+            if (cycle !== null) return toolText(`${cycle.id}: ${cycle.verdict}`, { cycle });
+            const wake = p.wakeWatch.snapshot(id);
+            if (wake !== null) return toolText(wakeWatchText(wake), { watch: wake });
+            throw new ControlError(
+              'BAD_ARGS',
+              `no tracked cycle or wake-watch named "${id}"`,
+              { id },
+              'call power (action "status") with no id to list everything this server is tracking (a restart clears them)',
+            );
+          }
+          const cycles = p.powerOps.list();
+          const wakes = p.wakeWatch.list();
+          if (cycles.length === 0 && wakes.length === 0) {
+            return toolText('nothing tracked: no power cycles and no wake-watches in this server process (they do not survive a restart)', { cycles: [], watches: [] });
+          }
+          const lines: string[] = [];
+          if (cycles.length > 0) lines.push(...cycles.map((c) => `${c.id}: ${c.verdict}`));
+          if (wakes.length > 0) lines.push(...wakes.map(wakeWatchText));
+          return toolText(lines.join('\n'), { cycles, watches: wakes });
+        },
+      }),
     ],
-  );
-
-  p.define(
-    'power_status',
-    'Read tracked power cycles and wake-watches: phase, the measured timeline (when the address went silent, when the magic packet went out, when it answered again), probe counts, and the verdict. Poll-based, never push — this is how you check a cycle instead of re-issuing it. Silence is reported as silence, never as "off". Empty output honestly means nothing is being tracked by this server process.',
-    { id: z.string().optional() },
-    async ({ id }) => {
-      if (id !== undefined) {
-        const cycle = p.powerOps.snapshot(id);
-        if (cycle !== null) return toolText(`${cycle.id}: ${cycle.verdict}`, { cycle });
-        const wake = p.wakeWatch.snapshot(id);
-        if (wake !== null) return toolText(wakeWatchText(wake), { watch: wake });
-        throw new ControlError(
-          'BAD_ARGS',
-          `no tracked cycle or wake-watch named "${id}"`,
-          { id },
-          'call power_status with no id to list everything this server is tracking (a restart clears them)',
-        );
-      }
-      const cycles = p.powerOps.list();
-      const wakes = p.wakeWatch.list();
-      if (cycles.length === 0 && wakes.length === 0) {
-        return toolText('nothing tracked: no power cycles and no wake-watches in this server process (they do not survive a restart)', { cycles: [], watches: [] });
-      }
-      const lines: string[] = [];
-      if (cycles.length > 0) lines.push(...cycles.map((c) => `${c.id}: ${c.verdict}`));
-      if (wakes.length > 0) lines.push(...wakes.map(wakeWatchText));
-      return toolText(lines.join('\n'), { cycles, watches: wakes });
-    },
   );
 
   // The two former local-probe tools (this machine's ARP cache and the

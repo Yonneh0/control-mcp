@@ -10,8 +10,17 @@
 // "started" success text for a self-targeted cycle and left a phantom entry
 // in power_status). After the merge, the cycle/power pins below were
 // retargeted to the unified `power` tool; every pinned behavior survived the
-// move, and the wol_wake / power_status pins are unchanged (those tools
-// stayed put).
+// move, and the wol_wake / power_status pins were carried over unchanged at
+// the time.
+//
+// SECOND MERGE (campaign unit 1): wol_wake and power_status folded into `power`
+// as actions `wake` and `status` — 30 -> 28 tools. confirm:"yes" stayed exactly
+// where it was (the destructive three only; wake and status are ungated — a
+// magic packet is not destructive and a status read is not an action). The pins
+// below were retargeted to the merged surface, not weakened: every wake/status
+// behavior assertion (shape, defaults, silence wording, empty-means-empty,
+// unknown-id refusal, phantom-cycle regression) still exists against the new
+// call shape.
 //
 // No test here touches the network or a real clock: cycle starts are pinned
 // under fake timers without advancing them (registration is synchronous; the
@@ -74,7 +83,7 @@ describe('power/WoL tool surfaces (characterization)', () => {
     expect(Object.keys(shape).sort()).toEqual(['args', 'description']);
     const args = shape.args as any;
     const options = (args.options ?? args._zod?.def?.options) as any[];
-    expect(options.length).toBe(2);
+    expect(options.length).toBe(4);
     const find = (action: string) => {
       const opt = options.find((o) => {
         try {
@@ -90,58 +99,60 @@ describe('power/WoL tool surfaces (characterization)', () => {
     return { find };
   };
 
-  // ------------------------------------------------------------- wol_wake --
-  it('wol_wake pins its shape and the send-is-not-evidence honesty text', () => {
-    const shape = tools.get('wol_wake')!.inputSchema;
-    expect(Object.keys(shape).sort()).toEqual(['address', 'broadcast', 'mac', 'observeMs', 'port', 'probeIntervalMs']);
-    expect(shape.observeMs.parse(undefined)).toBe(180000);
-    expect(() => shape.observeMs.parse(14999)).toThrow();
-    expect(shape.probeIntervalMs.parse(undefined)).toBe(5000);
-    expect(() => shape.mac.parse(undefined)).toThrow();
-    expect(() => shape.mac.parse('')).toThrow();
-    expect(() => shape.port.parse(65536)).toThrow();
-    const desc = tools.get('wol_wake')!.description;
+  // ---------------------------------------------------------------- wake --
+  it('the wake member pins its shape and the send-is-not-evidence honesty text', () => {
+    const { find } = powerMembers();
+    const wake = find('wake');
+    expect(Object.keys(wake).sort()).toEqual(['action', 'address', 'broadcast', 'mac', 'observeMs', 'port', 'probeIntervalMs']);
+    expect(wake.observeMs.parse(undefined)).toBe(180000);
+    expect(() => wake.observeMs.parse(14999)).toThrow();
+    expect(wake.probeIntervalMs.parse(undefined)).toBe(5000);
+    expect(() => wake.mac.parse(undefined)).toThrow();
+    expect(() => wake.mac.parse('')).toThrow();
+    expect(() => wake.port.parse(65536)).toThrow();
+    const desc = tools.get('power')!.description;
     expect(desc).toContain('NOT evidence');
     expect(desc).toContain('sends NOTHING');
   });
 
-  it('wol_wake refuses a malformed MAC before any packet leaves', async () => {
-    const res = await tools.get('wol_wake')!.cb({ mac: 'nope' });
+  it('wake refuses a malformed MAC before any packet leaves (no confirm gate)', async () => {
+    const res = await tools.get('power')!.cb({ args: { action: 'wake', mac: 'nope' } });
     expect(res.isError).toBe(true);
     expect(res.structuredContent.code).toBe('BAD_ARGS');
     expect(res.structuredContent.message).toContain('Invalid MAC');
   });
 
-  // ---------------------------------------------------------- power_status --
-  it('power_status pins its shape and the silence honesty text', () => {
-    const shape = tools.get('power_status')!.inputSchema;
-    expect(Object.keys(shape).sort()).toEqual(['id']);
-    const desc = tools.get('power_status')!.description;
+  // ---------------------------------------------------------------- status --
+  it('the status member pins its shape and the silence honesty text', () => {
+    const { find } = powerMembers();
+    const status = find('status');
+    expect(Object.keys(status).sort()).toEqual(['action', 'id']);
+    const desc = tools.get('power')!.description;
     expect(desc).toContain('Silence is reported as silence, never as "off"');
     expect(desc).toContain('Poll-based, never push');
   });
 
-  it('power_status on an empty server reports nothing tracked, honestly', async () => {
-    const res = await tools.get('power_status')!.cb({});
+  it('status on an empty server reports nothing tracked, honestly (no confirm gate)', async () => {
+    const res = await tools.get('power')!.cb({ args: { action: 'status' } });
     expect(res.isError).toBeUndefined();
     expect(res.content[0].text).toContain('nothing tracked');
     expect(res.structuredContent.cycles).toEqual([]);
     expect(res.structuredContent.watches).toEqual([]);
   });
 
-  it('power_status refuses an unknown id and points at the list form', async () => {
-    const res = await tools.get('power_status')!.cb({ id: 'nope' });
+  it('status refuses an unknown id and points at the list form', async () => {
+    const res = await tools.get('power')!.cb({ args: { action: 'status', id: 'nope' } });
     expect(res.isError).toBe(true);
     expect(res.structuredContent.code).toBe('BAD_ARGS');
     expect(res.structuredContent.message).toContain('nope');
-    expect(res.structuredContent.hint).toContain('power_status with no id');
+    expect(res.structuredContent.hint).toContain('power (action "status") with no id');
   });
 
   // -------------------------------------------------------------- power --
   it('power is the only power tool registered: no aliases, no shims', () => {
     expect(tools.has('power')).toBe(true);
-    expect(tools.has('wol_wake')).toBe(true);
-    expect(tools.has('power_status')).toBe(true);
+    expect(tools.has('wol_wake')).toBe(false);
+    expect(tools.has('power_status')).toBe(false);
     expect(tools.has('power_cycle')).toBe(false);
     expect(tools.has('host_power')).toBe(false);
     expect(tools.has('host_reboot')).toBe(false);
@@ -211,7 +222,7 @@ describe('power/WoL tool surfaces (characterization)', () => {
       // "before touching the store": the refusal names no host, registers none.
       expect(res.structuredContent.detail.host).toBeNull();
     }
-    const status = await tools.get('power_status')!.cb({});
+    const status = await tools.get('power')!.cb({ args: { action: 'status' } });
     expect(status.structuredContent.cycles).toEqual([]);
   });
 
@@ -225,7 +236,7 @@ describe('power/WoL tool surfaces (characterization)', () => {
     expect(second.isError).toBeUndefined();
     expect(second.structuredContent.duplicate).toBe(true);
     expect(second.content[0].text).toContain('NOT RE-ISSUED');
-    expect(second.structuredContent.hint).toBe('power_status dupbox');
+    expect(second.structuredContent.hint).toBe('power (action "status") dupbox');
   });
 
   it('power cycle returns the ignored-mac notice when mac arrives with wake=false', async () => {
@@ -235,7 +246,7 @@ describe('power/WoL tool surfaces (characterization)', () => {
     expect(res.structuredContent.ignored).toBe('mac');
     expect(res.content[0].text).toContain('MAC is ignored');
     // The early return registers nothing.
-    const status = await tools.get('power_status')!.cb({});
+    const status = await tools.get('power')!.cb({ args: { action: 'status' } });
     expect(status.structuredContent.cycles).toEqual([]);
   });
 
@@ -276,7 +287,7 @@ describe('power/WoL tool surfaces (characterization)', () => {
     expect(res.isError).toBe(true);
     expect(res.structuredContent.code).toBe('TRANSPORT_SEVERED_RISK');
     expect(res.structuredContent.message).toContain('localhost/loopback');
-    const status = await tools.get('power_status')!.cb({});
+    const status = await tools.get('power')!.cb({ args: { action: 'status' } });
     expect(status.structuredContent.cycles).toEqual([]);
   });
 
@@ -288,13 +299,13 @@ describe('power/WoL tool surfaces (characterization)', () => {
     // loopback guard lived inside power(), which the cycle only reached
     // asynchronously from issue() — by then powerops.start() had ALREADY
     // registered the cycle, so the call returned the "started" success text
-    // and power_status listed a cycle that could never run. That is the
-    // honesty break: power_status promises no phantoms while a refused call
+    // and the status readback listed a cycle that could never run. That is the
+    // honesty break: the status readback promises no phantoms while a refused call
     // leaves one. PASS-AFTER: the self-check hoisted to the tool boundary
     // refuses before anything is registered, for all three actions.
     expect(res.isError).toBe(true);
     expect(res.structuredContent.code).toBe('TRANSPORT_SEVERED_RISK');
-    const status = await tools.get('power_status')!.cb({});
+    const status = await tools.get('power')!.cb({ args: { action: 'status' } });
     expect(status.structuredContent.cycles).toEqual([]);
   });
 });

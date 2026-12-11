@@ -98,10 +98,10 @@ Nothing is asserted that was not observed:
   (`hosts.json`) keeps every host already referenced or remembered working. Only
   hosts that exist *nowhere else* are unknown, and referencing
   `user@address` on any host tool registers one on the spot. The local tools
-  (`net_probe`, `wol_wake`, `net_local`) and the
-  adb tools keep working with no config at all.
+   (`net_probe`, `net_local`), the adb tools, and `power` (action "wake" — a
+   MAC alone needs no host record) keep working with no config at all.
 
-## Tools (30)
+## Tools (28)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -211,8 +211,6 @@ clumsily)
   an actual reply line, because `ping.exe` exits 0 for unresolvable targets too;
   `mode: "tcp"` reports whether something listens on `address:port` (port is
   required there; its absence is a BAD_ARGS refusal named after the tcp action).
-- `wol_wake` — magic packet, fanned out to every IPv4 interface's directed broadcast
-  plus `255.255.255.255`, with a per-target sent/failed result.
 - `net_local` — discovery on the control machine itself (actions `arp` / `cdp`):
   this machine's ARP cache, for cross-checking MACs before waking; and a raw-socket
   CDP listener on one adapter. Both keep their honest emptiness — an empty ARP table
@@ -320,8 +318,8 @@ action keeps its former parameters, description substance, and result shape.
   shell is (Windows OpenSSH often defaults to `cmd.exe`).
 
 **Power** (loud by design)
-- `power` — one action enum for every loud operation, all requiring
-  `confirm: "yes"`: `shutdown` / `reboot` issue the command fire-and-forget
+- `power` — one action enum for every loud operation plus its non-destructive
+  companions. `shutdown` / `reboot` issue the command fire-and-forget
   (`shutdown /s /t 5` / `shutdown /r /t 5` on Windows, `systemctl poweroff` /
   `systemctl reboot` on Linux — the box stays off until reached on site or
   woken, or comes back up), while `cycle` runs a tracked cycle: issue the
@@ -329,14 +327,18 @@ action keeps its former parameters, description substance, and result shape.
   required when wake is asked for and none is stored), and watch for an
   answer with a timestamped timeline. Verdicts read *silent / answered*,
   never off/on — silence is equally consistent with powered off, asleep,
-  wedged mid-shutdown, or off-network. All three actions refuse any host
-  that is localhost/loopback or shares an address with the machine running
-  control-mcp. Re-issuing a cycle for a host with one in flight is refused;
-  poll with `power_status` instead.
-- `power_status` — reads a tracked cycle's timeline back (phase, when the address
-  went silent, when the packet went out, when it answered, probe counts, verdict),
-  or lists every cycle and wake-watch when given no id. Poll-based, never push: this
-  is how you check a cycle instead of re-issuing it.
+  wedged mid-shutdown, or off-network. `wake` sends the Wake-on-LAN magic
+  packet for a bare MAC: a successful send is NOT evidence the frame reached
+  the NIC or the machine woke; give it `address` and the server keeps a
+  wake-watch (watching / awake +Ns / timeout) and refuses to re-send while
+  one runs, otherwise it fans out to every IPv4 interface's directed
+  broadcast plus `255.255.255.255`. `status` reads tracked cycles and
+  wake-watches back — phase, measured timeline, probe counts, verdict —
+  poll-based, never push: silence is reported as silence, never "off".
+  `shutdown` / `reboot` / `cycle` require `confirm: "yes"` and refuse any
+  host that is localhost/loopback or shares an address with the machine
+  running control-mcp; `wake` and `status` need no confirmation. Re-issuing
+  a cycle for a host with one in flight is refused — poll `status` instead.
 
 **SSH keys**
 - `key_rotate` — inspect or drive control-mcp managed SSH key rotation for one host:

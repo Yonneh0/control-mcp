@@ -658,6 +658,8 @@ describe('power tool surface (merged power)', () => {
 
   it('registers power and NOT the pre-merge names (no aliases, no shims)', () => {
     expect(tools.has('power')).toBe(true);
+    expect(tools.has('wol_wake')).toBe(false);
+    expect(tools.has('power_status')).toBe(false);
     expect(tools.has('power_cycle')).toBe(false);
     expect(tools.has('host_power')).toBe(false);
     expect(tools.has('host_reboot')).toBe(false);
@@ -678,7 +680,7 @@ describe('power tool surface (merged power)', () => {
     expect(Object.keys(shape).sort()).toEqual(['args', 'description']);
     const args = shape.args as any;
     const options = (args.options ?? args._zod?.def?.options) as any[];
-    expect(options.length).toBe(2);
+    expect(options.length).toBe(4);
     const find = (action: string) => {
       const opt = options.find((o) => {
         try {
@@ -707,6 +709,9 @@ describe('power tool surface (merged power)', () => {
     const cycle = find('cycle');
     expect(() => cycle.action.parse('reboot')).toThrow();
     expect('timeoutMs' in cycle).toBe(false);
+    // Unit-1 fold: the wake and status members joined the same union.
+    expect(Object.keys(find('wake')).sort()).toEqual(['action', 'address', 'broadcast', 'mac', 'observeMs', 'port', 'probeIntervalMs']);
+    expect(Object.keys(find('status')).sort()).toEqual(['action', 'id']);
   });
 
   it('refuses without confirm:"yes", naming the action, with an action-specific hint', async () => {

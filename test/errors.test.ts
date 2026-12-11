@@ -106,7 +106,7 @@ const RECOVERY_CONCEPTS = [
   'host_registry',
   'shell',
   'tools/list',
-  'wol_wake',
+  'power (action "wake")',
   'net_local',
   'config',
   'timeoutMs',

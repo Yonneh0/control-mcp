@@ -219,7 +219,7 @@ describe('tool-name integrity', () => {
     // Sanity on the capture itself, not a count lock: consolidation will move
     // the number; presence of these anchors proves the capture is live.
     expect(names.has('exec')).toBe(true);
-    expect(names.has('power_status')).toBe(true);
+    expect(names.has('power')).toBe(true); // power absorbed wol_wake + power_status
     expect(names.has('adb_ui')).toBe(true); // adb_ui_tap merged into adb_ui
   });
 
@@ -431,8 +431,10 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // (host_status and host_metrics joined host_probe, host_forget joined
     // host_registry — host_remember was the exempt one, host_list the noArgs
     // one); the net merge removed the last flat-schema straggler from this
-    // bucket (cdp_discover joined net_local): 8 - 1 = 7.
-    expect(pendingDescription).toBe(7);
+    // bucket (cdp_discover joined net_local); the power+wol+status merge
+    // removed 2 more (wol_wake and power_status joined power as the wake and
+    // status actions): 8 - 1 - 2 = 5.
+    expect(pendingDescription).toBe(5);
     expect(descriptionFirst + pendingDescription).toBe(tools.size);
   });
 

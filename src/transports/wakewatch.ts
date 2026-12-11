@@ -5,7 +5,7 @@ import { normalizeMac, ping, sendWake, type WakeResult } from './netprobe.js';
  * A wake-watch: send one magic packet, then observe the address the machine is
  * expected to answer on, and turn "I sent a UDP datagram" into a measured verdict.
  *
- * Why this exists: `wol_wake` could previously only report socket-send success, so
+ * Why this exists: the wake action (power, action "wake") could previously only report socket-send success, so
  * an operator (or an agent) had no status to read and coped by re-sending packets
  * and polling by hand - which reads as a spamming tool and proves nothing. The
  * watch is owned by the server, survives the call that started it, and refuses a
@@ -86,7 +86,7 @@ export function describeWakeWatchPolicy(): string {
     'probe was answered within the window and is NOT a claim that the packet was undelivered (a powered-off ' +
     'NIC in G3, an unarmed device, or a switch that drops directed broadcast are all consistent with it); ' +
     'stopped means nothing was transmitted, so nothing is being observed. While a watch for a MAC is ' +
-    'watching, wol_wake will not send another packet for that MAC - re-sending does not boot a machine ' +
+    'watching, power (action "wake") will not send another packet for that MAC - re-sending does not boot a machine ' +
     'faster - and returns the running snapshot instead. Watches live in this process only: they are lost on ' +
     'a server restart, and dispose() clears every pending timer.'
   );
@@ -155,9 +155,9 @@ export class WakeWatch {
         this.drop(state);
         throw new ControlError(
           'BAD_ARGS',
-          `too many wake-watches (${MAX_WATCHES}) and none has finished; read power_status and wait for one to settle`,
+          `too many wake-watches (${MAX_WATCHES}) and none has finished; read power (action "status") and wait for one to settle`,
           { mac: hex, watches: this.list().length },
-          'power_status lists every watch with its status; finished ones free a slot immediately',
+          'power (action "status") lists every watch with its status; finished ones free a slot immediately',
         );
       }
     }

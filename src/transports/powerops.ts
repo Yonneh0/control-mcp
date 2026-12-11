@@ -113,7 +113,7 @@ function fmtMs(ms: number): string {
 
 export function describePowerCyclePolicy(): string {
   return (
-    'A power cycle is a tracked sequence, run by the server and read back with power_status — poll-based, ' +
+    'A power cycle is a tracked sequence, run by the server and read back with power (action "status") — poll-based, ' +
     'never push: issue shutdown (or reboot), then probe the address every intervalMs (5000 ms default) until ' +
     'it has missed silentStreakNeeded probes in a row (2 by default, because one dropped ping is a dropped ' +
     'ping), then send one magic packet unless wake=false, no MAC is known, or the mode is reboot ' +
@@ -193,7 +193,7 @@ export class PowerOps {
           'BAD_ARGS',
           `too many power cycles tracked (${MAX_CYCLES}) and none has finished`,
           { cycles: this.list().length },
-          'power_status lists every cycle with its phase; finished ones free a slot immediately',
+          'power (action "status") lists every cycle with its phase; finished ones free a slot immediately',
         );
       }
     }

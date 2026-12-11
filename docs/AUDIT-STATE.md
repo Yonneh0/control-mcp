@@ -105,7 +105,7 @@ $env:CONTROL_MCP_DISABLE_MAIN='1'; & $N node_modules\vitest\vitest.mjs --run tes
 | **WIN_PATH** | `safety.ts` | Drive-root handling in the optional `WIN_PATH` prefix. **CLOSED this round** (auditor2) as a verified documented residual: `safety.ts:52-64` states the over-refusal ("a program at such a path whose arguments merely BEGIN with a sink verb … is refused") and why it is fail-safe per AGENTS.md. No code change warranted. |
 | **ADB-GATE** | `src/tools/registry.ts` `adb_exec` | **OPEN — recorded during the adb consolidation (auditor2), lead-ruled preserved.** `adb_exec` executes device shell commands WITHOUT the `safetyGate`. The gate is host-scoped by construction (it requires a `ResolvedHost` with `transport: 'ssh'` and `host.os`); an adb device is not an SSH host, so the existing gate cannot wrap it — a category difference, not an oversight. Preserving today's ungated behavior exactly was the consolidation ruling; changing it is a design decision, not a mechanical change: an adb-side ruleset (which device commands are sinks — `pm clear`? `input keyevent POWER`? `adb root`?) plus refusal tests would be needed. Follow-up if desired: enumerate adb sink commands and decide. |
 | **DRYRUN-FOLLOWUP** | merged action tools (`registerActionTool`) | **OPEN — recorded during the adb consolidation (auditor2), lead declined for now.** A `dryRun` mode was raised and declined at consolidation time (the `{description, args}` wrapper is its natural home — a sibling field). A dry-run is a behavior change deserving its own argument (what "executed but not applied" means per action, which actions qualify, how the refusal surfaces) — deliberately not folded into the merge. Recorded so it is not lost. |
-| **CONFIRM-1** | `win_security`, `win_maintenance`, `file_write`, `file_patch` | **OPEN by decision — recorded by the lead; gates deliberately left unchanged, and this blocks nothing.** the `power` tool (all three actions: `shutdown` / `reboot` / `cycle`; was `power_cycle` + `host_power` until the power merge) is the only place requiring `confirm:"yes"`; refusing a firewall profile, disabling Defender real-time protection, opening an inbound port, `install`, and truncating a remote file (`file_write` with empty content) require none, and `overwrite:true` is a clobber guard, not an intent confirmation. Adding gates is a behaviour change to callers' automation, so it was not done unilaterally in the middle of a name-consolidation campaign. Invariant pinned meanwhile: `requiresDescription` is an intent LABEL and is never a confirmation — a merge must not let the description ratchet be read as, or substituted for, a confirm gate. |
+| **CONFIRM-1** | `win_security`, `win_maintenance`, `file_write`, `file_patch` | **OPEN by decision — recorded by the lead; gates deliberately left unchanged, and this blocks nothing.** the `power` tool requires `confirm:"yes"` on its destructive actions only (`shutdown` / `reboot` / `cycle`; `wake` and `status` are ungated, and extending the gate to them would itself be a behaviour change) and it is the only place requiring it; refusing a firewall profile, disabling Defender real-time protection, opening an inbound port, `install`, and truncating a remote file (`file_write` with empty content) require none, and `overwrite:true` is a clobber guard, not an intent confirmation. Adding gates is a behaviour change to callers' automation, so it was not done unilaterally in the middle of a name-consolidation campaign. Invariant pinned meanwhile: `requiresDescription` is an intent LABEL and is never a confirmation — a merge must not let the description ratchet be read as, or substituted for, a confirm gate. |
 
 ## CLOSED — do not re-report without contradicting evidence
 
@@ -205,7 +205,7 @@ the real failure.
   the 51-byte shape refusal is long-lived mitigation. Measured damage: **297 damaged in 76,000 draws =
   0.3908%** against 1/256 = 0.390625%.
 
-## CAMPAIGN COMPLETE (tool consolidation): 67 -> 30
+## CAMPAIGN (tool consolidation): 67 -> 28 landed, target ~23
 
 All nine domains consolidated. Final census, measured by importing `build/tools/registry.js`
 against a temp `CONTROL_MCP_HOSTS_PATH` and counting `registerTool` calls: **30**.
@@ -221,11 +221,17 @@ against a temp `CONTROL_MCP_HOSTS_PATH` and counting `registerTool` calls: **30*
 | power | 3 | 2 | `707345f` |
 | host | 5 | 2 | `2f92f4b` |
 | net | 3 | 2 | `3474fb9` |
+| power+wol+status | 3 | 1 | `this commit` |
+| net | 2 | 1 | pending (unit 2) |
+| win | 3 | 1 | pending (unit 3) |
+| adb | 7 | 6 | pending (unit 4) |
+| status -> host_probe `overview` | 1 | folded | pending (unit 5) |
+
 
 The ratchet is now uniform: every registered tool has `description` as the first key of
 `inputSchema` except those whose action set forces nesting, and `FIRST_KEY_EXEMPT` was
-deleted once `host_remember` stopped existing (23 descriptionFirst + 7 pendingDescription
-= 30 = census). The noSchema bucket is retired and the test fails loudly if a schema-less
+deleted once `host_remember` stopped existing. Buckets move with each merge; current identity
+is descriptionFirst + pendingDescription === tools.size (23 + 5 = 28). The noSchema bucket is
 tool reappears. Every retired name is absent from src and README by word-boundary scan,
 and every live name appears in README as a bounded token.
 
