@@ -303,11 +303,17 @@ struct Conn {
 // ---- helpers ----------------------------------------------------------------
 
 // sha256 hex of every authorized blob, so auth is a set lookup, not a rescan.
+// `readable` (when non-null) reports whether the trust file could be read at
+// all: a missing/unreadable authorized_keys is forensically distinct from a
+// file that parses to zero keys — both deny, but only one is a broken trust
+// state, and the auth callback needs to say which (audit_state_unreadable).
 static std::vector<std::pair<std::string, std::string>> load_authorized_hashes(
-    const std::string& path) {
+    const std::string& path, bool* readable) {
     std::vector<std::pair<std::string, std::string>> out;
+    if (readable) *readable = false;
     std::string text;
     if (!read_file(path, text)) return out;
+    if (readable) *readable = true;
     for (const AuthorizedKey& k : parse_authorized_keys(text)) {
         std::vector<unsigned char> blob = base64_decode(k.blob_b64);
         std::string raw(blob.begin(), blob.end());
@@ -372,7 +378,17 @@ static int cb_auth_pubkey(ssh_session, const char* user, struct ssh_key_struct* 
     const char* event = nullptr;
     bool authorized = false;
     std::string key_comment;
-    for (const auto& entry : load_authorized_hashes(conn->authz_path)) {
+    bool authz_readable = false;
+    const auto authorized_hashes = load_authorized_hashes(conn->authz_path, &authz_readable);
+    if (!authz_readable) {
+        // Fail closed exactly as before — an unreadable trust state denies
+        // every key — but say so in the trail: "no keys match" and "the trust
+        // file is gone/unreadable" are different incidents, and the old code
+        // reported both as auth_key_unknown.
+        audit(*conn, "auth_state_unreadable",
+              {{"user", user ? user : ""}, {"key_sha256", hex}});
+    }
+    for (const auto& entry : authorized_hashes) {
         if (entry.first == hex) {
             authorized = true;
             key_comment = entry.second;
@@ -1820,6 +1836,7 @@ int cmd_serve(const Config& cfg) {
     Config resolved = cfg;
     if (!resolve_config(resolved)) {
         std::fprintf(stderr, "ps-sshd serve: %s\n", resolved.error.c_str());
+        report_startup_failure(resolved.error);
         return 1;
     }
     // Tie our lifetime to every child powershell: children inherit job
@@ -1836,23 +1853,33 @@ int cmd_serve(const Config& cfg) {
                 // Carryover triage: previously SILENT on this branch (the old
                 // && chain skipped the warning), which degraded to "children
                 // may survive us" with no signal at all.
+                const DWORD err = GetLastError();
                 std::fprintf(stderr,
                              "ps-sshd serve: warning: SetInformationJobObject failed "
                              "(%lu); child powershell processes may outlive us\n",
-                             GetLastError());
+                             err);
+                report_startup_failure("SetInformationJobObject failed (" +
+                                       std::to_string(err) +
+                                       "); child powershell processes may outlive us");
             } else if (!AssignProcessToJobObject(job, GetCurrentProcess())) {
+                const DWORD err = GetLastError();
                 std::fprintf(stderr,
                              "ps-sshd serve: warning: job assignment failed (%lu); "
                              "child powershell processes may outlive us\n",
-                             GetLastError());
+                             err);
+                report_startup_failure("job assignment failed (" + std::to_string(err) +
+                                       "); child powershell processes may outlive us");
             }
             // job handle intentionally never closed: it dies with us
         } else {
             // Also previously silent.
+            const DWORD err = GetLastError();
             std::fprintf(stderr,
                          "ps-sshd serve: warning: CreateJobObjectW failed (%lu); "
                          "child powershell processes may outlive us\n",
-                         GetLastError());
+                         err);
+            report_startup_failure("CreateJobObjectW failed (" + std::to_string(err) +
+                                   "); child powershell processes may outlive us");
         }
     }
     std::string host_key = join_path(resolved.state_dir, "host_ed25519.pem");
@@ -1864,12 +1891,14 @@ int cmd_serve(const Config& cfg) {
                      "ps-sshd serve: host key missing or unreadable at %s (%s). "
                      "Run 'ps-sshd install' first; refusing to auto-regenerate.\n",
                      host_key.c_str(), err.c_str());
+        report_startup_failure("host key missing or unreadable at " + host_key + " (" + err + ")");
         return 1;
     }
 
     ssh_threads_set_callbacks(ssh_threads_get_default());
     if (ssh_init() != SSH_OK) {
         std::fprintf(stderr, "ps-sshd serve: ssh_init failed\n");
+        report_startup_failure("ssh_init failed");
         return 1;
     }
 
@@ -1891,12 +1920,15 @@ int cmd_serve(const Config& cfg) {
             std::fprintf(stderr,
                          "ps-sshd serve: ignoring invalid PS_SSHD_IDLE_GRACE_MS='%s'\n",
                          v);
+            report_startup_failure(std::string("ignoring invalid PS_SSHD_IDLE_GRACE_MS='") + v +
+                                   "'");
         }
     }
 
     ssh_bind bind = ssh_bind_new();
     if (!bind) {
         std::fprintf(stderr, "ps-sshd serve: ssh_bind_new failed\n");
+        report_startup_failure("ssh_bind_new failed");
         return 1;
     }
     std::string port_str = std::to_string(resolved.port);
@@ -1904,8 +1936,12 @@ int cmd_serve(const Config& cfg) {
     ssh_bind_options_set(bind, SSH_BIND_OPTIONS_BINDADDR, resolved.bind.c_str());
     ssh_bind_options_set(bind, SSH_BIND_OPTIONS_BINDPORT_STR, port_str.c_str());
     if (ssh_bind_listen(bind) < 0) {
+        const char* bind_err = ssh_get_error(bind);
         std::fprintf(stderr, "ps-sshd serve: cannot listen on %s:%d (%s)\n",
-                     resolved.bind.c_str(), resolved.port, ssh_get_error(bind));
+                     resolved.bind.c_str(), resolved.port, bind_err ? bind_err : "");
+        report_startup_failure("cannot listen on " + resolved.bind + ":" +
+                               std::to_string(resolved.port) + " (" +
+                               (bind_err ? bind_err : "unknown") + ")");
         ssh_bind_free(bind);
         ssh_finalize();
         return 1;
@@ -1950,6 +1986,7 @@ int cmd_serve(const Config& cfg) {
             // and exit non-zero so the task manager sees the failure.
             std::fprintf(stderr, "[ps-sshd] ssh_new() failed (out of memory?); exiting\n");
             std::fflush(stderr);
+            report_startup_failure("ssh_new() failed (out of memory?); exiting");
             ssh_bind_free(bind);
             ssh_finalize();
             return 1;

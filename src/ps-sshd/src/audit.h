@@ -13,6 +13,16 @@ using AuditFields = std::vector<std::pair<std::string, std::string>>;
 
 bool audit_append(const std::string& path, const std::string& event, const AuditFields& fields);
 
+// Headless visibility for serve-startup failures: writes ONE Windows
+// Application event log entry (source "ps-sshd", event ID 100, ERROR level)
+// so a failure that only reaches stderr is still observable under the
+// deployed Task Scheduler configuration (no console, no debugger). Best
+// effort: no-op when event-log source registration fails; never throws.
+// The message should be complete (include GetLastError() text where
+// relevant); the process prefix and event metadata are added here.
+// UNCOMPILED in the audit environment — verify at the first real build.
+void report_startup_failure(const std::string& message);
+
 // Exposed for tests: builds the JSON line without touching the filesystem.
 std::string audit_format_line(const std::string& ts_iso, const std::string& event, const AuditFields& fields);
 

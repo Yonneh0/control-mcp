@@ -39,22 +39,29 @@ constexpr long long kAuditRotateBytes = 10LL * 1024 * 1024;
 // path). UNCOMPILED here — no toolchain in this environment; the API usage
 // is the orthodox RegisterEventSourceW/ReportEventW/CloseEventLog trio and
 // must be verified at the first real build.
-void report_audit_failure(const std::string& audit_path, const char* what, DWORD err) {
-    bool event_ok = false;
+// One Application-event-log entry, best effort. Shared by the audit-failure
+// path below and the exported report_startup_failure (cmd_serve startup
+// failures). Returns whether the write was attempted successfully; false
+// covers registration failure AND ReportEventW failure.
+bool write_event_log_entry(const std::string& message) {
     HANDLE src = RegisterEventSourceW(nullptr, L"ps-sshd");
-    if (src != nullptr) {
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
-        char ts[40];
-        std::snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
-                      st.wHour, st.wMinute, st.wSecond);
-        std::wstring msg = utf8_to_wide(std::string("[ps-sshd] audit ") + what + " at " + ts +
-                                        " (GetLastError " + std::to_string(err) +
-                                        "); the audit trail may be incomplete");
-        const wchar_t* strings[1] = {msg.c_str()};
-        event_ok = ReportEventW(src, EVENTLOG_ERROR_TYPE, 0, 100, nullptr, 1, strings, 0, nullptr) != 0;
-        CloseEventLog(src);
-    }
+    if (src == nullptr) return false;
+    const std::wstring msg = utf8_to_wide(message);
+    const wchar_t* strings[1] = {msg.c_str()};
+    const BOOL ok = ReportEventW(src, EVENTLOG_ERROR_TYPE, 0, 100, nullptr, 1, strings, 0, nullptr);
+    CloseEventLog(src);
+    return ok != 0;
+}
+
+void report_audit_failure(const std::string& audit_path, const char* what, DWORD err) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char ts[40];
+    std::snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
+                  st.wHour, st.wMinute, st.wSecond);
+    const bool event_ok = write_event_log_entry(std::string("[ps-sshd] audit ") + what + " at " + ts +
+                                                " (GetLastError " + std::to_string(err) +
+                                                "); the audit trail may be incomplete");
     // Sentinel next to the audit log (same directory derivation as the log
     // itself, whatever that resolves to at runtime).
     std::string dir = audit_path;
@@ -76,6 +83,14 @@ void report_audit_failure(const std::string& audit_path, const char* what, DWORD
     }
 }
 } // namespace
+
+void report_startup_failure(const std::string& message) {
+    // Surface a startup failure that would otherwise only reach stderr in the
+    // Application event log (source "ps-sshd", event ID 100). Command
+    // composition (GetLastError text, paths) belongs to the caller; the
+    // process prefix is added here. Declared in audit.h for cmd_serve.
+    write_event_log_entry("[ps-sshd] " + message);
+}
 
 static std::string json_escape(const std::string& s) {
     std::string out;

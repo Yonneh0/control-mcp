@@ -129,16 +129,23 @@ to reach this machine; that file is the credential.
 ## Audit log
 
 `<state>\audit.log`, one JSON object per line: `connection_established`,
-`auth_probe_ok` / `auth_probe_rejected` / `auth_success` / `auth_key_unknown` /
-`auth_password_denied`, `exec_request`, `session_finished` (with exit code and
-timeout flag), plus the lifecycle/honesty events added by audit cycle 1:
 `conn_preauth_failed` (`stage=kex` or `stage=early_disconnect`; best-effort —
 libssh exposes no client identity before authentication completes, so these
-carry the error string only), `accept_error` (rate-limited to one per 5 s;
-the accept loop backs off 100 ms on failure), and `exec_output_truncated`
+carry the error string only), `conn_closed_client`, `conn_closed_idle` (idle
+reclaim, see below), the auth family `auth_probe_ok` / `auth_probe_rejected` /
+`auth_success` / `auth_key_unknown` / `auth_state_rejected` /
+`auth_password_denied` / `auth_hash_failed` / `auth_state_unreadable` (the last
+one: the trust file was missing or unreadable — auth still denies, but the
+trail distinguishes "no keys match" from "broken trust state"), `exec_request`,
+`session_finished` (with exit code and timeout flag), `exec_output_truncated`
 (`stream` is `stdout` or `stderr` — one line per truncated stream, never
-merged; `dropped_bytes`, `cap_bytes`; each exec stream is capped at 16 MiB
-of accumulated output — the exit code is never affected). Appended; rotated to
+merged; `dropped_bytes`, `cap_bytes`; each exec stream is capped at 16 MiB of
+accumulated output — the exit code is never affected),
+`channel_request_rejected` (`kind` is `exec` or `shell`), `subsystem_rejected`,
+`accept_error` (rate-limited to one per 5 s; the accept loop backs off 100 ms
+on failure), and the SFTP family `sftp_op` (every operation, carrying the
+mapped error string whenever the status is not OK), `sftp_error`,
+`sftp_read_error`, `sftp_protocol_error`. Appended; rotated to
 `audit.log.old` at 10 MiB (one generation kept, the previous `.old` is
 overwritten). Rotation is best-effort: if the rename fails (e.g. `.old` held
 open by another process) it retries once and then keeps appending past the
@@ -160,6 +167,14 @@ rotation-failure paths therefore also write, one-shot per process:
    the audit-log path, `GetLastError`, and whether the event-log write
    succeeded. Its presence means the trail may be incomplete; delete it only
    after diagnosing.
+
+**Serve-startup failures take the same event-log path** (no sentinel file —
+that one is specific to a broken audit trail): config resolution, job-object
+setup, host-key loading, `ssh_init`, bind/listen failures, an invalid
+`PS_SSHD_IDLE_GRACE_MS`, and an `ssh_new()` allocation failure each write one
+entry through `report_startup_failure` (same source and event ID; the message
+text distinguishes them). Before this, every one of those was a stderr-only
+warning — invisible in the deployed configuration.
 
 If the disk is so full that even the sentinel cannot be written, only the
 (stderr) attempt remains — and that is invisible headless. Stated, not
