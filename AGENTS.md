@@ -122,7 +122,7 @@ Both typecheck projects must be clean and the whole test suite green. The
 entry point otherwise starts the stdio server.
 
 **Test tiers and budget.** `pnpm test` runs the fast default suite through
-`scripts/check-test-budget.mjs`, which fails the run above a 2s wall budget
+`scripts/check-test-budget.mjs`, which fails the run above a 1.4s wall budget
 (`VITEST_BUDGET_MS` overrides). The fast tier's rules: no real subprocesses,
 no real-clock waits (use `vi.useFakeTimers()` + `vi.advanceTimersByTimeAsync()`;
 fake timers must not make a verdict trivially true — the measured behavior,

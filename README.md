@@ -608,7 +608,7 @@ node node_modules/typescript/bin/tsc --noEmit -p tsconfig.test.json   # typechec
 
 `package.json` scripts: `build`, `typecheck` (`tsc --noEmit -p tsconfig.test.json`),
 `test` (runs the fast tier through `scripts/check-test-budget.mjs`, which fails the
-run above a 2s budget — `VITEST_BUDGET_MS` overrides), `test:raw` (the bare
+run above a 1.4s budget — `VITEST_BUDGET_MS` overrides), `test:raw` (the bare
 `cross-env CONTROL_MCP_DISABLE_MAIN=1 vitest --run`), and `test:integration`
 (`vitest --run --config vitest.integration.config.ts`).
 
