@@ -154,10 +154,11 @@ const ALLOWED_NON_TOOL_TOKENS = new Set<string>([
   // --- internal runChecked call labels (safety-gate toolName arg only) ---
   'admin_exec_probe',
   'file_exists_check',
-  // --- action values of the win_security / win_maintenance tools (enum
-  // members of those tools' `action` schema, not tool names). The four
-  // status_* renames resolve the 4-way `status` collision that the pre-merge
-  // win_firewall / win_defender / win_update / win_service tools all had. ---
+  // --- action values of the `win` tool (enum members of its `action`
+  // schema, not tool names; win_security / win_maintenance / win_events_query
+  // merged into it in unit 3). The four status_* renames resolve the 4-way
+  // `status` collision that the pre-merge win_firewall / win_defender /
+  // win_update / win_service tools all had. ---
   'add_allow_rule',
   'realtime_set',
   'remove_rule',
@@ -415,13 +416,13 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
       }
     }
     // 7 adb + 2 file action tools (file_find, file_transfer) + 5 stragglers
-    // (exec, admin_exec, file_write, file_patch, key_rotate) + 2 win action
-    // tools (win_security, win_maintenance) + 1 shell action tool (shell)
-    // + 1 rdp action tool (rdp_input) + 1 monitor action tool (monitor)
-    // + 1 power action tool (power) + 2 host action tools (host_probe,
-    // host_registry) + 1 net action tool (net). Ratchet UP as each
-    // merge unit lands.
-    expect(descriptionFirst).toBe(23);
+    // (exec, admin_exec, file_write, file_patch, key_rotate) + 1 win action
+    // tool (win — win_security and win_maintenance merged into it) + 1 shell
+    // action tool (shell) + 1 rdp action tool (rdp_input) + 1 monitor action
+    // tool (monitor) + 1 power action tool (power) + 2 host action tools
+    // (host_probe, host_registry) + 1 net action tool (net). Ratchet UP as
+    // each merge unit lands.
+    expect(descriptionFirst).toBe(22);
     // Not-yet-merged tools awaiting their unit's description field. The shell
     // merge removed 3 pending tools; the rdp merge removed 4 more; the monitor
     // merge removed 3 (monitor_start/monitor_stop/monitor_events — monitor_list
@@ -434,8 +435,11 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // bucket (cdp_discover joined net_local); the power+wol+status merge
     // removed 2 more (wol_wake and power_status joined power as the wake and
     // status actions); the net merge removed the last flat-schema straggler
-    // (net_probe joined net as the probe action): 8 - 1 - 2 - 1 = 4.
-    expect(pendingDescription).toBe(4);
+    // (net_probe joined net as the probe action): 8 - 1 - 2 - 1 = 4. The win
+    // merge removed win_events_query, the bucket's last flat schema (it joined
+    // `win` as the events action; win_security and win_maintenance were
+    // descriptionFirst tools all along): 4 - 1 = 3.
+    expect(pendingDescription).toBe(3);
     expect(descriptionFirst + pendingDescription).toBe(tools.size);
   });
 
@@ -483,19 +487,21 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     expect(parse('file_find', { args: { action: 'list', host: 'box', path: '/x' } }).success).toBe(true);
     expect(parse('file_find', { args: { action: 'glob', host: 'box', pattern: '*.log' } }).success).toBe(true);
     expect(parse('file_find', { args: { action: 'search', host: 'box', regex: 'needle' } }).success).toBe(true);
-    // win_security / win_maintenance follow the file_transfer pattern: read
-    // actions parse without a description, state-changing actions require one
-    // (labelled intent before a firewall/service/update mutation). The old
-    // bare `status` action is gone — the 4-way collision is resolved by renames.
-    expect(parse('win_security', { args: { action: 'status_firewall', host: 'box' } }).success).toBe(true);
-    expect(parse('win_security', { args: { action: 'set_profile', host: 'box', name: 'Private', enabled: false } }).success).toBe(false);
-    expect(parse('win_security', { description: 'quieting the private profile', args: { action: 'set_profile', host: 'box', name: 'Private', enabled: false } }).success).toBe(true);
-    expect(parse('win_security', { args: { action: 'realtime_set', host: 'box', on: true } }).success).toBe(false);
-    expect(parse('win_security', { args: { action: 'status', host: 'box' } }).success).toBe(false);
-    expect(parse('win_maintenance', { args: { action: 'status_service', host: 'box' } }).success).toBe(true);
-    expect(parse('win_maintenance', { args: { action: 'scan', host: 'box' } }).success).toBe(false);
-    expect(parse('win_maintenance', { description: 'kicking off a scan', args: { action: 'scan', host: 'box' } }).success).toBe(true);
-    expect(parse('win_maintenance', { args: { action: 'status', host: 'box' } }).success).toBe(false);
+    // `win` (merged win_security / win_maintenance / win_events_query) follows
+    // the file_transfer pattern: read actions parse without a description,
+    // state-changing actions require one (labelled intent before a
+    // firewall/service/update mutation). The old bare `status` action is gone
+    // — the 4-way collision is resolved by renames. events is a pure read and
+    // needs no label (as the old flat win_events_query did not).
+    expect(parse('win', { args: { action: 'status_firewall', host: 'box' } }).success).toBe(true);
+    expect(parse('win', { args: { action: 'set_profile', host: 'box', name: 'Private', enabled: false } }).success).toBe(false);
+    expect(parse('win', { description: 'quieting the private profile', args: { action: 'set_profile', host: 'box', name: 'Private', enabled: false } }).success).toBe(true);
+    expect(parse('win', { args: { action: 'realtime_set', host: 'box', on: true } }).success).toBe(false);
+    expect(parse('win', { args: { action: 'events', host: 'box' } }).success).toBe(true);
+    expect(parse('win', { args: { action: 'status_service', host: 'box' } }).success).toBe(true);
+    expect(parse('win', { args: { action: 'scan', host: 'box' } }).success).toBe(false);
+    expect(parse('win', { description: 'kicking off a scan', args: { action: 'scan', host: 'box' } }).success).toBe(true);
+    expect(parse('win', { args: { action: 'status', host: 'box' } }).success).toBe(false);
     // shell: one tool, four actions. open/run/close change state (a session is
     // created, commanded, or freed) so they require the intent label; list is
     // a pure read and parses without one.

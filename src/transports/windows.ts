@@ -290,10 +290,10 @@ export function serviceChangeCommand(name: string, action: 'start' | 'stop' | 'r
   return psCommand(
     `$ErrorActionPreference='Stop'
 $svc = @(Get-Service -Name '${esc}' | Where-Object { $_.Name -eq '${esc}' })
-if ($svc.Count -ne 1) { Write-Error "win_maintenance: the ${action} target did not resolve to exactly one service by exact name (matched $($svc.Count)) - nothing was changed" }
+if ($svc.Count -ne 1) { Write-Error "win maintenance: the ${action} target did not resolve to exactly one service by exact name (matched $($svc.Count)) - nothing was changed" }
 ${verb} -InputObject $svc[0]
 $rb = @(Get-Service -Name '${esc}' | Where-Object { $_.Name -eq '${esc}' })
-if ($rb.Count -ne 1) { Write-Error "win_maintenance: ${action} ran but the service is not readable afterwards (matched $($rb.Count)) - read-back unverified" }
+if ($rb.Count -ne 1) { Write-Error "win maintenance: ${action} ran but the service is not readable afterwards (matched $($rb.Count)) - read-back unverified" }
 $ci = @(Get-CimInstance Win32_Service -Property Name,StartMode | Where-Object { $_.Name -eq '${esc}' })
 [PSCustomObject]@{ Name = $rb[0].Name; DisplayName = $rb[0].DisplayName; Status = $rb[0].Status.ToString(); StartType = $(if ($ci.Count -gt 0) { $ci[0].StartMode } else { $null }) } | ConvertTo-Json -Compress`,
   );

@@ -1276,9 +1276,10 @@ describe('shell_close characterization', () => {
 });
 });
 
-describe('win_*/windows tools (from win-tools-characterization.test.ts)', () => {
+describe('win tool (unit 3: win_events_query + win_maintenance + win_security merged; from win-tools-characterization.test.ts)', () => {
 interface Captured {
   description: string;
+  inputSchema?: unknown;
   cb: (args: Record<string, unknown>) => Promise<{
     content?: { type: string; text?: string }[];
     structuredContent?: Record<string, unknown>;
@@ -1292,6 +1293,10 @@ let dispose: (() => void) | undefined;
 let tools: Map<string, Captured>;
 let respond: (script: string) => Promise<ExecResult>;
 const seenScripts: string[] = [];
+// The transport stub's 4th arg carries { timeoutMs }; the merged win tool
+// resolves a per-action default in its body, so the RESOLVED value is pinned
+// here (what actually reaches the transport), not in the schema.
+const seenTimeouts: (number | undefined)[] = [];
 
 const text = (r: { content?: { type: string; text?: string }[] }): string =>
   r.content?.map((c) => c.text ?? '').join('\n') ?? '';
@@ -1324,15 +1329,16 @@ beforeAll(async () => {
   process.env.CONTROL_MCP_HOSTS_PATH = join(dir, 'hosts.json');
   tools = new Map();
   const fakeServer = {
-    registerTool: (name: string, def: { description: string }, cb: Captured['cb']) => {
-      tools.set(name, { description: def.description, cb });
+    registerTool: (name: string, def: { description: string; inputSchema?: unknown }, cb: Captured['cb']) => {
+      tools.set(name, { description: def.description, inputSchema: def.inputSchema, cb });
     },
   };
   const sshStub = {
-    exec: async (_h: unknown, _addr: string, cmd: string) => {
+    exec: async (_h: unknown, _addr: string, cmd: string, opts?: { timeoutMs?: number }) => {
       const m = /-EncodedCommand\s+([A-Za-z0-9+/=]+)/.exec(cmd);
       const script = m ? Buffer.from(m[1], 'base64').toString('utf16le') : cmd;
       seenScripts.push(script);
+      seenTimeouts.push(opts?.timeoutMs);
       return respond(script);
     },
   } as unknown as SshTransport;
@@ -1350,6 +1356,7 @@ afterAll(() => {
 
 beforeEach(() => {
   seenScripts.length = 0;
+  seenTimeouts.length = 0;
   respond = defaultRespond;
 });
 
@@ -1359,7 +1366,7 @@ describe('win_firewall characterization', () => {
       script.includes('DefaultInboundAction')
         ? result({ stdout: '[{"Name":"Domain","Enabled":true,"DefaultInboundAction":"Block"},{"Name":"Private","Enabled":false}]' })
         : defaultRespond(script);
-    const r = await tools.get('win_security')!.cb({ args: { action: 'status_firewall', host: 'winbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'status_firewall', host: 'winbox' } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toEqual({
       host: 'winbox',
@@ -1368,7 +1375,7 @@ describe('win_firewall characterization', () => {
         { Name: 'Private', Enabled: false },
       ],
     });
-    expect(text(r)).toContain('win_security status_firewall winbox: ');
+    expect(text(r)).toContain('win status_firewall winbox: ');
   });
 
   it('set_profile reports the measured read-back with privilege', async () => {
@@ -1376,7 +1383,7 @@ describe('win_firewall characterization', () => {
       script.includes('Set-NetFirewallProfile')
         ? result({ stdout: '[{"Name":"Private","Enabled":false}]' })
         : defaultRespond(script);
-    const r = await tools.get('win_security')!.cb({ args: { action: 'set_profile', host: 'winbox', name: 'Private', enabled: false } });
+    const r = await tools.get('win')!.cb({ args: { action: 'set_profile', host: 'winbox', name: 'Private', enabled: false } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toEqual({
       host: 'winbox',
@@ -1393,7 +1400,7 @@ describe('win_firewall characterization', () => {
       script.includes('New-NetFirewallRule')
         ? result({ stdout: '[{"DisplayName":"allow-8443","Enabled":true,"Direction":"Inbound","Action":"Allow"}]' })
         : defaultRespond(script);
-    const r = await tools.get('win_security')!.cb({ args: { action: 'add_allow_rule', host: 'winbox', ruleName: 'allow-8443', port: 8443 } });
+    const r = await tools.get('win')!.cb({ args: { action: 'add_allow_rule', host: 'winbox', ruleName: 'allow-8443', port: 8443 } });
     expect(r.isError).toBeUndefined();
     expect(sc(r).action).toBe('add_allow_rule');
     expect(sc(r).result).toEqual([{ DisplayName: 'allow-8443', Enabled: true, Direction: 'Inbound', Action: 'Allow' }]);
@@ -1402,7 +1409,7 @@ describe('win_firewall characterization', () => {
   it('remove_rule with the rule still present is REMOTE_ERROR, not success', async () => {
     respond = async (script) =>
       script.includes('Remove-NetFirewallRule') ? result({ stdout: 'STILL_PRESENT' }) : defaultRespond(script);
-    const r = await tools.get('win_security')!.cb({ args: { action: 'remove_rule', host: 'winbox', ruleName: 'old-rule' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'remove_rule', host: 'winbox', ruleName: 'old-rule' } });
     expect(r.isError).toBe(true);
     expect(sc(r).code).toBe('REMOTE_ERROR');
     expect(sc(r).detail).toEqual({
@@ -1417,7 +1424,7 @@ describe('win_firewall characterization', () => {
   it('remove_rule verified absent is a success, not a silent one', async () => {
     respond = async (script) =>
       script.includes('Remove-NetFirewallRule') ? result({ stdout: 'REMOVED' }) : defaultRespond(script);
-    const r = await tools.get('win_security')!.cb({ args: { action: 'remove_rule', host: 'winbox', ruleName: 'old-rule' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'remove_rule', host: 'winbox', ruleName: 'old-rule' } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toEqual({
       host: 'winbox',
@@ -1429,13 +1436,13 @@ describe('win_firewall characterization', () => {
   });
 
   it('missing per-action arguments refuse with BAD_ARGS before any remote call', async () => {
-    const a = await tools.get('win_security')!.cb({ args: { action: 'set_profile', host: 'winbox' } });
+    const a = await tools.get('win')!.cb({ args: { action: 'set_profile', host: 'winbox' } });
     expect(sc(a).code).toBe('BAD_ARGS');
     expect(text(a)).toContain('set_profile needs name and enabled');
-    const b = await tools.get('win_security')!.cb({ args: { action: 'add_allow_rule', host: 'winbox', ruleName: 'x' } });
+    const b = await tools.get('win')!.cb({ args: { action: 'add_allow_rule', host: 'winbox', ruleName: 'x' } });
     expect(sc(b).code).toBe('BAD_ARGS');
     expect(text(b)).toContain('add_allow_rule needs ruleName and port');
-    const c = await tools.get('win_security')!.cb({ args: { action: 'remove_rule', host: 'winbox' } });
+    const c = await tools.get('win')!.cb({ args: { action: 'remove_rule', host: 'winbox' } });
     expect(sc(c).code).toBe('BAD_ARGS');
     expect(text(c)).toContain('remove_rule needs ruleName');
     expect(seenScripts, 'argument refusals must not reach the host').toHaveLength(0);
@@ -1448,7 +1455,7 @@ describe('win_defender characterization', () => {
       script.includes('DisableRealtimeMonitoring')
         ? result({ stdout: '{"RealTimeProtectionEnabled":true,"AVSignatureVersion":"1.401.23.0","QuickScanOverdue":false}' })
         : defaultRespond(script);
-    const r = await tools.get('win_security')!.cb({ args: { action: 'status_defender', host: 'winbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'status_defender', host: 'winbox' } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toEqual({
       host: 'winbox',
@@ -1459,7 +1466,7 @@ describe('win_defender characterization', () => {
   it('realtime_set with a contradicting read-back says DID NOT MATCH', async () => {
     respond = async (script) =>
       script.includes('Set-MpPreference') ? result({ stdout: 'True' }) : defaultRespond(script);
-    const r = await tools.get('win_security')!.cb({ args: { action: 'realtime_set', host: 'winbox', on: false } });
+    const r = await tools.get('win')!.cb({ args: { action: 'realtime_set', host: 'winbox', on: false } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toMatchObject({ desired: false, actual: true, matched: false, readBack: 'True' });
     expect(text(r)).toContain('(DID NOT MATCH)');
@@ -1468,7 +1475,7 @@ describe('win_defender characterization', () => {
   it('realtime_set with an EMPTY read-back is matched:null — never coerced to false', async () => {
     respond = async (script) =>
       script.includes('Set-MpPreference') ? result({ stdout: '' }) : defaultRespond(script);
-    const r = await tools.get('win_security')!.cb({ args: { action: 'realtime_set', host: 'winbox', on: true } });
+    const r = await tools.get('win')!.cb({ args: { action: 'realtime_set', host: 'winbox', on: true } });
     expect(r.isError).toBeUndefined();
     expect(sc(r).actual).toBeNull();
     expect(sc(r).matched).toBeNull(); // null = nothing was read; false would claim "read and did not match"
@@ -1478,13 +1485,13 @@ describe('win_defender characterization', () => {
   it('realtime_set with a non-boolean read-back is matched:null too', async () => {
     respond = async (script) =>
       script.includes('Set-MpPreference') ? result({ stdout: 'maybe' }) : defaultRespond(script);
-    const r = await tools.get('win_security')!.cb({ args: { action: 'realtime_set', host: 'winbox', on: false } });
+    const r = await tools.get('win')!.cb({ args: { action: 'realtime_set', host: 'winbox', on: false } });
     expect(sc(r).actual).toBeNull();
     expect(sc(r).matched).toBeNull();
   });
 
   it('realtime_set without on refuses rather than guessing a direction', async () => {
-    const r = await tools.get('win_security')!.cb({ args: { action: 'realtime_set', host: 'winbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'realtime_set', host: 'winbox' } });
     expect(r.isError).toBe(true);
     expect(sc(r).code).toBe('BAD_ARGS');
     expect(text(r)).toContain('refusing to guess');
@@ -1494,7 +1501,7 @@ describe('win_defender characterization', () => {
   it('signature_update reports the measured version', async () => {
     respond = async (script) =>
       script.includes('Update-MpSignature') ? result({ stdout: '1.401.23.0' }) : defaultRespond(script);
-    const r = await tools.get('win_security')!.cb({ args: { action: 'signature_update', host: 'winbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'signature_update', host: 'winbox' } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toMatchObject({ action: 'signature_update', signatureVersion: '1.401.23.0' });
     expect(text(r)).toContain('new AV signature: 1.401.23.0');
@@ -1507,7 +1514,7 @@ describe('win_update characterization', () => {
       script.includes('Microsoft.Update.Session')
         ? result({ stdout: '{"PendingCount":2,"Usoclient":true,"Top":["KB1","KB2"]}' })
         : defaultRespond(script);
-    const r = await tools.get('win_maintenance')!.cb({ args: { action: 'status_update', host: 'winbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'status_update', host: 'winbox' } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toEqual({ host: 'winbox', pendingCount: 2, usoclient: true, top: ['KB1', 'KB2'] });
     expect(text(r)).toContain('2 pending update(s); usoclient=true');
@@ -1518,28 +1525,28 @@ describe('win_update characterization', () => {
       script.includes('Microsoft.Update.Session')
         ? result({ stdout: '{"error":"COM boom","Usoclient":true}' })
         : defaultRespond(script);
-    const r = await tools.get('win_maintenance')!.cb({ args: { action: 'status_update', host: 'winbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'status_update', host: 'winbox' } });
     expect(r.isError).toBe(true);
     expect(sc(r).code).toBe('REMOTE_ERROR');
-    expect(text(r)).toContain('win_maintenance status_update: COM boom');
+    expect(text(r)).toContain('win status_update: COM boom');
     expect(sc(r).detail).toMatchObject({ usoclient: true });
   });
 
   it('a trigger reports invocation WITHOUT verification (usoclient is asynchronous)', async () => {
     respond = async (script) =>
       script.includes('usoclient StartScan') ? result({ stdout: 'USO_EXIT=0\n' }) : defaultRespond(script);
-    const r = await tools.get('win_maintenance')!.cb({ args: { action: 'scan', host: 'winbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'scan', host: 'winbox' } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toMatchObject({ action: 'scan', usoclientExit: '0', invoked: true, verified: false });
     expect(sc(r).verified).toBe(false); // artifact 1: never a verified success
     expect(text(r)).toContain('NOT verified');
-    expect(text(r)).toContain('confirm with win_maintenance status_update');
+    expect(text(r)).toContain('confirm with win status_update');
   });
 
   it('a trigger without a completion marker is unconfirmed, not success', async () => {
     respond = async (script) =>
       script.includes('usoclient StartDownload') ? result({ stdout: 'some unrelated output' }) : defaultRespond(script);
-    const r = await tools.get('win_maintenance')!.cb({ args: { action: 'download', host: 'winbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'download', host: 'winbox' } });
     expect(r.isError).toBe(true);
     expect(sc(r).code).toBe('REMOTE_ERROR');
     expect(text(r)).toContain('no completion marker');
@@ -1553,7 +1560,7 @@ describe('win_service characterization', () => {
       script.includes('Select-Object Name,DisplayName')
         ? result({ stdout: '[{"Name":"W32Time","DisplayName":"Windows Time","Status":"Running","StartType":"Auto"}]' })
         : defaultRespond(script);
-    const r = await tools.get('win_maintenance')!.cb({ args: { action: 'status_service', host: 'winbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'status_service', host: 'winbox' } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toEqual({
       host: 'winbox',
@@ -1570,7 +1577,7 @@ describe('win_service characterization', () => {
       script.includes('Start-Service -InputObject')
         ? result({ stdout: '[{"Name":"lanrelaysvc","DisplayName":"LAN Relay","Status":"Running","StartType":"Auto"}]' })
         : defaultRespond(script);
-    const r = await tools.get('win_maintenance')!.cb({ args: { action: 'start', host: 'winbox', service: 'lanrelaysvc' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'start', host: 'winbox', service: 'lanrelaysvc' } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toMatchObject({ action: 'start', service: 'lanrelaysvc', desired: 'Running', actual: 'Running', matched: true });
     expect(text(r)).toContain('(confirmed)');
@@ -1581,7 +1588,7 @@ describe('win_service characterization', () => {
       script.includes('Stop-Service -InputObject')
         ? result({ stdout: '[{"Name":"lanrelaysvc","DisplayName":"LAN Relay","Status":"Running","StartType":"Auto"}]' })
         : defaultRespond(script);
-    const r = await tools.get('win_maintenance')!.cb({ args: { action: 'stop', host: 'winbox', service: 'lanrelaysvc' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'stop', host: 'winbox', service: 'lanrelaysvc' } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toMatchObject({ action: 'stop', desired: 'Stopped', actual: 'Running', matched: false });
     expect(text(r)).toContain('(DID NOT MATCH — verify)');
@@ -1592,7 +1599,7 @@ describe('win_service characterization', () => {
       script.includes('Restart-Service -InputObject')
         ? result({ stdout: '[{"Name":"lanrelaysvc","DisplayName":"LAN Relay","Status":"Running","StartType":"Auto"}]' })
         : defaultRespond(script);
-    const r = await tools.get('win_maintenance')!.cb({ args: { action: 'restart', host: 'winbox', service: 'lanrelaysvc' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'restart', host: 'winbox', service: 'lanrelaysvc' } });
     expect(r.isError).toBeUndefined();
     expect(sc(r)).toMatchObject({ action: 'restart', service: 'lanrelaysvc', actual: 'Running' });
     expect(sc(r)).not.toHaveProperty('desired');
@@ -1608,7 +1615,7 @@ describe('win_service characterization', () => {
     for (const service of ['sshd', 'ssh-agent', 'termservice', 'terminalservices', 'winrm']) {
       seenScripts.length = 0;
       for (const action of ['start', 'stop', 'restart'] as const) {
-        const r = await tools.get('win_maintenance')!.cb({ args: { action, host: 'winbox', service } });
+        const r = await tools.get('win')!.cb({ args: { action, host: 'winbox', service } });
         expect(r.isError).toBe(true);
         expect(sc(r).code).toBe('TRANSPORT_SEVERED_RISK');
         expect(text(r)).toContain(`refuses to ${action} "${service}"`);
@@ -1618,7 +1625,7 @@ describe('win_service characterization', () => {
   });
 
   it('start/stop/restart without a service name refuse with BAD_ARGS', async () => {
-    const r = await tools.get('win_maintenance')!.cb({ args: { action: 'stop', host: 'winbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'stop', host: 'winbox' } });
     expect(sc(r).code).toBe('BAD_ARGS');
     expect(text(r)).toContain('needs a service name');
     expect(seenScripts).toHaveLength(0);
@@ -1627,11 +1634,115 @@ describe('win_service characterization', () => {
 
 describe('windows-only gate', () => {
   it('refuses a non-Windows host with CAPABILITY_UNAVAILABLE before any call', async () => {
-    const r = await tools.get('win_security')!.cb({ args: { action: 'status_firewall', host: 'linbox' } });
+    const r = await tools.get('win')!.cb({ args: { action: 'status_firewall', host: 'linbox' } });
     expect(r.isError).toBe(true);
     expect(sc(r).code).toBe('CAPABILITY_UNAVAILABLE');
     expect(text(r)).toContain('is linux');
     expect(seenScripts).toHaveLength(0);
+  });
+});
+
+describe('win merged-tool timeout discipline (unit 3)', () => {
+  // The absorbed tools did NOT share one timeoutMs default: update actions
+  // ran at 60000, service/firewall/defender/events at 30000. The merge keeps
+  // timeoutMs optional at schema level and resolves the per-action default in
+  // each member body — these pins measure the RESOLVED value at the transport
+  // stub, not the schema. seenTimeouts[0] is the action's own command: after
+  // it, a privileged action runs the privilege probe (which carries
+  // runChecked's own default, not the action's), so the LAST entry is not the
+  // one that pins the action default.
+  it('update actions keep the absorbed 60000ms default — install included', async () => {
+    await tools.get('win')!.cb({ args: { action: 'status_update', host: 'winbox' } });
+    expect(seenTimeouts[0]).toBe(60000);
+    seenTimeouts.length = 0;
+    await tools.get('win')!.cb({ args: { action: 'install', host: 'winbox' } });
+    expect(seenTimeouts[0]).toBe(60000);
+  });
+
+  it('service actions keep the absorbed 30000ms default', async () => {
+    await tools.get('win')!.cb({ args: { action: 'status_service', host: 'winbox' } });
+    expect(seenTimeouts[0]).toBe(30000);
+    seenTimeouts.length = 0;
+    await tools.get('win')!.cb({ args: { action: 'start', host: 'winbox', service: 'lanrelaysvc' } });
+    expect(seenTimeouts[0]).toBe(30000);
+  });
+
+  it('firewall/defender actions keep the absorbed 30000ms default', async () => {
+    await tools.get('win')!.cb({ args: { action: 'status_firewall', host: 'winbox' } });
+    expect(seenTimeouts[0]).toBe(30000);
+    seenTimeouts.length = 0;
+    await tools.get('win')!.cb({ args: { action: 'status_defender', host: 'winbox' } });
+    expect(seenTimeouts[0]).toBe(30000);
+  });
+
+  it('the events action defaults to 30000ms', async () => {
+    // Raw-cb discipline: no zod parsing, so the events fields are explicit
+    // (exactly what the schema defaults would have produced).
+    await tools.get('win')!.cb({ args: { action: 'events', host: 'winbox', logName: 'System', levels: [1, 2, 3], count: 20 } });
+    expect(seenTimeouts[0]).toBe(30000);
+  });
+
+  it('an explicit timeoutMs overrides the per-action default', async () => {
+    await tools.get('win')!.cb({ args: { action: 'install', host: 'winbox', timeoutMs: 5000 } });
+    expect(seenTimeouts[0]).toBe(5000);
+    seenTimeouts.length = 0;
+    await tools.get('win')!.cb({ args: { action: 'status_service', host: 'winbox', timeoutMs: 7500 } });
+    expect(seenTimeouts[0]).toBe(7500);
+  });
+});
+
+describe('win merged-tool schema (unit 3)', () => {
+  const WIN_ACTIONS = [
+    'events',
+    'status_firewall', 'set_profile', 'add_allow_rule', 'remove_rule',
+    'status_defender', 'realtime_set', 'signature_update',
+    'status_update', 'scan', 'download', 'install',
+    'status_service', 'start', 'stop', 'restart',
+  ];
+  // Same unwrap the contract test uses: zod v4 keeps the shape on _zod.def.
+  const unwrap = (s: unknown): any =>
+    typeof (s as { safeParse?: unknown })?.safeParse === 'function'
+      ? (s as { _zod?: { def?: { shape?: unknown } } })._zod?.def?.shape
+      : s;
+  const memberOptions = (): any[] => {
+    const args = unwrap(tools.get('win')!.inputSchema).args;
+    return args?.options ?? args?._zod?.def?.options ?? [];
+  };
+  const memberFor = (action: string): any => {
+    const opt = memberOptions().find((o) => o.safeParse({ action }).success);
+    if (!opt) throw new Error(`win: no member accepts action '${action}'`);
+    return unwrap(opt);
+  };
+
+  it('spreads the 16 actions over exactly three members, each action in exactly one', () => {
+    expect(memberOptions()).toHaveLength(3);
+    for (const action of WIN_ACTIONS) {
+      const matches = memberOptions().filter((o) => o.safeParse({ action }).success);
+      expect(matches, `action '${action}' must belong to exactly one member`).toHaveLength(1);
+    }
+  });
+
+  it('timeoutMs is optional on every member and bounded 100..120000 — no schema default', () => {
+    for (const action of ['events', 'status_firewall', 'install']) {
+      const shape = memberFor(action);
+      expect(shape.timeoutMs.parse(undefined), `${action}: timeoutMs must carry no schema default`).toBeUndefined();
+      expect(shape.timeoutMs.safeParse(99).success).toBe(false);
+      expect(shape.timeoutMs.safeParse(120001).success).toBe(false);
+      expect(shape.timeoutMs.parse(30000)).toBe(30000);
+    }
+  });
+
+  it('the events member keeps the absorbed logName/levels/count defaults and bounds', () => {
+    const shape = memberFor('events');
+    expect(shape.logName.parse(undefined)).toBe('System');
+    expect(shape.levels.parse(undefined)).toEqual([1, 2, 3]);
+    expect(shape.levels.parse([1, 3])).toEqual([1, 3]);
+    expect(shape.levels.safeParse([0]).success).toBe(false);
+    expect(shape.levels.safeParse([6]).success).toBe(false);
+    expect(shape.count.parse(undefined)).toBe(20);
+    expect(shape.count.safeParse(0).success).toBe(false);
+    expect(shape.count.safeParse(201).success).toBe(false);
+    expect(shape.count.parse(200)).toBe(200);
   });
 });
 });

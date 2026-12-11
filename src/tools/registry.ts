@@ -38,7 +38,7 @@ import { purgeDue, type PurgeOutcome } from '../keys/purge.js';
 // When a PowerShell command run over ssh fails, stderr can carry the echoed
 // script, the CLIXML framing a redirected Write-Error produces, and the real
 // error text all at once. Slicing the first 200 chars then shows framing/echo and
-// buries the reason — e.g. win_maintenance's "nothing was changed" guard sentence.
+// buries the reason — e.g. the win tool's "nothing was changed" guard sentence.
 // Prefer a line that names a known failure, else the last non-empty non-CLIXML
 // line; fall back to a leading slice only when stderr is nothing but framing.
 function psErrorReason(text: string, max = 240): string {
@@ -1084,13 +1084,64 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
     if (h.os !== 'windows') throw new ControlError('CAPABILITY_UNAVAILABLE', `${h.name} is ${h.os}; these controls are Windows-only`, { host: h.name, os: h.os });
   };
 
+  // Unit 3 of the consolidation campaign: the event-log query, the
+  // Update/service controls, and the firewall/Defender controls converged
+  // into one `win` tool — three members, sixteen actions. The four status_*
+  // action names keep their disambiguated vocabulary (status_update /
+  // status_service / status_firewall / status_defender): they are already
+  // unique across the merged surface, and renaming them now would break
+  // callers for no gain.
+  //
+  // timeoutMs discipline: the absorbed tools did NOT share one default — the
+  // update member ran at 60000 while the service/firewall/defender/events
+  // members ran at 30000, and the difference is real (silencing an async
+  // install kick at 30s would report a failure it never was). So timeoutMs is
+  // OPTIONAL at schema level on every member and each body resolves the
+  // per-action default exactly as its absorbed tool did: update actions 60000,
+  // everything else 30000. Pinned by the timeout-discipline tests.
+  //
+  // Confirm discipline unchanged: none of these tools ever had a confirm gate,
+  // and this merge preserves that, it does not extend it — `install` stays
+  // ungated (docs/AUDIT-STATE.md CONFIRM-1 records why). TRANSPORT_SEVERED_RISK
+  // semantics are untouched: control-path services (sshd, ssh-agent,
+  // termservice, terminalservices, winrm) are refused BEFORE anything runs on
+  // start/stop/restart, and the read-back — not the exit code — decides
+  // whether an action is confirmed.
   p.registerActionTool(
-    'win_security',
-    'Windows Firewall and Defender control over SSH PowerShell. firewall actions: status_firewall (all profiles), set_profile (name + enabled, reads state back), add_allow_rule (inbound Allow for a port; reads the rule back), remove_rule (idempotent, verified). defender actions: status_defender (real-time / signature version / scan-overdue snapshot), realtime_set (on|off, reads the boolean back), signature_update (Update-MpSignature, reads the version back; scans are intentionally NOT started here — they run for minutes and would outlive a tool timeout). Mutations need an elevated session token; effective privilege and the measured read-back are always reported, so a success is always measured and a token that cannot elevate is reported, not hidden.',
+    'win',
+    'Windows host controls over SSH PowerShell — firewall/Defender, Update/services, and event-log query in one action enum. Every mutation reads the affected setting back and reports the effective privilege, so a success is always measured and a token that cannot elevate is reported, not hidden. firewall actions: status_firewall (all profiles), set_profile (name + enabled, reads state back), add_allow_rule (inbound Allow for a port; reads the rule back), remove_rule (idempotent, verified). defender actions: status_defender (real-time / signature version / scan-overdue snapshot), realtime_set (on|off, reads the boolean back), signature_update (Update-MpSignature, reads the version back; scans are intentionally NOT started here — they run for minutes and would outlive a tool timeout). Mutations need an elevated session token; effective privilege and the measured read-back are always reported. update actions: status_update (pending count + top titles + usoclient availability via the Update COM API) and the asynchronous triggers scan|download|install via usoclient — these kick the Update session and return immediately (usoclient\'s own exit code is unreliable, so verify progress with status_update; the trigger result reports invocation, NOT verification). No automatic reboot. Reads work on any token; triggers need an elevated session token. service actions: status_service (all services, or one via service, optionally filtered by state; Name/DisplayName/Status/StartType, StartType joined from one Get-CimInstance Win32_Service pass). start/stop/restart ALWAYS read the service back and report the measured Status plus effective privilege — the read-back, not the exit code, decides whether the action is confirmed (restart reports the read-back status but claims NO match). Refuses stop/restart/start of services that carry the control path (sshd, ssh-agent, termservice, terminalservices, winrm) with TRANSPORT_SEVERED_RISK before running anything — a control-path service is refused per service, not per verb. events: a bounded historical event-log query — "the last N System errors, now" — distinct from the monitor tool events action, which only reports NEW events after a baseline. levels: Critical=1, Error=2, Warning=3, Info=4, Verbose=5. The payload returns as base64-of-UTF8 (event Messages carry arbitrary unicode); empty output means genuinely zero matching events, while an undecodable payload is reported as REMOTE_ERROR — never quietly as zero events.',
     [
       p.actionMember({
-        actions: ['status_firewall', 'set_profile', 'add_allow_rule', 'remove_rule'],
-        requiresDescription: ['set_profile', 'add_allow_rule', 'remove_rule'],
+        actions: ['events'],
+        fields: {
+          host: z.string().optional(),
+          logName: z.string().default('System'),
+          levels: z.array(z.number().int().min(1).max(5)).default([1, 2, 3]),
+          count: z.number().int().min(1).max(200).default(20),
+          timeoutMs: z.number().int().min(100).max(120000).optional(),
+        },
+        run: async ({ host, logName, levels, count, timeoutMs }) => {
+          const h = p.requireHost(host);
+          requireWindows(h);
+          const ms = timeoutMs ?? 30000;
+          const res = await p.runChecked(h, 'win', eventQueryCommand(logName, levels, count), ms);
+          if (res.code !== 0) return toolError('REMOTE_ERROR', `win events ${logName} on ${h.name} failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, logName, levels, count }, 'check the log name and that the session token may read the event log; retry, or run the raw Get-WinEvent via exec');
+          const events = decodeWinEventJson(res.stdout);
+          if (events === null) return toolError('REMOTE_ERROR', 'win events: could not decode the event payload', { host: h.name, logName, levels, count, stdoutPreview: res.stdout.trim().slice(0, 200) }, 'the command may have failed (check the log name/permissions); retry, or run the raw Get-WinEvent via exec');
+          const n = events.length;
+          const lines = events.slice(0, 5).map((e) => {
+            const r = (e ?? {}) as Record<string, unknown>;
+            return `${String(r.TimeCreated ?? '?')} ${String(r.Id ?? '?')} L${String(r.Level ?? '?')} ${String(r.ProviderName ?? '?')}`;
+          });
+          return toolText(
+            `win events ${logName} L${levels.join(',')} on ${h.name}: ${n} event(s)${lines.length ? '\n' + lines.join('\n') : ''}${n === count ? '\nnote: returned exactly the count cap — possibly truncated by the count cap — raise count (max 200)' : ''}`,
+            { host: h.name, logName, levels, count, returned: n, truncated: n >= count, events },
+          );
+        },
+      }),
+      p.actionMember({
+        actions: ['status_firewall', 'set_profile', 'add_allow_rule', 'remove_rule', 'status_defender', 'realtime_set', 'signature_update'],
+        requiresDescription: ['set_profile', 'add_allow_rule', 'remove_rule', 'realtime_set', 'signature_update'],
         fields: {
           host: z.string().optional(),
           name: z.enum(['Domain', 'Private', 'Public']).optional().describe('profile for set_profile'),
@@ -1098,70 +1149,70 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           ruleName: z.string().min(1).max(200).optional().describe('rule DisplayName for add_allow_rule / remove_rule'),
           port: z.number().int().min(1).max(65535).optional(),
           protocol: z.enum(['tcp', 'udp']).optional(),
-          timeoutMs: z.number().int().min(100).max(120000).default(30000),
+          on: z.boolean().optional().describe('real-time protection target for realtime_set'),
+          timeoutMs: z.number().int().min(100).max(120000).optional(),
         },
-        run: async ({ host, action, name, enabled, ruleName, port, protocol, timeoutMs }) => {
+        run: async ({ host, action, name, enabled, ruleName, port, protocol, on, timeoutMs }) => {
           const h = p.requireHost(host);
           requireWindows(h);
+          const ms = timeoutMs ?? 30000;
           if (action === 'status_firewall') {
-            const res = await p.runChecked(h, 'win_security', firewallStatusCommand(), timeoutMs);
+            const res = await p.runChecked(h, 'win', firewallStatusCommand(), ms);
             if (res.code !== 0) return toolError('REMOTE_ERROR', `firewall status failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name });
             const profiles = extractJson(res.stdout);
-            return toolText(`win_security status_firewall ${h.name}: ${JSON.stringify(profiles ?? res.stdout.trim())}`, { host: h.name, profiles });
+            return toolText(`win status_firewall ${h.name}: ${JSON.stringify(profiles ?? res.stdout.trim())}`, { host: h.name, profiles });
           }
-          if (action === 'set_profile' && (name === undefined || enabled === undefined)) {
-            throw new ControlError('BAD_ARGS', 'set_profile needs name and enabled', { action });
+          // The seven security actions share one member; the firewall actions
+          // are scoped here so a defender action can never fall into the
+          // remove-rule dispatch below.
+          const firewallAction = action === 'set_profile' || action === 'add_allow_rule' || action === 'remove_rule';
+          if (!firewallAction && action !== 'status_defender' && action !== 'realtime_set' && action !== 'signature_update') {
+            throw new ControlError('INTERNAL', `win: unexpected security action '${String(action)}'`, { action });
           }
-          if (action === 'add_allow_rule' && (!ruleName || port === undefined)) {
-            throw new ControlError('BAD_ARGS', 'add_allow_rule needs ruleName and port (protocol defaults to tcp)', { action });
-          }
-          if (action === 'remove_rule' && !ruleName) throw new ControlError('BAD_ARGS', 'remove_rule needs ruleName', { action });
-          const command =
-            action === 'set_profile' ? firewallSetProfileCommand(name as string, enabled as boolean)
-            : action === 'add_allow_rule' ? firewallAddRuleCommand(ruleName as string, port as number, protocol ?? 'tcp')
-            : firewallRemoveRuleCommand(ruleName as string);
-          const res = await p.runChecked(h, 'win_security', command, timeoutMs);
-          const privilege = await winPriv(h);
-          const readBack = res.stdout.trim().slice(0, 300);
-          if (res.code !== 0) {
-            return toolError('REMOTE_ERROR', `firewall ${action} failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — check the arguments' : 'this mutation needs an elevated session token on the target; a standard-integrity token cannot change the firewall, and the read-back above shows the unchanged state');
-          }
-          if (action === 'remove_rule') {
-            const rb = res.stdout.trim();
-            // The builder emits REMOVED or STILL_PRESENT. A zero exit with the rule
-            // still present is NOT a success — report it as failed, not success-shaped.
-            const removed = /REMOVED/.test(rb) && !/STILL_PRESENT/.test(rb);
-            if (!removed) {
-              return toolError('REMOTE_ERROR', `firewall remove_rule "${ruleName}" on ${h.name}: the rule is still present after Remove-NetFirewallRule (read-back: ${rb.slice(0, 120) || 'empty'})`, { host: h.name, action, removed: false, privilege }, 'the rule may live under a different DisplayName than the one matched, or the token could not delete it (a non-elevated token cannot); inspect win_security status_firewall first');
+          if (firewallAction) {
+            if (action === 'set_profile' && (name === undefined || enabled === undefined)) {
+              throw new ControlError('BAD_ARGS', 'set_profile needs name and enabled', { action });
             }
-            return toolText(`win_security remove_rule "${ruleName}" on ${h.name} [privilege: ${privilege}]: removed (verified absent)`, { host: h.name, action, removed: true, privilege });
+            if (action === 'add_allow_rule' && (!ruleName || port === undefined)) {
+              throw new ControlError('BAD_ARGS', 'add_allow_rule needs ruleName and port (protocol defaults to tcp)', { action });
+            }
+            if (action === 'remove_rule' && !ruleName) throw new ControlError('BAD_ARGS', 'remove_rule needs ruleName', { action });
+            const command =
+              action === 'set_profile' ? firewallSetProfileCommand(name as string, enabled as boolean)
+              : action === 'add_allow_rule' ? firewallAddRuleCommand(ruleName as string, port as number, protocol ?? 'tcp')
+              : firewallRemoveRuleCommand(ruleName as string);
+            const res = await p.runChecked(h, 'win', command, ms);
+            const privilege = await winPriv(h);
+            const readBack = res.stdout.trim().slice(0, 300);
+            if (res.code !== 0) {
+              return toolError('REMOTE_ERROR', `firewall ${action} failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — check the arguments' : 'this mutation needs an elevated session token on the target; a standard-integrity token cannot change the firewall, and the read-back above shows the unchanged state');
+            }
+            if (action === 'remove_rule') {
+              const rb = res.stdout.trim();
+              // The builder emits REMOVED or STILL_PRESENT. A zero exit with the rule
+              // still present is NOT a success — report it as failed, not success-shaped.
+              const removed = /REMOVED/.test(rb) && !/STILL_PRESENT/.test(rb);
+              if (!removed) {
+                return toolError('REMOTE_ERROR', `firewall remove_rule "${ruleName}" on ${h.name}: the rule is still present after Remove-NetFirewallRule (read-back: ${rb.slice(0, 120) || 'empty'})`, { host: h.name, action, removed: false, privilege }, 'the rule may live under a different DisplayName than the one matched, or the token could not delete it (a non-elevated token cannot); inspect win status_firewall first');
+              }
+              return toolText(`win remove_rule "${ruleName}" on ${h.name} [privilege: ${privilege}]: removed (verified absent)`, { host: h.name, action, removed: true, privilege });
+            }
+            return toolText(`win ${action} on ${h.name} [privilege: ${privilege}]; read-back: ${readBack}`, { host: h.name, action, privilege, result: extractJson(res.stdout), readBack });
           }
-          return toolText(`win_security ${action} on ${h.name} [privilege: ${privilege}]; read-back: ${readBack}`, { host: h.name, action, privilege, result: extractJson(res.stdout), readBack });
-        },
-      }),
-      p.actionMember({
-        actions: ['status_defender', 'realtime_set', 'signature_update'],
-        requiresDescription: ['realtime_set', 'signature_update'],
-        fields: {
-          host: z.string().optional(),
-          on: z.boolean().optional().describe('real-time protection target for realtime_set'),
-          timeoutMs: z.number().int().min(100).max(120000).default(30000),
-        },
-        run: async ({ host, action, on, timeoutMs }) => {
-          const h = p.requireHost(host);
-          requireWindows(h);
+          // ---- defender actions (same member; every firewall path above
+          // returns, so nothing falls through) ----
           if (action === 'status_defender') {
-            const res = await p.runChecked(h, 'win_security', defenderStatusCommand(), timeoutMs);
+            const res = await p.runChecked(h, 'win', defenderStatusCommand(), ms);
             if (res.code !== 0) return toolError('REMOTE_ERROR', `defender status failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name });
             const status = extractJson(res.stdout);
-            return toolText(`win_security status_defender ${h.name}: ${JSON.stringify(status ?? res.stdout.trim())}`, { host: h.name, status });
+            return toolText(`win status_defender ${h.name}: ${JSON.stringify(status ?? res.stdout.trim())}`, { host: h.name, status });
           }
           if (action === 'realtime_set' && on === undefined) {
             throw new ControlError('BAD_ARGS', 'realtime_set needs on:true|false — refusing to guess, because the wrong guess would disable real-time protection', { action });
           }
           const desired = action === 'realtime_set' ? (on as boolean) : undefined;
           const command = action === 'realtime_set' ? defenderRealtimeSetCommand(desired as boolean) : defenderSignatureUpdateCommand();
-          const res = await p.runChecked(h, 'win_security', command, timeoutMs);
+          const res = await p.runChecked(h, 'win', command, ms);
           const privilege = await winPriv(h);
           const readBack = res.stdout.trim().slice(0, 200);
           if (res.code !== 0) {
@@ -1178,72 +1229,66 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
               matched === true ? ' (matched)' :
               matched === false ? ' (DID NOT MATCH)' :
               ' (read-back was not a boolean; the protection state is NOT verified)';
-            return toolText(`win_security realtime_set ${desired} on ${h.name} [privilege: ${privilege}]; read-back RealTimeProtectionEnabled=${readBack || '<empty>'}${outcome}`, { host: h.name, action, desired, actual, matched, readBack, privilege });
+            return toolText(`win realtime_set ${desired} on ${h.name} [privilege: ${privilege}]; read-back RealTimeProtectionEnabled=${readBack || '<empty>'}${outcome}`, { host: h.name, action, desired, actual, matched, readBack, privilege });
           }
-          return toolText(`win_security signature_update on ${h.name} [privilege: ${privilege}]; new AV signature: ${readBack}`, { host: h.name, action, signatureVersion: readBack, privilege });
-        },
-      }),
-    ],
-  );
-
-  p.registerActionTool(
-    'win_maintenance',
-    'Windows Update and service control over SSH PowerShell. update actions: status_update (pending count + top titles + usoclient availability via the Update COM API) and the asynchronous triggers scan|download|install via usoclient — these kick the Update session and return immediately (usoclient\'s own exit code is unreliable, so verify progress with status_update; the trigger result reports invocation, NOT verification). No automatic reboot. Reads work on any token; triggers need an elevated session token. service actions: status_service (all services, or one via service, optionally filtered by state; Name/DisplayName/Status/StartType, StartType joined from one Get-CimInstance Win32_Service pass). start/stop/restart ALWAYS read the service back and report the measured Status plus effective privilege — the read-back, not the exit code, decides whether the action is confirmed (restart reports the read-back status but claims NO match). Refuses stop/restart/start of services that carry the control path (sshd, ssh-agent, termservice, terminalservices, winrm) with TRANSPORT_SEVERED_RISK before running anything — a control-path service is refused per service, not per verb.',
-    [
-      p.actionMember({
-        actions: ['status_update', 'scan', 'download', 'install'],
-        requiresDescription: ['scan', 'download', 'install'],
-        fields: {
-          host: z.string().optional(),
-          timeoutMs: z.number().int().min(100).max(120000).default(60000),
-        },
-        run: async ({ host, action, timeoutMs }) => {
-          const h = p.requireHost(host);
-          requireWindows(h);
-          if (action === 'status_update') {
-            const res = await p.runChecked(h, 'win_maintenance', updateStatusCommand(), timeoutMs);
-            const parsed = extractJson(res.stdout) as { PendingCount?: number; Top?: string[]; Usoclient?: boolean; error?: string } | null;
-            if (parsed && parsed.error) return toolError('REMOTE_ERROR', `win_maintenance status_update: ${parsed.error}`, { host: h.name, usoclient: parsed.Usoclient });
-            if (!parsed) return toolError('REMOTE_ERROR', `win_maintenance status_update returned no parseable result: ${res.stdout.trim().slice(0, 160)}`, { host: h.name });
-            return toolText(`${h.name}: ${parsed.PendingCount ?? '?'} pending update(s); usoclient=${parsed.Usoclient}${parsed.Top?.length ? `\n` + parsed.Top.map((t) => `- ${t}`).join('\n') : ''}`, { host: h.name, pendingCount: parsed.PendingCount, usoclient: parsed.Usoclient, top: parsed.Top });
-          }
-          const res = await p.runChecked(h, 'win_maintenance', updateTriggerCommand(action), timeoutMs);
-          const privilege = await winPriv(h);
-          if (res.code !== 0) {
-            return toolError('REMOTE_ERROR', `win_maintenance ${action}: the command failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — usoclient may still have failed to start the session; check win_maintenance status_update' : 'this trigger needs an elevated session token on the target');
-          }
-          const m = /USO_EXIT=(-?\d+)/.exec(res.stdout);
-          if (!m) {
-            return toolError('REMOTE_ERROR', `win_maintenance ${action}: usoclient produced no completion marker, so the trigger is unconfirmed.`, { host: h.name, action, privilege }, 'check win_maintenance status_update (usoclient=true/false); if usoclient is present, retry, then verify progress with status_update');
-          }
-          const exitTok = m[1];
-          // Honest framing: usoclient was invoked and returned, but the Update
-          // session it starts is asynchronous and its progress is NOT observable
-          // from here — so this reports invocation, not a verified trigger.
-          return toolText(`win_maintenance ${action}: usoclient invoked on ${h.name} (USO_EXIT=${exitTok}) [privilege: ${privilege}] — the trigger was NOT verified (usoclient is asynchronous); confirm with win_maintenance status_update`, { host: h.name, action, usoclientExit: exitTok, privilege, invoked: true, verified: false, stdout: res.stdout.trim().slice(0, 200) });
+          return toolText(`win signature_update on ${h.name} [privilege: ${privilege}]; new AV signature: ${readBack}`, { host: h.name, action, signatureVersion: readBack, privilege });
         },
       }),
       p.actionMember({
-        actions: ['status_service', 'start', 'stop', 'restart'],
-        requiresDescription: ['start', 'stop', 'restart'],
+        actions: ['status_update', 'scan', 'download', 'install', 'status_service', 'start', 'stop', 'restart'],
+        requiresDescription: ['scan', 'download', 'install', 'start', 'stop', 'restart'],
         fields: {
           host: z.string().optional(),
           service: z.string().min(1).max(200).optional().describe('service name (required for start/stop/restart; optional -Name filter for status_service)'),
           state: z.enum(['running', 'stopped']).optional().describe('status filter on current Status'),
-          timeoutMs: z.number().int().min(100).max(120000).default(30000),
+          timeoutMs: z.number().int().min(100).max(120000).optional(),
         },
         run: async ({ host, action, service, state, timeoutMs }) => {
           const h = p.requireHost(host);
           requireWindows(h);
+          // Per-action default preserved from the absorbed tools: the update
+          // actions ran at 60000, the service actions at 30000 — an explicit
+          // timeoutMs always wins.
+          const ms = timeoutMs ?? (action === 'status_update' || action === 'scan' || action === 'download' || action === 'install' ? 60000 : 30000);
+          if (action === 'status_update') {
+            const res = await p.runChecked(h, 'win', updateStatusCommand(), ms);
+            const parsed = extractJson(res.stdout) as { PendingCount?: number; Top?: string[]; Usoclient?: boolean; error?: string } | null;
+            if (parsed && parsed.error) return toolError('REMOTE_ERROR', `win status_update: ${parsed.error}`, { host: h.name, usoclient: parsed.Usoclient });
+            if (!parsed) return toolError('REMOTE_ERROR', `win status_update returned no parseable result: ${res.stdout.trim().slice(0, 160)}`, { host: h.name });
+            return toolText(`${h.name}: ${parsed.PendingCount ?? '?'} pending update(s); usoclient=${parsed.Usoclient}${parsed.Top?.length ? `\n` + parsed.Top.map((t) => `- ${t}`).join('\n') : ''}`, { host: h.name, pendingCount: parsed.PendingCount, usoclient: parsed.Usoclient, top: parsed.Top });
+          }
+          // An explicit condition (not a bare block) so the service section
+          // below stays reachable for control-flow analysis.
+          if (action === 'scan' || action === 'download' || action === 'install') {
+            // Block scope: this section's res/privilege stay separate from the
+            // service section's below (they were separate member functions
+            // before the merge).
+            const res = await p.runChecked(h, 'win', updateTriggerCommand(action), ms);
+            const privilege = await winPriv(h);
+            if (res.code !== 0) {
+              return toolError('REMOTE_ERROR', `win ${action}: the command failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, privilege }, isPrivileged(privilege) ? 'the token is elevated — usoclient may still have failed to start the session; check win status_update' : 'this trigger needs an elevated session token on the target');
+            }
+            const m = /USO_EXIT=(-?\d+)/.exec(res.stdout);
+            if (!m) {
+              return toolError('REMOTE_ERROR', `win ${action}: usoclient produced no completion marker, so the trigger is unconfirmed.`, { host: h.name, action, privilege }, 'check win status_update (usoclient=true/false); if usoclient is present, retry, then verify progress with status_update');
+            }
+            const exitTok = m[1];
+            // Honest framing: usoclient was invoked and returned, but the Update
+            // session it starts is asynchronous and its progress is NOT observable
+            // from here — so this reports invocation, not a verified trigger.
+            return toolText(`win ${action}: usoclient invoked on ${h.name} (USO_EXIT=${exitTok}) [privilege: ${privilege}] — the trigger was NOT verified (usoclient is asynchronous); confirm with win status_update`, { host: h.name, action, usoclientExit: exitTok, privilege, invoked: true, verified: false, stdout: res.stdout.trim().slice(0, 200) });
+          }
+          // ---- service actions (same member; the update paths above always
+          // return, so nothing falls through) ----
           if (action === 'status_service') {
-            const res = await p.runChecked(h, 'win_maintenance', serviceStatusCommand(service, state), timeoutMs);
-            if (res.code !== 0) return toolError('REMOTE_ERROR', `win_maintenance status_service failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, service, state }, 'Get-Service/Get-CimInstance may be blocked or the service filter wrong; retry with no service filter to see the full list');
+            const res = await p.runChecked(h, 'win', serviceStatusCommand(service, state), ms);
+            if (res.code !== 0) return toolError('REMOTE_ERROR', `win status_service failed: ${(res.stderr || res.stdout).trim().slice(0, 200)}`, { host: h.name, service, state }, 'Get-Service/Get-CimInstance may be blocked or the service filter wrong; retry with no service filter to see the full list');
             const parsed = extractJson(res.stdout);
             const services: Array<Record<string, unknown>> = parsed === null ? [] : Array.isArray(parsed) ? parsed as Array<Record<string, unknown>> : [parsed as Record<string, unknown>];
             const running = services.filter((s) => String(s.Status ?? '').toLowerCase() === 'running').length;
             const stopped = services.filter((s) => String(s.Status ?? '').toLowerCase() === 'stopped').length;
             const other = services.length - running - stopped;
-            const summary = `win_maintenance status_service on ${h.name}: ${services.length} service(s) — running=${running} stopped=${stopped}${other > 0 ? ' other=' + other : ''}`;
+            const summary = `win status_service on ${h.name}: ${services.length} service(s) — running=${running} stopped=${stopped}${other > 0 ? ' other=' + other : ''}`;
             const one = services.length === 1 ? services[0] : null;
             return toolText(
               one
@@ -1256,58 +1301,29 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           if (isSelfSeverService(service)) {
             throw new ControlError(
               'TRANSPORT_SEVERED_RISK',
-              `win_maintenance refuses to ${action} "${service}" on ${h.name} — it carries the ssh path`,
+              `win refuses to ${action} "${service}" on ${h.name} — it carries the ssh path`,
               { host: h.name, service },
               'stopping it drops your control path; use the console (or RDP) on the box, or run the raw Stop/Restart-Service through exec with override=sever-transport if you truly mean it',
             );
           }
           // status_service returned above, so action is one of the three change verbs here.
-          const res = await p.runChecked(h, 'win_maintenance', serviceChangeCommand(service, action as 'start' | 'stop' | 'restart'), timeoutMs);
+          const res = await p.runChecked(h, 'win', serviceChangeCommand(service, action as 'start' | 'stop' | 'restart'), ms);
           const privilege = await winPriv(h);
           const rb = extractJson(res.stdout);
           const rec = rb !== null && typeof rb === 'object' ? (Array.isArray(rb) ? (rb.length === 1 ? rb[0] : null) : rb) : null;
           const actual = rec && typeof (rec as Record<string, unknown>).Status === 'string' ? (rec as Record<string, unknown>).Status as string : null;
           if (res.code !== 0) {
-            return toolError('REMOTE_ERROR', `win_maintenance ${action} "${service}" on ${h.name} failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, service, privilege }, isPrivileged(privilege) ? 'the token is elevated — the service may have dependents (stop/restart refuses without -Force), may be disabled, or the name may not match; run win_maintenance status_service first' : 'this mutation typically needs an elevated session token on the target; a standard-integrity token cannot start/stop most services');
+            return toolError('REMOTE_ERROR', `win ${action} "${service}" on ${h.name} failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, action, service, privilege }, isPrivileged(privilege) ? 'the token is elevated — the service may have dependents (stop/restart refuses without -Force), may be disabled, or the name may not match; run win status_service first' : 'this mutation typically needs an elevated session token on the target; a standard-integrity token cannot start/stop most services');
           }
           if (action === 'restart') {
-            return toolText(`win_maintenance restart "${service}" on ${h.name} [privilege: ${privilege}]: command completed (exit 0); read-back Status=${actual ?? '<unparsed>'} — verify this is the state you want (no match is claimed for restart)`, { host: h.name, action, service, actual, privilege });
+            return toolText(`win restart "${service}" on ${h.name} [privilege: ${privilege}]: command completed (exit 0); read-back Status=${actual ?? '<unparsed>'} — verify this is the state you want (no match is claimed for restart)`, { host: h.name, action, service, actual, privilege });
           }
           const desired = action === 'start' ? 'Running' : 'Stopped';
           const matched = actual !== null && actual.toLowerCase() === desired.toLowerCase();
-          return toolText(`win_maintenance ${action} "${service}" on ${h.name} [privilege: ${privilege}]: read-back Status=${actual ?? '<unparsed>'} ${matched ? '(confirmed)' : '(DID NOT MATCH — verify)'}`, { host: h.name, action, service, desired, actual, matched, privilege });
+          return toolText(`win ${action} "${service}" on ${h.name} [privilege: ${privilege}]: read-back Status=${actual ?? '<unparsed>'} ${matched ? '(confirmed)' : '(DID NOT MATCH — verify)'}`, { host: h.name, action, service, desired, actual, matched, privilege });
         },
       }),
     ],
-  );
-
-  p.define(
-    'win_events_query',
-    'Bounded historical Windows event-log query over SSH PowerShell — "the last N System errors, now" — distinct from the monitor tool events action, which only reports NEW events after a baseline. levels: Critical=1, Error=2, Warning=3, Info=4, Verbose=5. The payload returns as base64-of-UTF8 (event Messages carry arbitrary unicode); empty output means genuinely zero matching events, while an undecodable payload is reported as REMOTE_ERROR — never quietly as zero events.',
-    {
-      host: z.string().optional(),
-      logName: z.string().default('System'),
-      levels: z.array(z.number().int().min(1).max(5)).default([1, 2, 3]),
-      count: z.number().int().min(1).max(200).default(20),
-      timeoutMs: z.number().int().min(100).max(120000).default(30000),
-    },
-    async ({ host, logName, levels, count, timeoutMs }) => {
-      const h = p.requireHost(host);
-      requireWindows(h);
-      const res = await p.runChecked(h, 'win_events_query', eventQueryCommand(logName, levels, count), timeoutMs);
-      if (res.code !== 0) return toolError('REMOTE_ERROR', `win_events_query ${logName} on ${h.name} failed (exit ${res.code}): ${psErrorReason(res.stderr || res.stdout)}`, { host: h.name, logName, levels, count }, 'check the log name and that the session token may read the event log; retry, or run the raw Get-WinEvent via exec');
-      const events = decodeWinEventJson(res.stdout);
-      if (events === null) return toolError('REMOTE_ERROR', 'win_events_query: could not decode the event payload', { host: h.name, logName, levels, count, stdoutPreview: res.stdout.trim().slice(0, 200) }, 'the command may have failed (check the log name/permissions); retry, or run the raw Get-WinEvent via exec');
-      const n = events.length;
-      const lines = events.slice(0, 5).map((e) => {
-        const r = (e ?? {}) as Record<string, unknown>;
-        return `${String(r.TimeCreated ?? '?')} ${String(r.Id ?? '?')} L${String(r.Level ?? '?')} ${String(r.ProviderName ?? '?')}`;
-      });
-      return toolText(
-        `win_events_query ${logName} L${levels.join(',')} on ${h.name}: ${n} event(s)${lines.length ? '\n' + lines.join('\n') : ''}${n === count ? '\nnote: returned exactly the count cap — possibly truncated by the count cap — raise count (max 200)' : ''}`,
-        { host: h.name, logName, levels, count, returned: n, truncated: n >= count, events },
-      );
-    },
   );
 
   // ---------------------------------------------------------------- shells --
@@ -1904,8 +1920,8 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   // correction, not a by-product of the merge). timeoutMs stays per-member:
   // the untracked member keeps 15000/30000, the cycle member keeps its
   // internal 30000 — deliberately not unified (each member keeps the timeout
-  // its own state machine needs; see also the win_security/win_maintenance
-  // per-action timeout pattern).
+  // its own state machine needs; see also the win tool's per-action timeout
+  // pattern).
   //
   // Second fold (campaign unit 1): the old wake-packet tool and the old
   // cycle-status reader joined this tool as actions wake and status. confirm:"yes" stays exactly where it was —

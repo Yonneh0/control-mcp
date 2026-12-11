@@ -101,7 +101,7 @@ Nothing is asserted that was not observed:
    (`net`), the adb tools, and `power` (action "wake" — a
    MAC alone needs no host record) keep working with no config at all.
 
-## Tools (27)
+## Tools (25)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -291,31 +291,36 @@ action keeps its former parameters, description substance, and result shape.
 > side is the complete model today.
 
 **Windows host admin** (over SSH PowerShell; admin effect measured, state read back)
-- `win_security` — Windows Firewall + Defender. firewall: `status_firewall` |
-  `set_profile` (name + enabled) | `add_allow_rule` (inbound Allow for a port) |
-  `remove_rule` (idempotent, verified); defender: `status_defender` (real-time /
-  signature version / scan-overdue) | `realtime_set` (on/off, reads the boolean
-  back) | `signature_update`. A mutation reads the setting/rule back and the result
-  states the effective privilege, so a standard-integrity token is reported, not
-  shown as a silent success. Scans are not started here (they outlive a tool timeout).
-- `win_maintenance` — Windows Update + services. update: `status_update` (pending
-  count + top titles + `usoclient` availability via the Update COM API) and async
+- `win`— Windows host admin in one action enum (16 actions, three members).
+  security: firewall — `status_firewall` | `set_profile` (name + enabled) |
+  `add_allow_rule` (inbound Allow for a port) | `remove_rule` (idempotent,
+  verified); defender — `status_defender` (real-time / signature version /
+  scan-overdue) | `realtime_set` (on/off, reads the boolean back) |
+  `signature_update`. maintenance: update — `status_update` (pending count +
+  top titles + `usoclient` availability via the Update COM API) and async
   `scan`/`download`/`install` via `usoclient`; the trigger result reports
-  invocation, NOT verification (usoclient is asynchronous and its own exit code is
-  unreliable), and progress is verified with `status_update`. No auto reboot.
-  services: `status_service` (list, or one service, with Name/DisplayName/Status/
-  StartType, `StartType` taken from `Win32_Service.StartMode`) | `start` / `stop` /
-  `restart`. A change resolves the target by **exact** name — never a wildcard, so
-  `sshd*` cannot fan out to other services — refuses with "nothing was changed" if
-  it does not match exactly one, then reads the state back and lets the
-  **read-back**, not the exit code, decide whether it succeeded (restart reports the
-  read-back status but claims no match). It refuses stop/restart/start of the
-  services that carry this very SSH path (`sshd`, `termservice`, `winrm`, …) — a
-  control-path service is refused per service, not per verb.
-- `win_events_query` — a bounded historical `Get-WinEvent` query (log + levels + count)
-  over a base64 side-channel so a UTF-16 OEM event message survives; zero matching events
-  and an undecodable payload are reported **differently**, never a silent "0 events".
-  Distinct from the `monitor_*` tools, which report only *new* events after a baseline.
+  invocation, NOT verification (usoclient is asynchronous and its own exit
+  code is unreliable), and progress is verified with `status_update`. No auto
+  reboot. services — `status_service` (list, or one service, with
+  Name/DisplayName/Status/StartType, `StartType` taken from
+  `Win32_Service.StartMode`) | `start` / `stop` / `restart`. A service change
+  resolves the target by **exact** name — never a wildcard, so `sshd*` cannot
+  fan out to other services — refuses with "nothing was changed" if it does
+  not match exactly one, then reads the state back and lets the **read-back**,
+  not the exit code, decide whether it succeeded (restart reports the read-
+  back status but claims no match). events — a bounded historical
+  `Get-WinEvent` query (log + levels + count) over a base64 side-channel so
+  a UTF-16 OEM event message survives; zero matching events and an undecodable
+  payload are reported **differently**, never a silent "0 events" (distinct
+  from the `monitor` tool, which reports only *new* events after a baseline).
+  Every mutation reads the setting/rule (or service state) back, and the
+  result states the effective privilege, so a standard-integrity token is
+  reported, not shown as a silent success. It refuses stop/restart/start of
+  the services that carry this very SSH path (`sshd`, `termservice`, `winrm`,
+  …) — a control-path service is refused per service, not per verb. Scans
+  are not started here (they outlive a tool timeout). Per-action timeout
+  defaults are preserved exactly (update triggers 60000 ms; everything else
+  30000 ms).
 - PowerShell is invoked via `-EncodedCommand` so it works whatever the remote login
   shell is (Windows OpenSSH often defaults to `cmd.exe`).
 
