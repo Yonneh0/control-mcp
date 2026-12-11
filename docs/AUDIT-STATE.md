@@ -205,6 +205,48 @@ the real failure.
   the 51-byte shape refusal is long-lived mitigation. Measured damage: **297 damaged in 76,000 draws =
   0.3908%** against 1/256 = 0.390625%.
 
+## CAMPAIGN COMPLETE (tool consolidation): 67 -> 30
+
+All nine domains consolidated. Final census, measured by importing `build/tools/registry.js`
+against a temp `CONTROL_MCP_HOSTS_PATH` and counting `registerTool` calls: **30**.
+
+| domain | before | after | commit |
+|---|---|---|---|
+| adb | 25 | 7 | `fb8c92e` |
+| stragglers (description-first) | - | - | `144f8ab` |
+| file | 8 | 5 | `e97c15d` |
+| win + shell | 4+4 | 2+1 | `5d1ae27` |
+| rdp | 5 | 2 | `4ffd607` |
+| monitor | 4 | 1 | `5e7cd71` |
+| power | 3 | 2 | `707345f` |
+| host | 5 | 2 | `2f92f4b` |
+| net | 3 | 2 | `3474fb9` |
+
+The ratchet is now uniform: every registered tool has `description` as the first key of
+`inputSchema` except those whose action set forces nesting, and `FIRST_KEY_EXEMPT` was
+deleted once `host_remember` stopped existing (23 descriptionFirst + 7 pendingDescription
+= 30 = census). The noSchema bucket is retired and the test fails loudly if a schema-less
+tool reappears. Every retired name is absent from src and README by word-boundary scan,
+and every live name appears in README as a bounded token.
+
+**Test suite, same campaign:** 39.58s -> ~1.1-1.3s fast tier (`48f9e78`, `8c4ecde`), split
+into `pnpm test` (budgeted by `scripts/check-test-budget.mjs`, 1400ms) and
+`pnpm test:integration` (12 cases that need real processes/clocks). 1369 passed + 2
+pre-existing skips, no assertion lost (3095 -> 3101 expect sites across the host merge).
+
+Still open, deliberately, none of it blocked on anyone:
+- **ADB-GATE**: `adb_exec` runs device shell commands without `safety.checkCommand`, unlike
+  every SSH command path. Preserved by ruling; tightening it is a behaviour change.
+- **CONFIRM-1**: confirm gates cover power only; security-reducing mutations
+  (`win_security`, `file_write` truncation) do not require confirm. Open by decision.
+- **ps-sshd C++** lands unverified-by-compilation: no toolchain in this environment.
+  Scope limit on that subproject, not a dependency on anyone.
+- **Declined merges, with reasons**: `wol_wake`/`power_status` into `power` (no host to
+  resolve; different state machine; shared reader), `net_probe` into `net_local` (already
+  merged; nesting adds a layer and buys nothing), `status` into `host_registry` (would
+  change behaviour: host-scoped vs registry-wide), `win_events_query` into `monitor
+  (query)` (different data source, different failure modes).
+
 ## Environment facts a fresh lane will need
 
 - **Deployed ps-sshd binaries predate the source.** Both `msi` and `X1` run a build from **before** the
