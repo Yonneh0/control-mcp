@@ -247,10 +247,20 @@ Still open, deliberately, none of it blocked on anyone:
   (`win_security`, `file_write` truncation) do not require confirm. Open by decision.
 - **ps-sshd C++** lands unverified-by-compilation: no toolchain in this environment.
   Scope limit on that subproject, not a dependency on anyone.
-- **Declined merges, with reasons**: `wol_wake`/`power_status` into `power` (no host to
-  resolve; different state machine; shared reader), `net_probe` into `net_local` (already
-  merged; nesting adds a layer and buys nothing), `status` into `host_registry` (would
-  change behaviour: host-scoped vs registry-wide), `win_events_query` into `monitor
+- **Merge declinations, updated as the campaign moved on.** Two that were made on
+  "rename without behaviour change" grounds have since been OVERRIDDEN by the
+  consolidation objective and landed: `wol_wake`/`power_status` into `power` (now one
+  tool with actions shutdown|reboot|cycle|wake|status, confirm kept on the destructive
+  three only) and `net_probe`/`net_local` into a single `net` (probe|arp|cdp). The
+  original objections are kept here because they were correct engineering judgements at
+  the time - no host to resolve, a different state machine, a shared reader, and nesting
+  one already-merged tool inside another - and the record should show what was weighed,
+  not just what shipped.
+- **Still declined on purpose**: `status` into `host_registry` (registry-wide sweep vs
+  host-scoped probe - folding it there would change what the action means; the
+  objective's host count is met instead by giving `host_probe` an `overview` action
+  whose body is the old `status` tool verbatim), and `adb_input` into `adb_ui` (both
+  expose a `tap` action; merging would force renaming a public action).
   (query)` (different data source, different failure modes).
 
 ## Environment facts a fresh lane will need
