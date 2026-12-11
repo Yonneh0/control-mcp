@@ -101,7 +101,7 @@ Nothing is asserted that was not observed:
   (`net_probe`, `wol_wake`, `arp_table`, `cdp_discover`) and the
   adb tools keep working with no config at all.
 
-## Tools (41)
+## Tools (38)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -210,14 +210,18 @@ clumsily)
 **RDP** (Windows)
 - `rdp_connect` (`connect` / `disconnect` / `status`) — creates the in-process
   MsRdpEx control and reports exactly what it achieved. On the acceptance box even control *creation* fails (a measured HRESULT), so `connected=false` and there is no window to drive; it never fakes a session — see *RDP* below.
-- `rdp_screenshot` — `PrintWindow` of an **already-open** RDP window to an absolute PNG path.
-- `rdp_click` / `rdp_key` / `rdp_type` — window messages (`WM_*`, `WM_CHAR`) posted
-  to that window; coordinates are client-area relative. These drive a session that already exists (e.g. one opened with `mstsc`); they do not create one, and this server cannot open a scripted RDP session end-to-end (see *RDP* below).
+- `rdp_input` — drives an **already-open** RDP window, one action per input kind:
+  `screenshot` (`PrintWindow` of the window to an absolute PNG path, refusing an
+  existing destination unless `overwrite:true`), `click` / `key` / `type`
+  (window messages — `WM_*` and `WM_CHAR` — posted to that window; click
+  coordinates are client-area relative). These act on a session that already
+  exists (e.g. one opened with `mstsc`); they do not create one, and this
+  server cannot open a scripted RDP session end-to-end (see *RDP* below).
 
 Which window: the handle `rdp_connect` recorded for that host, otherwise a
 machine-wide class lookup for the RDP host window class — used only when exactly
 one such window exists. With several windows and none recorded for the host, the
-tools refuse rather than guess which session to drive.
+actions refuse rather than guess which session to drive.
 
 **System events**
 - `monitor_start` / `monitor_stop` / `monitor_list` / `monitor_events` — poll and
@@ -269,7 +273,7 @@ action keeps its former parameters, description substance, and result shape.
   hide as a branch of a multi-action tool.
 
 > The Windows-desktop browser-equivalent — a real UIAutomation element tree over
-> RDP instead of blind `rdp_click x,y` — is deliberate future work; the Android
+> RDP instead of blind `rdp_input` click x,y — is deliberate future work; the Android
 > side is the complete model today.
 
 **Windows host admin** (over SSH PowerShell; admin effect measured, state read back)
@@ -388,11 +392,11 @@ a live session (`Connected=1`) depends on the environment: MsRdpEx's Detours hoo
 attach only inside real client processes, so a plain in-process host may be able to
 create the control and its input window without ever establishing a session. When
 that happens `rdp_connect` says so verbatim with the real last error, and `status`
-keeps saying it. The `rdp_screenshot` / `rdp_click` / `rdp_key` / `rdp_type` tools act
+keeps saying it. The `rdp_input` actions act
 on whatever RDP window is open on the control machine (class `AxHostWindow`) — when a
 control window exists its handle is recorded, but with no live session nothing reaches
 a remote desktop, and `connected=false` is in the same result; when no window exists at
-all those tools return `BAD_ARGS`. **A scripted RDP session driven end-to-end by this
+all those actions return `BAD_ARGS`. **A scripted RDP session driven end-to-end by this
 server is not currently implemented:** the intended route is an MsRdpEx-enabled host
 launched on the target itself, which is a TODO, not a shipped path. The screen-capture
 surface for a *connected* session is not bound, because with no reachable connected

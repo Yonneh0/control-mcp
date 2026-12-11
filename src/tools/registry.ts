@@ -2002,7 +2002,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   // ------------------------------------------------------------------- rdp --
   p.define(
     'rdp_connect',
-    'Create or inspect an MsRdpEx RDP control for a host (action: connect/disconnect/status). IMPORTANT — this does NOT establish a working session on the control host: the in-process MsRdpEx control cannot reach a live session here (MsRdpEx Detours hooks only attach inside a real mstsc/msrdc process), so connect returns connected=false with the measured HRESULT (e.g. 0x80040111 = control class not registered) and never fakes success. The rdp_screenshot/rdp_click/rdp_key/rdp_type tools act on an ALREADY-OPEN RDP window (class AxHostWindow) — for example one launched with mstsc — and do not create the session themselves.',
+    'Create or inspect an MsRdpEx RDP control for a host (action: connect/disconnect/status). IMPORTANT — this does NOT establish a working session on the control host: the in-process MsRdpEx control cannot reach a live session here (MsRdpEx Detours hooks only attach inside a real mstsc/msrdc process), so connect returns connected=false with the measured HRESULT (e.g. 0x80040111 = control class not registered) and never fakes success. The rdp_input actions act on an ALREADY-OPEN RDP window (class AxHostWindow) — for example one launched with mstsc — and do not create the session themselves.',
     {
       host: z.string().optional(),
       action: z.enum(['connect', 'disconnect', 'status']),
@@ -2017,89 +2017,101 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
           inProcessLimitation: st.connected
             ? null
             : 'in-process MsRdpEx hosting cannot hold an RDP session on this machine; open an RDP window on the control host (e.g. mstsc) and the rdp_* tools act on that window',
-          note: st.connected ? 'input-window handle recorded; rdp_screenshot/rdp_click/rdp_key/rdp_type can act on it' : 'No live session: this server cannot open a scripted RDP session in-process on this host. To drive a desktop, open an RDP window on the control machine first (e.g. mstsc); then the rdp_* tools act on that window. disconnect only clears our recorded state (MsRdpEx exports no terminate API).',
+          note: st.connected ? 'input-window handle recorded; the rdp_input actions (screenshot/click/key/type) can act on it' : 'No live session: this server cannot open a scripted RDP session in-process on this host. To drive a desktop, open an RDP window on the control machine first (e.g. mstsc); then the rdp_* tools act on that window. disconnect only clears our recorded state (MsRdpEx exports no terminate API).',
         },
       );
     },
   );
 
-  p.define(
-    'rdp_screenshot',
-    'Capture an ALREADY-OPEN RDP window (found by class "AxHostWindow", else the hwnd rdp_connect recorded) to an absolute PNG path via PrintWindow and write it with fs. It cannot create a session — on the acceptance box rdp_connect does not connect, so there is usually no window unless one was opened with mstsc; fails with BAD_ARGS when no window exists. Refuses an existing outputPath unless overwrite:true. Run host_status / rdp_connect status first.',
-    {
-      host: z.string().optional(),
-      outputPath: z.string().min(1).describe('Absolute path for the PNG file'),
-      overwrite: z.boolean().optional().describe('Replace the file if it already exists (default false)'),
-    },
-    async ({ host, outputPath, overwrite }) => {
-      const h = p.requireHost(host);
-      requireAbsolute(outputPath, 'outputPath');
-      if (overwrite !== true && existsSync(outputPath)) {
-        throw new ControlError('BAD_ARGS', `Output already exists: ${outputPath}. Pass overwrite:true to replace it.`, { outputPath });
-      }
-      const hwnd = p.rdpWindowHwnd(h.name);
-      const png = captureWindowPng(hwnd);
-      writeFileSync(outputPath, png);
-      return toolText(`wrote ${png.length} bytes of PNG to ${outputPath} (window ${hwnd})`, { host: h.name, outputPath, hwnd, bytes: png.length });
-    },
-  );
+  // The input quartet collapses into one action tool; rdp_connect stays the
+  // control plane. The merged tool is not vaguer than what it absorbed: every
+  // field, default, refusal text, and payload stays schema-exact per action.
+  // The in-process limitation disclosure lives in rdp_connect's
+  // inProcessLimitation/note fields and is pinned byte-identically by
+  // test/rdp-tools-characterization.test.ts.
+  p.registerActionTool(
+    'rdp_input',
+    'Drive an ALREADY-OPEN RDP window (found by class "AxHostWindow", else the hwnd rdp_connect recorded for the host) — it cannot create a session: on the acceptance box rdp_connect does not connect, so there is usually no window unless one was opened with mstsc, and this server cannot open a scripted RDP session in-process. screenshot — PrintWindow the window to an absolute PNG path and write it with fs; refuses an existing outputPath unless overwrite:true. click — send a mouse-click window message (WM_*) to the window; coordinates are client-area relative. key — send a key window message: key is a VK name (ENTER, LEFT, F1, ...) or vk is a number, with optional modifiers for a hotkey. type — send WM_CHAR window messages for printable text. All four forward to a session that already exists and fail with BAD_ARGS when no window is recorded/open for this host; with several open windows and none recorded, they refuse rather than guess which session to drive. Run host_status / rdp_connect status first.',
+    [
+      p.actionMember({
+        actions: ['screenshot'],
+        fields: {
+          host: z.string().optional(),
+          outputPath: z.string().min(1).describe('Absolute path for the PNG file'),
+          overwrite: z.boolean().optional().describe('Replace the file if it already exists (default false)'),
+        },
+        requiresDescription: ['screenshot'],
+        run: async ({ host, outputPath, overwrite }) => {
+          const h = p.requireHost(host);
+          requireAbsolute(outputPath, 'outputPath');
+          if (overwrite !== true && existsSync(outputPath)) {
+            throw new ControlError('BAD_ARGS', `Output already exists: ${outputPath}. Pass overwrite:true to replace it.`, { outputPath });
+          }
+          const hwnd = p.rdpWindowHwnd(h.name);
+          const png = captureWindowPng(hwnd);
+          writeFileSync(outputPath, png);
+          return toolText(`wrote ${png.length} bytes of PNG to ${outputPath} (window ${hwnd})`, { host: h.name, outputPath, hwnd, bytes: png.length });
+        },
+      }),
 
-  p.define(
-    'rdp_click',
-    'Send a mouse-click window message (WM_*) to an ALREADY-OPEN RDP window (class AxHostWindow), which forwards it to the remote desktop. This drives a session that already exists (e.g. opened with mstsc); it does not create one. BAD_ARGS when no window is recorded/open for this host.',
-    {
-      host: z.string().optional(),
-      x: z.number().int().min(0).max(65535),
-      y: z.number().int().min(0).max(65535),
-      button: z.enum(['left', 'right', 'middle']).default('left'),
-      doubleClick: z.boolean().default(false),
-    },
-    async ({ host, x, y, button, doubleClick }) => {
-      const h = p.requireHost(host);
-      const hwnd = p.rdpWindowHwnd(h.name);
-      mouseClick(hwnd, x, y, button, doubleClick);
-      return toolText(`clicked ${button} at ${x},${y} on window ${hwnd}`, { host: h.name, hwnd, x, y, button, doubleClick });
-    },
-  );
+      p.actionMember({
+        actions: ['click'],
+        fields: {
+          host: z.string().optional(),
+          x: z.number().int().min(0).max(65535),
+          y: z.number().int().min(0).max(65535),
+          button: z.enum(['left', 'right', 'middle']).default('left'),
+          doubleClick: z.boolean().default(false),
+        },
+        requiresDescription: ['click'],
+        run: async ({ host, x, y, button, doubleClick }) => {
+          const h = p.requireHost(host);
+          const hwnd = p.rdpWindowHwnd(h.name);
+          mouseClick(hwnd, x, y, button, doubleClick);
+          return toolText(`clicked ${button} at ${x},${y} on window ${hwnd}`, { host: h.name, hwnd, x, y, button, doubleClick });
+        },
+      }),
 
-  p.define(
-    'rdp_key',
-    'Send a key window message to an ALREADY-OPEN RDP window (class AxHostWindow): key is a VK name (ENTER, LEFT, F1, ...) or vk is a number, with optional modifiers for a hotkey. Drives a session that already exists (e.g. opened with mstsc); it does not create one. Fails BAD_ARGS when no window is recorded/open for this host.',
-    {
-      host: z.string().optional(),
-      key: z.string().optional(),
-      vk: z.number().int().min(0).max(65535).optional(),
-      modifiers: z.array(z.enum(['ctrl', 'alt', 'shift', 'win'])).default([]),
-    },
-    async ({ host, key, vk, modifiers }) => {
-      const h = p.requireHost(host);
-      const hwnd = p.rdpWindowHwnd(h.name);
-      let code: number | undefined = vk;
-      if (code === undefined) {
-        if (!key) throw new ControlError('BAD_ARGS', 'give key (a VK name like ENTER) or vk (a number)');
-        const mapped: number | undefined = VK[key.toUpperCase()];
-        if (mapped === undefined) throw new ControlError('BAD_ARGS', `unknown key name: ${key}. Valid names include A–Z, 0–9, ENTER, ESC, TAB, SPACE, BACKSPACE, DELETE, INSERT, UP/DOWN/LEFT/RIGHT, HOME, END, PAGEUP, PAGEDOWN, F1–F12, and CTRL/ALT/SHIFT/WIN (used via modifiers). Or pass vk as a number.`, { key }, 'for printable text use rdp_type; rdp_key is for control keys and named hotkeys; vk accepts the raw virtual-key code');
-        code = mapped;
-      }
-      if (modifiers.length > 0) hotkey(hwnd, modifiers, code);
-      else keyPress(hwnd, code);
-      return toolText(`key ${key ?? 'vk ' + code} sent to window ${hwnd}`, { host: h.name, hwnd, code, modifiers });
-    },
-  );
+      p.actionMember({
+        actions: ['key'],
+        fields: {
+          host: z.string().optional(),
+          key: z.string().optional(),
+          vk: z.number().int().min(0).max(65535).optional(),
+          modifiers: z.array(z.enum(['ctrl', 'alt', 'shift', 'win'])).default([]),
+        },
+        requiresDescription: ['key'],
+        run: async ({ host, key, vk, modifiers }) => {
+          const h = p.requireHost(host);
+          const hwnd = p.rdpWindowHwnd(h.name);
+          let code: number | undefined = vk;
+          if (code === undefined) {
+            if (!key) throw new ControlError('BAD_ARGS', 'give key (a VK name like ENTER) or vk (a number)');
+            const mapped: number | undefined = VK[key.toUpperCase()];
+            if (mapped === undefined) throw new ControlError('BAD_ARGS', `unknown key name: ${key}. Valid names include A–Z, 0–9, ENTER, ESC, TAB, SPACE, BACKSPACE, DELETE, INSERT, UP/DOWN/LEFT/RIGHT, HOME, END, PAGEUP, PAGEDOWN, F1–F12, and CTRL/ALT/SHIFT/WIN (used via modifiers). Or pass vk as a number.`, { key }, 'for printable text use the type action; the key action is for control keys and named hotkeys; vk accepts the raw virtual-key code');
+            code = mapped;
+          }
+          if (modifiers.length > 0) hotkey(hwnd, modifiers, code);
+          else keyPress(hwnd, code);
+          return toolText(`key ${key ?? 'vk ' + code} sent to window ${hwnd}`, { host: h.name, hwnd, code, modifiers });
+        },
+      }),
 
-  p.define(
-    'rdp_type',
-    'Type text into an ALREADY-OPEN RDP window (class AxHostWindow) via WM_CHAR window messages, which the control forwards to the remote desktop. Drives a session that already exists (e.g. opened with mstsc); it does not create one. BAD_ARGS when no window is recorded/open for this host.',
-    {
-      host: z.string().optional(),
-      text: z.string().min(1),
-    },
-    async ({ host, text }) => {
-      const h = p.requireHost(host);
-      const hwnd = p.rdpWindowHwnd(h.name);
-      typeText(hwnd, text);
-      return toolText(`typed ${text.length} chars to window ${hwnd}`, { host: h.name, hwnd, text });
-    },
+      p.actionMember({
+        actions: ['type'],
+        fields: {
+          host: z.string().optional(),
+          text: z.string().min(1),
+        },
+        requiresDescription: ['type'],
+        run: async ({ host, text }) => {
+          const h = p.requireHost(host);
+          const hwnd = p.rdpWindowHwnd(h.name);
+          typeText(hwnd, text);
+          return toolText(`typed ${text.length} chars to window ${hwnd}`, { host: h.name, hwnd, text });
+        },
+      }),
+    ],
   );
 
   // ------------------------------------------------------- system events --

@@ -30,11 +30,20 @@ the live-count ratchet in `test/tool-contract.test.ts`.
 > open/run/list/close actions) took it to **41**; `README.md` "## Tools (41)"
 > and the ratchet in `test/tool-contract.test.ts` pin it. Characterization tests for
 > the absorbed tools landed first in `test/file-tools-characterization.test.ts`,
-> `test/win-tools-characterization.test.ts`, and `test/shell-tools-characterization.test.ts`
+> `test/win-tools-characterization.test.ts`, `test/shell-tools-characterization.test.ts`,
+> and `test/rdp-tools-characterization.test.ts`
 > (each verified green against the pre-merge tree), so no merge can flatten a payload
 > silently. From the shell unit on, that order is a standing rule: every remaining
 > unit lands its characterization tests as their own commit, green against the
-> pre-merge tree, before the merge commit.
+> pre-merge tree, before the merge commit. The rdp consolidation
+> (`rdp_screenshot`/`rdp_click`/`rdp_key`/`rdp_type` -> one `rdp_input` tool with
+> screenshot/click/key/type actions, `rdp_connect` staying the control plane) took it
+> to **38**. Scanner limitation, recorded so nobody assumes the scans are exhaustive:
+> the phantom-token scans key on snake_case regexes that require an underscore, so
+> single-word tool names (`status`, `exec`, `shell`) are invisible to them; since the
+> rdp unit, README name coverage is pinned by construction instead — every registered
+> tool name must appear in `README.md` as a bounded token (a test in
+> `test/tool-contract.test.ts`).
 
 ## Gates (no `node` on PATH)
 

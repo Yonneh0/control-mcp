@@ -757,9 +757,9 @@ describe('config inline password reaches the transport without touching the stor
 });
 
 // D6 refusal guards, pinned as tests:
-//  * F5 - rdp_screenshot / adb_screen screencap / adb_files pull must refuse an
-//    existing local destination unless overwrite:true (file_transfer download's
-//    contract), and the refusal must leave the existing bytes untouched.
+//  * F5 - rdp_input screenshot / adb_screen screencap / adb_files pull must
+//    refuse an existing local destination unless overwrite:true (file_transfer
+//    download's contract), and the refusal must leave the existing bytes untouched.
 //  * F6 - net_probe and host_remember must reject a leading-dash address as
 //    BAD_ARGS before anything spawns or stores it.
 // Pattern follows test/net-probe-shape.test.ts: a fake MCP server captures
@@ -802,8 +802,8 @@ describe('D6 refusal guards', () => {
     prevHosts = process.env.CONTROL_MCP_HOSTS_PATH;
     const hostsPath = join(dir, 'hosts.json');
     process.env.CONTROL_MCP_HOSTS_PATH = hostsPath;
-    // A registered host so rdp_screenshot's requireHost passes and the test
-    // exercises the overwrite guard, not host resolution.
+    // A registered host so rdp_input's screenshot requireHost passes and the
+    // test exercises the overwrite guard, not host resolution.
     new HostStore(hostsPath).upsert({ name: 'testbox', address: '192.0.2.10' });
     tools = new Map();
     const fakeServer = {
@@ -824,7 +824,7 @@ describe('D6 refusal guards', () => {
   });
 
   const overwriteCases: Array<{ tool: string; build: (target: string) => Record<string, any>; pathArg: string }> = [
-    { tool: 'rdp_screenshot', build: (t) => ({ host: 'testbox', outputPath: t }), pathArg: 'outputPath' },
+    { tool: 'rdp_input', build: (t) => ({ args: { action: 'screenshot', host: 'testbox', outputPath: t } }), pathArg: 'outputPath' },
     // Merged action tools: the payload nests under args (lead ruling); the
     // overwrite guard lives on the action member's schema.
     { tool: 'adb_screen', build: (t) => ({ args: { action: 'screencap', serial: 'EMU', outputPath: t } }), pathArg: 'outputPath' },

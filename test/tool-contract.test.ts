@@ -262,6 +262,20 @@ describe('tool-name integrity', () => {
       unmentionedTools: [],
     });
   });
+
+  it('every registered tool name appears in README.md as a bounded token', () => {
+    // Name coverage by construction: the snake_case phantom scans above cannot
+    // see single-word tool names (`status`, `exec`, `shell`), so this pins the
+    // registered -> documented direction for EVERY name with identifier
+    // boundaries — `exec` is not "covered" by `admin_exec`, `status` not by
+    // `host_status`. Catches typos and any future merge that forgets the
+    // README entry.
+    const readme = readFileSync(README_PATH, 'utf8');
+    const missing = [...names]
+      .filter((n) => !new RegExp(`(^|[^\\w])${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\w]|$)`).test(readme))
+      .sort();
+    expect(missing, 'registered tool names missing from README.md (bounded match)').toEqual([]);
+  });
 });
 
 // Ratchet for the #3 adjudication (cycle-8, option B): the honesty contract's
@@ -401,14 +415,15 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     }
     // 7 adb + 2 file action tools (file_find, file_transfer) + 5 stragglers
     // (exec, admin_exec, file_write, file_patch, key_rotate) + 2 win action
-    // tools (win_security, win_maintenance) + 1 shell action tool (shell).
+    // tools (win_security, win_maintenance) + 1 shell action tool (shell)
+    // + 1 rdp action tool (rdp_input).
     // Ratchet UP as each merge unit lands.
-    expect(descriptionFirst).toBe(17);
+    expect(descriptionFirst).toBe(18);
     // Not-yet-merged tools awaiting their unit's description field. The shell
-    // merge removed 3 pending tools (shell_open/shell_run/shell_close) and
-    // shell_list left the noSchema bucket; the merged shell tool carries its
-    // description from the start: 23 - 3 = 20.
-    expect(pendingDescription).toBe(20);
+    // merge removed 3 pending tools; the rdp merge removed 4 more
+    // (rdp_screenshot/rdp_click/rdp_key/rdp_type) while rdp_connect stays
+    // pending: 20 - 4 = 16.
+    expect(pendingDescription).toBe(16);
     // noArgs tools (no inputSchema at all): host_list, monitor_list,
     // arp_table — merged in later units.
     expect(noSchema).toBe(3);
@@ -482,6 +497,19 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     expect(parse('shell', { args: { action: 'list' } }).success).toBe(true);
     expect(parse('shell', { args: { action: 'close', id: 'sh-1' } }).success).toBe(false);
     expect(parse('shell', { description: 'freeing the session when done', args: { action: 'close', id: 'sh-1' } }).success).toBe(true);
+    // rdp_input: all four actions write something (three inject input into a
+    // live window; screenshot writes a PNG to the control machine), so all
+    // four require the intent label.
+    const shotNoDesc = parse('rdp_input', { args: { action: 'screenshot', host: 'box', outputPath: 'C:/x.png' } });
+    expect(shotNoDesc.success).toBe(false);
+    expect(shotNoDesc.error?.issues[0]?.path).toEqual(['description']);
+    expect(parse('rdp_input', { description: 'capturing the desktop for the record', args: { action: 'screenshot', host: 'box', outputPath: 'C:/x.png' } }).success).toBe(true);
+    expect(parse('rdp_input', { args: { action: 'click', host: 'box', x: 1, y: 2 } }).success).toBe(false);
+    expect(parse('rdp_input', { description: 'clicking the OK button', args: { action: 'click', host: 'box', x: 1, y: 2 } }).success).toBe(true);
+    expect(parse('rdp_input', { args: { action: 'key', host: 'box', key: 'ENTER' } }).success).toBe(false);
+    expect(parse('rdp_input', { description: 'pressing enter in the dialog', args: { action: 'key', host: 'box', key: 'ENTER' } }).success).toBe(true);
+    expect(parse('rdp_input', { args: { action: 'type', host: 'box', text: 'hi' } }).success).toBe(false);
+    expect(parse('rdp_input', { description: 'typing the fixture text', args: { action: 'type', host: 'box', text: 'hi' } }).success).toBe(true);
     // adb_media: control actions and the state read — optional band.
     expect(parse('adb_media', { args: { action: 'state', serial: 'EMU' } }).success).toBe(true);
     expect(parse('adb_media', { args: { action: 'play', serial: 'EMU' } }).success).toBe(true);
