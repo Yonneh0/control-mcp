@@ -31,7 +31,7 @@ the live-count ratchet in `test/tool-contract.test.ts`.
 > and the ratchet in `test/tool-contract.test.ts` pin it. Characterization tests for
 > the absorbed tools landed first in `test/file-tools-characterization.test.ts`,
 > `test/win-tools-characterization.test.ts`, `test/shell-tools-characterization.test.ts`,
-> and `test/rdp-tools-characterization.test.ts`
+> `test/rdp-tools-characterization.test.ts`, and `test/monitor-tools-characterization.test.ts`
 > (each verified green against the pre-merge tree), so no merge can flatten a payload
 > silently. From the shell unit on, that order is a standing rule: every remaining
 > unit lands its characterization tests as their own commit, green against the
@@ -43,7 +43,13 @@ the live-count ratchet in `test/tool-contract.test.ts`.
 > single-word tool names (`status`, `exec`, `shell`) are invisible to them; since the
 > rdp unit, README name coverage is pinned by construction instead — every registered
 > tool name must appear in `README.md` as a bounded token (a test in
-> `test/tool-contract.test.ts`).
+> `test/tool-contract.test.ts`). The monitor consolidation
+> (`monitor_start`/`monitor_stop`/`monitor_list`/`monitor_events` -> one `monitor`
+> tool with start/stop/list/events actions) took it to **35**; the earlier DECLINED on
+> that merge is superseded in the section below. One independent finding landed with
+> it: re-calling `start` with a new `intervalMs` silently discards queued events and
+> resets every watched host's baseline — destructive but unconfirmed, so the action
+> description now says so plainly, since no gate will catch it.
 
 ## Gates (no `node` on PATH)
 
@@ -173,6 +179,10 @@ the real failure.
   different verbs). The **`file_glob`+`file_list` merge** was declined here and later landed as
   the `file_find` action tool (list/glob/search) in the file-domain consolidation. Tool count 67,
   down from 69.
+  **SUPERSEDED by lead decision (monitor unit):** the per-member verbatim payloads dissolve the
+  payload-coherence objection — each action kept its own result shape and honesty surface, pinned
+  byte-identically by `test/monitor-tools-characterization.test.ts` before the merge landed.
+  Recorded here rather than deleted, so the reversal is auditable.
 - **D2 diagnosis chain** — the corruption hypothesis was **MEASURED FALSE**. Do not resurrect it.
 - **Gate indirection** — the self-sever gate matches the **command string**; a launcher (`powershell
   -File …`, `bash /tmp/x.sh`) shows it only the launcher, and `file_transfer` (upload)/

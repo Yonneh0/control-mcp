@@ -101,7 +101,7 @@ Nothing is asserted that was not observed:
   (`net_probe`, `wol_wake`, `arp_table`, `cdp_discover`) and the
   adb tools keep working with no config at all.
 
-## Tools (38)
+## Tools (35)
 
 *Count = the registered tool surface: `p.define` + `p.noArgs` + `p.registerActionTool` calls in `src/tools/registry.ts`. Update it after any tool is added or removed.*
 
@@ -224,7 +224,7 @@ one such window exists. With several windows and none recorded for the host, the
 actions refuse rather than guess which session to drive.
 
 **System events**
-- `monitor_start` / `monitor_stop` / `monitor_list` / `monitor_events` — poll and
+- `monitor` (`start` / `stop` / `list` / `events`) — poll and
   drain; see *Monitor* below.
 
 **Android** (`adb`) — these mirror the browser-control model (*snapshot → find →
@@ -691,20 +691,20 @@ before it gets there.
 
 ## Monitor
 
-`monitor_start <host>` polls the host's own log over SSH: Windows via `Get-WinEvent`
+The `start` action polls the host's own log over SSH: Windows via `Get-WinEvent`
 on the System channel at levels 1–3 (critical/error/warning) rendered as compact
 JSON, Linux via `journalctl -p 3 -n 20 --no-pager -o json` with a plain-text
 fallback. Cadence is `intervalMs` — default 30 s, floor 5 s, one shared interval per
 monitor.
 
 It is **poll-based, never push**: nothing is installed on the targets and stdio MCP
-has no push path here. Events are queued per host and `monitor_events` returns and
+has no push path here. Events are queued per host and the `events` action returns and
 clears them; callers drain on their own cadence. Dedupe is by record identifier
 (Windows `RecordId`, journal cursor), so the same log record is never emitted twice.
-`monitor_start` primes with a first poll that only records identifiers and emits
+`start` primes with a first poll that only records identifiers and emits
 nothing, so a fresh monitor reports only what happens while it is watched.
 
-Honest edges: `monitor_stop` for a host that is not watched and `monitor_events` for
+Honest edges: the `stop` action for a host that is not watched and the `events` action for
 an unwatched host both answer `BAD_ARGS` instead of an empty result that would read
 as "no events" — an empty drain only means something when the host is actually
 monitored. Passing `intervalMs` re-creates the monitor, which resets **every**

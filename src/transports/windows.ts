@@ -301,7 +301,7 @@ $ci = @(Get-CimInstance Win32_Service -Property Name,StartMode | Where-Object { 
 
 // ---- historical event query ------------------------------------------------
 
-// On-demand bounded Get-WinEvent (distinct from monitor_start, which only ever
+// On-demand bounded Get-WinEvent (distinct from the monitor tool's start action, which only ever
 // reports NEW events after its baseline). Levels: Critical=1, Error=2,
 // Warning=3, Info=4, Verbose=5. The payload is emitted as base64-of-UTF8 exactly
 // like monitor.ts's WIN_PS_QUERY, because event Messages carry arbitrary unicode

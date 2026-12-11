@@ -416,17 +416,18 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     // 7 adb + 2 file action tools (file_find, file_transfer) + 5 stragglers
     // (exec, admin_exec, file_write, file_patch, key_rotate) + 2 win action
     // tools (win_security, win_maintenance) + 1 shell action tool (shell)
-    // + 1 rdp action tool (rdp_input).
+    // + 1 rdp action tool (rdp_input) + 1 monitor action tool (monitor).
     // Ratchet UP as each merge unit lands.
-    expect(descriptionFirst).toBe(18);
+    expect(descriptionFirst).toBe(19);
     // Not-yet-merged tools awaiting their unit's description field. The shell
-    // merge removed 3 pending tools; the rdp merge removed 4 more
-    // (rdp_screenshot/rdp_click/rdp_key/rdp_type) while rdp_connect stays
-    // pending: 20 - 4 = 16.
-    expect(pendingDescription).toBe(16);
-    // noArgs tools (no inputSchema at all): host_list, monitor_list,
-    // arp_table — merged in later units.
-    expect(noSchema).toBe(3);
+    // merge removed 3 pending tools; the rdp merge removed 4 more; the monitor
+    // merge removed 3 (monitor_start/monitor_stop/monitor_events — monitor_list
+    // sat in the noSchema bucket, not here): 16 - 3 = 13.
+    expect(pendingDescription).toBe(13);
+    // noArgs tools (no inputSchema at all): host_list, arp_table — merged in
+    // later units. monitor_list LEFT this bucket in the monitor merge (the
+    // merged monitor tool carries an inputSchema): 3 - 1 = 2.
+    expect(noSchema).toBe(2);
     expect(descriptionFirst + pendingDescription + noSchema).toBe(tools.size - FIRST_KEY_EXEMPT.size);
   });
 
@@ -510,6 +511,18 @@ describe('tool schema registration exactness (#3 ratchet)', () => {
     expect(parse('rdp_input', { description: 'pressing enter in the dialog', args: { action: 'key', host: 'box', key: 'ENTER' } }).success).toBe(true);
     expect(parse('rdp_input', { args: { action: 'type', host: 'box', text: 'hi' } }).success).toBe(false);
     expect(parse('rdp_input', { description: 'typing the fixture text', args: { action: 'type', host: 'box', text: 'hi' } }).success).toBe(true);
+    // monitor: start and stop mutate watch state (stop drops queued events),
+    // so they carry the intent label. list is a pure read; events is the
+    // operator's polling-loop drain — draining IS its documented purpose —
+    // so both stay exempt (lead ruling, settled: a bounded queue exists to be
+    // consumed, and a label on every poll buys noise, not safety).
+    expect(parse('monitor', { args: { action: 'start', host: 'box' } }).success).toBe(false);
+    expect(parse('monitor', { description: 'watching for the failing service', args: { action: 'start', host: 'box' } }).success).toBe(true);
+    expect(parse('monitor', { args: { action: 'stop', host: 'box' } }).success).toBe(false);
+    expect(parse('monitor', { description: 'stopping the watch now that the fix landed', args: { action: 'stop', host: 'box' } }).success).toBe(true);
+    expect(parse('monitor', { args: { action: 'list' } }).success).toBe(true);
+    expect(parse('monitor', { args: { action: 'events' } }).success).toBe(true);
+    expect(parse('monitor', { args: { action: 'events', host: 'box' } }).success).toBe(true);
     // adb_media: control actions and the state read — optional band.
     expect(parse('adb_media', { args: { action: 'state', serial: 'EMU' } }).success).toBe(true);
     expect(parse('adb_media', { args: { action: 'play', serial: 'EMU' } }).success).toBe(true);

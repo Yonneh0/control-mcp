@@ -1246,7 +1246,7 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
 
   p.define(
     'win_events_query',
-    'Bounded historical Windows event-log query over SSH PowerShell — "the last N System errors, now" — distinct from monitor_start/monitor_events, which only report NEW events after a baseline. levels: Critical=1, Error=2, Warning=3, Info=4, Verbose=5. The payload returns as base64-of-UTF8 (event Messages carry arbitrary unicode); empty output means genuinely zero matching events, while an undecodable payload is reported as REMOTE_ERROR — never quietly as zero events.',
+    'Bounded historical Windows event-log query over SSH PowerShell — "the last N System errors, now" — distinct from the monitor tool events action, which only reports NEW events after a baseline. levels: Critical=1, Error=2, Warning=3, Info=4, Verbose=5. The payload returns as base64-of-UTF8 (event Messages carry arbitrary unicode); empty output means genuinely zero matching events, while an undecodable payload is reported as REMOTE_ERROR — never quietly as zero events.',
     {
       host: z.string().optional(),
       logName: z.string().default('System'),
@@ -2115,143 +2115,160 @@ export function registerTools(server: McpServer, cfg: ControlConfig | null, ssh:
   );
 
   // ------------------------------------------------------- system events --
-  p.define(
-    'monitor_start',
-    'Start polling a host\'s system log (Windows event log critical/error/warning via Get-WinEvent; journald priority<=3 on Linux) every intervalMs. The first poll only baselines existing records and emits nothing, so only events occurring while watched are reported. Events reach the caller by monitor_events drains (poll-based, never push): an MCP client calls monitor_events periodically and any drained events are returned there. Re-calling start() for a watched host is a no-op.',
-    {
-      host: z.string().min(1),
-      intervalMs: z.number().int().min(5000).max(3600000).optional(),
-    },
-    async ({ host, intervalMs }) => {
-      const h = p.requireHost(host);
-      // The monitor's host map is a startup snapshot; the sticky store grows at
-      // runtime, so hand it the freshly resolved host before starting. Without
-      // this a host registered after boot (host_remember, or any host-scoped
-      // reference) is refused with a misleading "no known OS".
-      p.events.ensureHost(h);
-      if (intervalMs !== undefined) {
-        // The monitor holds one shared interval; recreating it at a new cadence
-        // resets every watched host's baseline and drops queued-but-undrained
-        // events. Say so rather than pretending the restart is free.
-        const previous = p.events.listWatched().map((w) => w.name);
-        p.events.dispose();
-        p.setEvents(new EventMonitor(ssh, { intervalMs, hosts: hostMapOf(store.all(), cfg) }));
-        const ok: string[] = [];
-        const failed: string[] = [];
-        // Start the subject host FIRST so an unrelated host that is down cannot
-        // abort the call for the host this request is actually about.
-        try {
-          await p.events.start(h.name);
-          ok.push(h.name);
-        } catch (e) {
-          failed.push(`${h.name}: ${e instanceof Error ? e.message : String(e)}`);
-        }
-        for (const name of previous) {
-          if (name === h.name) continue;
-          try {
-            await p.events.start(name);
-            ok.push(name);
-          } catch (e) {
-            failed.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+  // The four monitor tools collapse into one action tool. Per-member verbatim
+  // payloads keep the merged tool as precise as the four it absorbed; the
+  // payload-coherence objection that once blocked this merge dissolved with
+  // them (see docs/AUDIT-STATE.md). Getter discipline is load-bearing here:
+  // start's intervalMs path disposes and REPLACES the live monitor via
+  // p.setEvents, so every run body must reach p.events INSIDE the callback —
+  // a hoisted reference would talk to the orphaned monitor whose timers are
+  // already dead.
+  p.registerActionTool(
+    'monitor',
+    'Watch and drain system events. start — poll a host\'s system log (Windows event log critical/error/warning via Get-WinEvent; journald priority<=3 on Linux) every intervalMs; the first poll only baselines existing records and emits nothing, so only events occurring while watched are reported. RE-CALLING start WITH a new intervalMs is destructive and unconfirmed: it disposes the live monitor, resets EVERY watched host\'s baseline, and drops queued-but-undrained events — the result says so and names any host that failed to re-attach. Re-calling start without intervalMs for a watched host is a no-op. stop — stop polling a host; queued undrained events are dropped. list — list watched hosts and whether each has taken its baseline (primed) or is re-baselining (unprimed). events — drain and clear queued events (critical/error/warning) from all watched hosts or one host; returns immediately, possibly empty; call it on your own cadence. This is how monitored log events reach the caller: poll-based, never push — no push exists over stdio MCP. An empty drain from an unprimed host is NOT evidence of a quiet host.',
+    [
+      p.actionMember({
+        actions: ['start'],
+        fields: {
+          host: z.string().min(1),
+          intervalMs: z.number().int().min(5000).max(3600000).optional(),
+        },
+        requiresDescription: ['start'],
+        run: async ({ host, intervalMs }) => {
+          const h = p.requireHost(host);
+          // The monitor's host map is a startup snapshot; the sticky store grows at
+          // runtime, so hand it the freshly resolved host before starting. Without
+          // this a host registered after boot (host_remember, or any host-scoped
+          // reference) is refused with a misleading "no known OS".
+          p.events.ensureHost(h);
+          if (intervalMs !== undefined) {
+            // The monitor holds one shared interval; recreating it at a new cadence
+            // resets every watched host's baseline and drops queued-but-undrained
+            // events. Say so rather than pretending the restart is free.
+            const previous = p.events.listWatched().map((w) => w.name);
+            p.events.dispose();
+            p.setEvents(new EventMonitor(ssh, { intervalMs, hosts: hostMapOf(store.all(), cfg) }));
+            const ok: string[] = [];
+            const failed: string[] = [];
+            // Start the subject host FIRST so an unrelated host that is down cannot
+            // abort the call for the host this request is actually about.
+            try {
+              await p.events.start(h.name);
+              ok.push(h.name);
+            } catch (e) {
+              failed.push(`${h.name}: ${e instanceof Error ? e.message : String(e)}`);
+            }
+            for (const name of previous) {
+              if (name === h.name) continue;
+              try {
+                await p.events.start(name);
+                ok.push(name);
+              } catch (e) {
+                failed.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+              }
+            }
+            const eff = p.events.getIntervalMs();
+            const others = ok.filter((n) => n !== h.name);
+            let line = `monitor ${h.name}: monitor re-created at every ${eff}ms (all watched-host baselines reset; previously queued events dropped).`;
+            if (others.length) line += ` Re-watched other hosts: ${others.join(', ')}.`;
+            if (failed.length) line += ` RESTART FAILED for: ${failed.join('; ')}.`;
+            return toolText(`${line} Drain with the events action. ${describeEventSinkPolicy()}`, { host: h.name, intervalMs: eff, restartFailed: failed });
           }
-        }
-        const eff = p.events.getIntervalMs();
-        const others = ok.filter((n) => n !== h.name);
-        let line = `monitor ${h.name}: monitor re-created at every ${eff}ms (all watched-host baselines reset; previously queued events dropped).`;
-        if (others.length) line += ` Re-watched other hosts: ${others.join(', ')}.`;
-        if (failed.length) line += ` RESTART FAILED for: ${failed.join('; ')}.`;
-        return toolText(`${line} Drain with monitor_events. ${describeEventSinkPolicy()}`, { host: h.name, intervalMs: eff, restartFailed: failed });
-      }
-      if (p.events.listWatched().some((w) => w.name === h.name)) {
-        return toolText(`monitor ${h.name}: already watching every ${p.events.getIntervalMs()}ms (no-op; no new baseline). Drain with monitor_events.`, { host: h.name, intervalMs: p.events.getIntervalMs(), noop: true });
-      }
-      await p.events.start(h.name);
-      return toolText(`monitor ${h.name}: watching every ${p.events.getIntervalMs()}ms; the first poll only baselines existing records, so only events after now are reported. Drain with monitor_events. ${describeEventSinkPolicy()}`, { host: h.name, intervalMs: p.events.getIntervalMs() });
-    },
-  );
+          if (p.events.listWatched().some((w) => w.name === h.name)) {
+            return toolText(`monitor ${h.name}: already watching every ${p.events.getIntervalMs()}ms (no-op; no new baseline). Drain with the events action.`, { host: h.name, intervalMs: p.events.getIntervalMs(), noop: true });
+          }
+          await p.events.start(h.name);
+          return toolText(`monitor ${h.name}: watching every ${p.events.getIntervalMs()}ms; the first poll only baselines existing records, so only events after now are reported. Drain with the events action. ${describeEventSinkPolicy()}`, { host: h.name, intervalMs: p.events.getIntervalMs() });
+        },
+      }),
 
-  p.define(
-    'monitor_stop',
-    'Stop polling a host\'s system log; queued undrained events are dropped.',
-    { host: z.string().min(1) },
-    async ({ host }) => {
-      const h = p.requireHost(host);
-      if (!p.events.listWatched().some((w) => w.name === h.name)) {
-        throw new ControlError('BAD_ARGS', `host "${h.name}" is not being watched; nothing to stop. monitor_list shows which hosts are watched.`, { host: h.name, watched: p.events.listWatched() }, 'run monitor_list to see watched hosts, or monitor_start to begin watching this one');
-      }
-      p.events.stop(h.name);
-      return toolText(`monitor ${h.name}: stopped (any queued undrained events were dropped)`, { host: h.name });
-    },
-  );
+      p.actionMember({
+        actions: ['stop'],
+        fields: {
+          host: z.string().min(1),
+        },
+        requiresDescription: ['stop'],
+        run: async ({ host }) => {
+          const h = p.requireHost(host);
+          if (!p.events.listWatched().some((w) => w.name === h.name)) {
+            throw new ControlError('BAD_ARGS', `host "${h.name}" is not being watched; nothing to stop. The list action shows which hosts are watched.`, { host: h.name, watched: p.events.listWatched() }, 'run the list action to see watched hosts, or the start action to begin watching this one');
+          }
+          p.events.stop(h.name);
+          return toolText(`monitor ${h.name}: stopped (any queued undrained events were dropped)`, { host: h.name });
+        },
+      }),
 
-  p.noArgs(
-    'monitor_list',
-    'List hosts currently watched by the system-event monitor; each line names the host and whether its baseline has been taken (primed) or a poll was unusable and it is re-baselining (unprimed); empty means none.',
-    () => {
-      const list = p.events.listWatched();
-      return toolText(
-        list.length === 0
-          ? 'no hosts are being watched'
-          : list.map((w) => `${w.name} (${w.primed ? 'primed' : 'unprimed - re-baselining'})`).join('\n'),
-        { watched: list },
-      );
-    },
-  );
+      p.actionMember({
+        actions: ['list'],
+        fields: {},
+        run: async () => {
+          const list = p.events.listWatched();
+          return toolText(
+            list.length === 0
+              ? 'no hosts are being watched'
+              : list.map((w) => `${w.name} (${w.primed ? 'primed' : 'unprimed - re-baselining'})`).join('\n'),
+            { watched: list },
+          );
+        },
+      }),
 
-  p.define(
-    'monitor_events',
-    'Drain and clear queued system events (critical/error/warning) from all watched hosts or one host; returns immediately, possibly empty -- call it on your own cadence to poll. This is how monitored log events reach the caller: no push exists over stdio MCP.',
-    { host: z.string().optional() },
-    async ({ host }) => {
-      if (host !== undefined) {
-        const h = p.requireHost(host);
-        if (!p.events.listWatched().some((w) => w.name === h.name)) {
+      p.actionMember({
+        actions: ['events'],
+        fields: {
+          host: z.string().optional(),
+        },
+        run: async ({ host }) => {
+          if (host !== undefined) {
+            const h = p.requireHost(host);
+            if (!p.events.listWatched().some((w) => w.name === h.name)) {
+              const watched = p.events.listWatched();
+              throw new ControlError('BAD_ARGS', `host "${h.name}" is not being watched (watched: ${watched.map((w) => w.name).join(', ') || 'none'}); an empty drain here does not mean "no events", it means this host is not monitored.`, { host: h.name, watched }, 'start this host first (the start action), then drain');
+            }
+            const one = p.events.drainEvents(h.name);
+            const dropped = p.events.getDroppedCount(h.name);
+            const dropNote = dropped > 0 ? `\n(+${dropped} older event(s) dropped by the 500-deep queue cap since this host was watched)` : '';
+            // MON-3: "no new events" is only a quiet-host claim once the baseline
+            // is taken. An UNPRIMED host cannot queue anything yet (its last poll
+            // was unusable and it re-baselines), so an empty drain there means
+            // "nothing CAN be queued yet", not "nothing happened". Say which one
+            // this is, in the text line (single-block clients see only that) and
+            // in structuredContent.
+            const watchedEntry = p.events.listWatched().find((w) => w.name === h.name);
+            const primed = watchedEntry?.primed === true;
+            const head = one.map(formatEvent).join('\n');
+            let body: string;
+            if (head !== '') {
+              body = head;
+            } else if (primed) {
+              body = `no new events from ${h.name} since the last drain`;
+            } else {
+              body = `no queued events from ${h.name} - but ${h.name} is watched and NOT YET PRIMED: its baseline poll was unusable (failed/timed-out/unparseable) and it re-baselines on the next tick, so until a poll succeeds no events can be queued at all. This empty drain is NOT evidence of a quiet host.`;
+            }
+            return toolText(body + dropNote, { count: one.length, dropped, primed, events: one });
+          }
+          const evs = p.events.drainEvents();
           const watched = p.events.listWatched();
-          throw new ControlError('BAD_ARGS', `host "${h.name}" is not being watched (watched: ${watched.map((w) => w.name).join(', ') || 'none'}); an empty drain here does not mean "no events", it means this host is not monitored.`, { host: h.name, watched }, 'monitor_start this host first, then drain');
-        }
-        const one = p.events.drainEvents(h.name);
-        const dropped = p.events.getDroppedCount(h.name);
-        const dropNote = dropped > 0 ? `\n(+${dropped} older event(s) dropped by the 500-deep queue cap since this host was watched)` : '';
-        // MON-3: "no new events" is only a quiet-host claim once the baseline
-        // is taken. An UNPRIMED host cannot queue anything yet (its last poll
-        // was unusable and it re-baselines), so an empty drain there means
-        // "nothing CAN be queued yet", not "nothing happened". Say which one
-        // this is, in the text line (single-block clients see only that) and
-        // in structuredContent.
-        const watchedEntry = p.events.listWatched().find((w) => w.name === h.name);
-        const primed = watchedEntry?.primed === true;
-        const head = one.map(formatEvent).join('\n');
-        let body: string;
-        if (head !== '') {
-          body = head;
-        } else if (primed) {
-          body = `no new events from ${h.name} since the last drain`;
-        } else {
-          body = `no queued events from ${h.name} - but ${h.name} is watched and NOT YET PRIMED: its baseline poll was unusable (failed/timed-out/unparseable) and it re-baselines on the next tick, so until a poll succeeds no events can be queued at all. This empty drain is NOT evidence of a quiet host.`;
-        }
-        return toolText(body + dropNote, { count: one.length, dropped, primed, events: one });
-      }
-      const evs = p.events.drainEvents();
-      const watched = p.events.listWatched();
-      if (watched.length === 0) {
-        throw new ControlError('BAD_ARGS', 'no hosts are being watched, so there are no events to drain; run monitor_start first.', { watched: [] }, 'monitor_start <host> begins watching; events arrive via subsequent monitor_events drains');
-      }
-      const dropped = p.events.getDroppedCount();
-      const dropNote = dropped > 0 ? `\n(+${dropped} older event(s) dropped by the 500-deep queue cap across watched hosts)` : '';
-      // MON-3 on the all-hosts path too: name the watched-but-unprimed hosts
-      // so an empty drain there cannot read as "every watched host is quiet".
-      const unprimed = watched.filter((w) => !w.primed).map((w) => w.name);
-      const primeNote =
-        unprimed.length > 0
-          ? `\nNOTE: not yet primed (re-baselining; no events can be queued until a usable poll): ${unprimed.join(', ')}`
-          : '';
-      return toolText((evs.map(formatEvent).join('\n') || 'no new events since the last drain') + primeNote + dropNote, {
-        count: evs.length,
-        dropped,
-        events: evs,
-        watched,
-      });
-    },
+          if (watched.length === 0) {
+            throw new ControlError('BAD_ARGS', 'no hosts are being watched, so there are no events to drain; run the start action first.', { watched: [] }, 'the start action begins watching; events arrive via subsequent drains with the events action');
+          }
+          const dropped = p.events.getDroppedCount();
+          const dropNote = dropped > 0 ? `\n(+${dropped} older event(s) dropped by the 500-deep queue cap across watched hosts)` : '';
+          // MON-3 on the all-hosts path too: name the watched-but-unprimed hosts
+          // so an empty drain there cannot read as "every watched host is quiet".
+          const unprimed = watched.filter((w) => !w.primed).map((w) => w.name);
+          const primeNote =
+            unprimed.length > 0
+              ? `\nNOTE: not yet primed (re-baselining; no events can be queued until a usable poll): ${unprimed.join(', ')}`
+              : '';
+          return toolText((evs.map(formatEvent).join('\n') || 'no new events since the last drain') + primeNote + dropNote, {
+            count: evs.length,
+            dropped,
+            events: evs,
+            watched,
+          });
+        },
+      }),
+    ],
   );
 
   // ------------------------------------------------------------------ adb --

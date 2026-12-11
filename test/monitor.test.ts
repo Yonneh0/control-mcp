@@ -665,7 +665,7 @@ describe('monitor_events primed reporting (MON-3)', () => {
   it('starts watching a host registered at runtime (not just config-seeded ones)', async () => {
     await tools.get('host_remember')!.cb({ name: 'lin', address: '192.0.2.50', os: 'linux' });
     execImpl = () => execResult({ code: null, timedOut: true }); // unusable baseline
-    const start = await tools.get('monitor_start')!.cb({ host: 'lin' });
+    const start = await tools.get('monitor')!.cb({ args: { action: 'start', host: 'lin' } });
     expect(start.isError).toBeUndefined();
     expect(text(start)).toMatch(/watching/);
   });
@@ -673,9 +673,9 @@ describe('monitor_events primed reporting (MON-3)', () => {
   it('reports an unprimed host as unprimed, never as merely quiet', async () => {
     await tools.get('host_remember')!.cb({ name: 'lin', address: '192.0.2.51', os: 'linux' });
     execImpl = () => execResult({ code: null, timedOut: true }); // baseline poll times out
-    const start = await tools.get('monitor_start')!.cb({ host: 'lin' });
+    const start = await tools.get('monitor')!.cb({ args: { action: 'start', host: 'lin' } });
     expect(start.isError).toBeUndefined();
-    const drain = await tools.get('monitor_events')!.cb({ host: 'lin' });
+    const drain = await tools.get('monitor')!.cb({ args: { action: 'events', host: 'lin' } });
     // The old wording read as "quiet since the last drain"; the new one must
     // say the host is watched but not yet primed, and that this is NOT quiet.
     expect(text(drain)).toMatch(/NOT YET PRIMED/i);
@@ -688,9 +688,9 @@ describe('monitor_events primed reporting (MON-3)', () => {
   it('still reports a primed quiet host as quiet, with primed: true', async () => {
     await tools.get('host_remember')!.cb({ name: 'lin', address: '192.0.2.52', os: 'linux' });
     execImpl = () => execResult({ code: 0, stdout: '' }); // usable empty baseline
-    const start = await tools.get('monitor_start')!.cb({ host: 'lin' });
+    const start = await tools.get('monitor')!.cb({ args: { action: 'start', host: 'lin' } });
     expect(start.isError).toBeUndefined();
-    const drain = await tools.get('monitor_events')!.cb({ host: 'lin' });
+    const drain = await tools.get('monitor')!.cb({ args: { action: 'events', host: 'lin' } });
     expect(text(drain)).toContain('no new events from lin since the last drain');
     expect(text(drain)).not.toMatch(/NOT YET PRIMED/i);
     expect(drain.structuredContent?.primed).toBe(true);
@@ -700,9 +700,9 @@ describe('monitor_events primed reporting (MON-3)', () => {
   it('the all-hosts drain names unprimed hosts instead of reading as all-quiet', async () => {
     await tools.get('host_remember')!.cb({ name: 'lin', address: '192.0.2.53', os: 'linux' });
     execImpl = () => execResult({ code: null, timedOut: true });
-    const start = await tools.get('monitor_start')!.cb({ host: 'lin' });
+    const start = await tools.get('monitor')!.cb({ args: { action: 'start', host: 'lin' } });
     expect(start.isError).toBeUndefined();
-    const drain = await tools.get('monitor_events')!.cb({});
+    const drain = await tools.get('monitor')!.cb({ args: { action: 'events' } });
     expect(text(drain)).toMatch(/not yet primed/i);
     expect(text(drain)).toContain('lin');
   });
